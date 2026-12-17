@@ -1118,6 +1118,14 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
+    /// Redundant unsigned integer range masks, clamps, and comparisons removed.
+    pub const INT_RANGE: u32 = super::bitcode::opt::INT_RANGE;
+    /// Native bitfield, shift, select, and comparison idioms simplified.
+    pub const IDIOMS: u32 = super::bitcode::opt::IDIOMS;
+    /// Read-only loads reused across dominated blocks in write-free regions.
+    pub const DOM_LOADS: u32 = super::bitcode::opt::DOM_LOADS;
+    /// Contiguous raw SRV dword loads coalesced into wide vector loads.
+    pub const WIDE: u32 = super::bitcode::opt::WIDE;
     /// Every pass.
     pub const ALL: u32 = super::bitcode::opt::ALL;
 }

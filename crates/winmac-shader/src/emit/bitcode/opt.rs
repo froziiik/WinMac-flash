@@ -62,10 +62,18 @@ pub const LOADS: u32 = 16;
 /// One read for one place of the host's own tables (`Module::host_tables`) wherever an earlier one reaches,
 /// not only within a block: nothing a shader runs stores there. Works through [`REUSE`].
 pub const TABLES: u32 = 32;
+/// Redundant unsigned integer range masks, clamps, and comparisons removed.
+pub const INT_RANGE: u32 = 64;
+/// Native bitfield, shift, select, and comparison idioms simplified.
+pub const IDIOMS: u32 = 128;
+/// Read-only loads reused across dominated blocks in write-free regions.
+pub const DOM_LOADS: u32 = 256;
+/// Contiguous raw SRV dword loads coalesced into wide vector loads.
+pub const WIDE: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | INT_RANGE | IDIOMS | DOM_LOADS | WIDE;
 /// The passes a program gets when none are named: every pass but [`TABLES`], which measured no gain (Apple
-/// family 10, one pair) and so stays one to ask for (`WINMAC_SHADER_CLEAN_PASSES=63`).
+/// family 10, one pair) and so stays one to ask for (`WINMAC_SHADER_CLEAN_PASSES=1023`).
 pub const ALL: u32 = MODULE & !TABLES;
 
 /// What makes two instructions without an effect the same value.
@@ -208,7 +216,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | INT_RANGE | IDIOMS | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -221,6 +229,9 @@ impl Module {
                     break;
                 }
             }
+        }
+        if passes & WIDE != 0 && self.widen_raw_loads() && passes & (FOLD | REUSE) != 0 {
+            self.merge(passes & !DOM_LOADS);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -867,19 +878,25 @@ impl Module {
         let mut known: HashMap<Key, V> = HashMap::new();
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
+        // Dominator-scoped reads for `DOM_LOADS` when the module has no writes.
+        let mut dom_read: HashMap<Key, V> = HashMap::new();
+        let module_has_writes = (passes & DOM_LOADS != 0) && self.module_has_writes(&effects);
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(Vec<Key>, Vec<Key>, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
+                Step::Leave(keys, dom_keys, learned) => {
                     for k in keys {
                         known.remove(&k);
+                    }
+                    for k in dom_keys {
+                        dom_read.remove(&k);
                     }
                     for v in learned.bits {
                         facts.bits.remove(&v);
@@ -891,6 +908,7 @@ impl Module {
                 }
             };
             let mut added = Vec::new();
+            let mut dom_added = Vec::new();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -961,6 +979,20 @@ impl Module {
                     changed = true;
                     continue;
                 }
+                if passes & INT_RANGE != 0
+                    && let Some(v) = self.simplify_int_range(i)
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                if passes & IDIOMS != 0
+                    && let Some(v) = self.simplify_idioms(i, &mut changed)
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
                 let mut class = self.class(&effects, i);
                 if passes & TABLES != 0
                     && class == Effect::Reads
@@ -981,6 +1013,20 @@ impl Module {
                     }
                     known.insert(key.clone(), V::Inst(i));
                     added.push(key);
+                }
+                // Write-free module: reuse read-only loads across dominated blocks.
+                if passes & DOM_LOADS != 0
+                    && !module_has_writes
+                    && class == Effect::Reads
+                    && let Some(key) = self.key(i)
+                {
+                    if let Some(&first) = dom_read.get(&key) {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    dom_read.insert(key.clone(), V::Inst(i));
+                    dom_added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -1005,7 +1051,7 @@ impl Module {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(added, dom_added, learned));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -1124,6 +1170,423 @@ impl Module {
                 blk.phis.clear();
             }
         }
+    }
+
+    fn module_has_writes(&self, effects: &[Effect]) -> bool {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .any(|&i| self.class(effects, i) == Effect::Writes)
+    }
+
+    fn op_of(&self, v: V) -> Option<&Op> {
+        let V::Inst(i) = v else { return None };
+        Some(&self.insts[i as usize].op)
+    }
+
+    /// Conservative unsigned upper bound for an integer expression.
+    fn unsigned_max(&self, v: V, bits: u32, depth: u32) -> u64 {
+        if let Some((_, k)) = self.int_k(v) {
+            return k;
+        }
+        let full = mask(bits);
+        let V::Inst(i) = v else { return full };
+        if depth == 0 {
+            return full;
+        }
+        let bound = |x| self.unsigned_max(x, bits, depth - 1);
+        let constant = |x| self.int_k(x).map(|(_, k)| k);
+        let op = &self.insts[i as usize].op;
+        match *op {
+            Op::Bin(Bin::And, a, b) => {
+                let a = bound(a);
+                if a == 0 { 0 } else { a.min(bound(b)) }
+            }
+            Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                let possible = |x| {
+                    constant(x).unwrap_or_else(|| {
+                        u64::MAX.checked_shr(bound(x).leading_zeros()).unwrap_or(0)
+                    })
+                };
+                let a = possible(a);
+                if a == full { full } else { a | possible(b) }
+            }
+            Op::Bin(Bin::Add, a, b) => bound(a).saturating_add(bound(b)).min(full),
+            Op::Bin(Bin::Mul, a, b) => bound(a).saturating_mul(bound(b)).min(full),
+            Op::Bin(Bin::LShr | Bin::Shl, a, b) => {
+                let Some(n) = constant(b).filter(|&n| n < u64::from(bits)) else {
+                    return full;
+                };
+                let max = bound(a);
+                if matches!(op, Op::Bin(Bin::LShr, ..)) {
+                    max >> n
+                } else if max <= full >> n {
+                    max << n
+                } else {
+                    full & (full << n)
+                }
+            }
+            Op::Cast(Cast::ZExt, x) => {
+                let from = self.int_bits(self.type_of(x)).expect("integer extension");
+                self.unsigned_max(x, from, depth - 1)
+            }
+            Op::Select(_, a, b) => {
+                let a_max = bound(a);
+                if a_max == full { full } else { a_max.max(bound(b)) }
+            }
+            Op::Phi(ref incoming) if !incoming.is_empty() => {
+                let mut max = 0;
+                for &(x, _) in incoming {
+                    max = max.max(bound(x));
+                    if max == full {
+                        break;
+                    }
+                }
+                max
+            }
+            Op::Call(f, ref args) => {
+                let name = self.funcs[f as usize].name.as_str();
+                if name == "dx.op.legacyF32ToF16"
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(130)
+                {
+                    0xFFFF
+                } else if name == "dx.op.binary.i32"
+                    && let &[opcode, a, b] = args.as_slice()
+                {
+                    match self.int_value(opcode) {
+                        Some(40) => bound(a).min(bound(b)),
+                        Some(39) => bound(a).max(bound(b)),
+                        _ => full,
+                    }
+                } else {
+                    full
+                }
+            }
+            _ => full,
+        }
+    }
+
+    fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if let Some((_, k)) = self.int_k(v) {
+            return k.trailing_zeros() >= count;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let aligned = |x| self.low_bits_zero(x, count, depth - 1);
+        match self.op_of(v) {
+            Some(&Op::Bin(Bin::Shl, x, s)) => self.int_k(s).is_some_and(|(bits, s)| {
+                s < u64::from(bits)
+                    && self.low_bits_zero(x, count.saturating_sub(s as u32), depth - 1)
+            }),
+            Some(&Op::Bin(Bin::Mul, a, b)) => {
+                if let Some((_, k)) = self.int_k(a) {
+                    k == 0
+                        || self.low_bits_zero(b, count.saturating_sub(k.trailing_zeros()), depth - 1)
+                } else if let Some((_, k)) = self.int_k(b) {
+                    k == 0
+                        || self.low_bits_zero(a, count.saturating_sub(k.trailing_zeros()), depth - 1)
+                } else {
+                    aligned(a) || aligned(b)
+                }
+            }
+            Some(&Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b))
+            | Some(&Op::Select(_, a, b)) => aligned(a) && aligned(b),
+            Some(&Op::Bin(Bin::And, a, b)) => aligned(a) || aligned(b),
+            _ => false,
+        }
+    }
+
+    fn aligned_const_offset(&self, v: V) -> Option<(V, u32)> {
+        let &Op::Bin(op, a, b) = self.op_of(v)? else {
+            return None;
+        };
+        if !matches!(op, Bin::Add | Bin::Or) {
+            return None;
+        }
+        let (base, k) = if let Some((32, k)) = self.int_k(b) {
+            (a, k as u32)
+        } else if let Some((32, k)) = self.int_k(a) {
+            (b, k as u32)
+        } else {
+            return None;
+        };
+        if op == Bin::Or {
+            let m = u32::BITS - k.leading_zeros();
+            if m >= 32 || !self.low_bits_zero(base, m, 6) {
+                return None;
+            }
+        }
+        Some((base, k))
+    }
+
+    fn raw_chunk_cannot_wrap(&self, chunk_addr: V, n: u32) -> bool {
+        if n <= 1 {
+            return true;
+        }
+        let span = 4 * (n - 1);
+        if self.unsigned_max(chunk_addr, 32, 8) <= u64::from(u32::MAX - span) {
+            return true;
+        }
+        let min_bits = if n <= 2 { 3 } else { 4 };
+        if self.low_bits_zero(chunk_addr, min_bits, 8) {
+            return true;
+        }
+        if let Some((base, off)) = self.aligned_const_offset(chunk_addr) {
+            for bits in min_bits..=12 {
+                let align = 1u32 << bits;
+                if (off & (align - 1)) + 4 * n <= align && self.low_bits_zero(base, bits, 8) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// [`INT_RANGE`]: eliminates redundant unsigned bitmasks, clamps, and
+    /// constant-outcome unsigned comparisons using [`Self::unsigned_max`].
+    fn simplify_int_range(&mut self, i: u32) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        match self.insts[i as usize].op.clone() {
+            Op::Bin(Bin::And, a, b) => {
+                let bits = self.int_bits(ty)?;
+                for (val, m_v) in [(a, b), (b, a)] {
+                    if let Some((_, m)) = self.int_k(m_v)
+                        && m != 0
+                        && (m & m.wrapping_add(1)) == 0
+                        && self.unsigned_max(val, bits, 8) <= m
+                    {
+                        return Some(val);
+                    }
+                }
+                None
+            }
+            Op::Cmp(p, a, b) => {
+                let bits = self.int_bits(self.type_of(a))?;
+                let (_, k) = self.int_k(b)?;
+                let max_a = self.unsigned_max(a, bits, 8);
+                let result = match p {
+                    pred::IULT if max_a < k => Some(true),
+                    pred::IULT if k == 0 => Some(false),
+                    pred::IULE if max_a <= k => Some(true),
+                    pred::IUGT if max_a <= k => Some(false),
+                    pred::IUGE if max_a < k => Some(false),
+                    pred::IUGE if k == 0 => Some(true),
+                    pred::EQ if max_a < k => Some(false),
+                    pred::NE if max_a < k => Some(true),
+                    _ => None,
+                };
+                result.map(|b| self.bool(b))
+            }
+            Op::Call(f, args)
+                if self.funcs[f as usize].name == "dx.op.binary.i32" && args.len() == 3 =>
+            {
+                let opcode = self.int_value(args[0])?;
+                let (a, b) = (args[1], args[2]);
+                match opcode {
+                    // umin(a, b)
+                    40 => {
+                        for (val, lim_v) in [(a, b), (b, a)] {
+                            if let Some((_, lim)) = self.int_k(lim_v)
+                                && self.unsigned_max(val, 32, 8) <= lim
+                            {
+                                return Some(val);
+                            }
+                        }
+                        None
+                    }
+                    // umax(a, b)
+                    39 => {
+                        for (val, lim_v) in [(a, b), (b, a)] {
+                            if let Some((_, lim)) = self.int_k(lim_v)
+                                && self.unsigned_max(val, 32, 8) <= lim
+                            {
+                                return Some(lim_v);
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// [`IDIOMS`]: folds select/not, zext-i1 comparisons, chained bitwise
+    /// constants, and chained same-direction shifts.
+    fn simplify_idioms(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        match self.insts[i as usize].op.clone() {
+            Op::Select(c, t, f) => {
+                if self.int_k(t) == Some((1, 1)) && self.int_k(f) == Some((1, 0)) {
+                    return Some(c);
+                }
+                if let Some(&Op::Bin(Bin::Xor, inner, k)) = self.op_of(c)
+                    && self.int_k(k) == Some((1, 1))
+                {
+                    self.insts[i as usize].op = Op::Select(inner, f, t);
+                    *changed = true;
+                }
+                None
+            }
+            Op::Cmp(pred::NE, a, b) if self.int_k(b).is_some_and(|(_, k)| k == 0) => {
+                if let Some(&Op::Cast(Cast::ZExt, inner)) = self.op_of(a)
+                    && self.int_bits(self.type_of(inner)) == Some(1)
+                {
+                    return Some(inner);
+                }
+                None
+            }
+            Op::Bin(op @ (Bin::And | Bin::Or | Bin::Xor), a, b) => {
+                let (bits, k2) = self.int_k(b)?;
+                let &Op::Bin(inner_op, x, k1_v) = self.op_of(a)? else {
+                    return None;
+                };
+                if inner_op != op {
+                    return None;
+                }
+                let (_, k1) = self.int_k(k1_v)?;
+                let combined = match op {
+                    Bin::And => k1 & k2,
+                    Bin::Or => k1 | k2,
+                    Bin::Xor => k1 ^ k2,
+                    _ => unreachable!(),
+                } & mask(bits);
+                let kc = self.int_const(ty, combined as i64);
+                self.insts[i as usize].op = Op::Bin(op, x, kc);
+                *changed = true;
+                None
+            }
+            Op::Bin(op @ (Bin::Shl | Bin::LShr), a, b) => {
+                let (bits, s2) = self.int_k(b)?;
+                let &Op::Bin(inner_op, x, s1_v) = self.op_of(a)? else {
+                    return None;
+                };
+                if inner_op != op {
+                    return None;
+                }
+                let (_, s1) = self.int_k(s1_v)?;
+                let total = s1.saturating_add(s2);
+                if total < u64::from(bits) {
+                    let kc = self.int_const(ty, total as i64);
+                    self.insts[i as usize].op = Op::Bin(op, x, kc);
+                    *changed = true;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// [`WIDE`]: within each write-free segment of a block, coalesces
+    /// contiguous single-dword `dx.op.rawBufferLoad.f32` calls on the same
+    /// handle into 2-, 3-, or 4-dword vector loads when non-wrapping.
+    fn widen_raw_loads(&mut self) -> bool {
+        let Some(raw_f) = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.rawBufferLoad.f32")
+            .map(|i| i as u32)
+        else {
+            return false;
+        };
+        let effects = self.effects();
+        let mut any_changed = false;
+        let mut extract_rewrites: HashMap<u32, (V, u32)> = HashMap::new();
+
+        for b in 0..self.blocks.len() {
+            let body = self.blocks[b].body.clone();
+            // Split body into write-free segments.
+            let mut seg_start = 0;
+            while seg_start < body.len() {
+                let mut seg_end = seg_start;
+                while seg_end < body.len() && self.class(&effects, body[seg_end]) != Effect::Writes
+                {
+                    seg_end += 1;
+                }
+                // Collect candidate 1-dword rawBufferLoad.f32 instructions in this segment.
+                // Key: (handle, base_opt) -> Vec<(const_off, pos, inst_id, addr_v)>
+                let mut groups: HashMap<(V, Option<V>), Vec<(u32, usize, u32, V)>> = HashMap::new();
+                for (pos, &id) in body[seg_start..seg_end].iter().enumerate() {
+                    let Op::Call(f, ref args) = self.insts[id as usize].op else {
+                        continue;
+                    };
+                    if f != raw_f || args.len() != 6 {
+                        continue;
+                    }
+                    if self.int_value(args[0]) != Some(139)
+                        || self.int_value(args[4]) != Some(1)
+                        || self.int_value(args[5]) != Some(4)
+                    {
+                        continue;
+                    }
+                    let handle = args[1];
+                    let addr = args[2];
+                    let (base, off) = if let Some((32, k)) = self.int_k(addr) {
+                        (None, k as u32)
+                    } else if let Some((base, k)) = self.aligned_const_offset(addr) {
+                        (Some(base), k)
+                    } else {
+                        (Some(addr), 0)
+                    };
+                    groups
+                        .entry((handle, base))
+                        .or_default()
+                        .push((off, pos, id, addr));
+                }
+                for mut entries in groups.into_values() {
+                    if entries.len() < 2 {
+                        continue;
+                    }
+                    entries.sort_by_key(|&(off, pos, _, _)| (off, pos));
+                    // Deduplicate same offsets (LOADS handles identical offsets).
+                    entries.dedup_by_key(|e| e.0);
+                    let mut i = 0;
+                    while i < entries.len() {
+                        let (base_off, first_pos, first_id, first_addr) = entries[i];
+                        let mut run = 1u32;
+                        while run < 4
+                            && i + (run as usize) < entries.len()
+                            && entries[i + (run as usize)].0 == base_off.wrapping_add(4 * run)
+                            && entries[i + (run as usize)].1 > first_pos
+                        {
+                            run += 1;
+                        }
+                        if run >= 2 && self.raw_chunk_cannot_wrap(first_addr, run) {
+                            let new_mask = self.i8(((1u32 << run) - 1) as u8);
+                            if let Op::Call(_, ref mut args) = self.insts[first_id as usize].op {
+                                args[4] = new_mask;
+                            }
+                            for k in 1..run {
+                                let merged_id = entries[i + (k as usize)].2;
+                                extract_rewrites.insert(merged_id, (V::Inst(first_id), k));
+                            }
+                            any_changed = true;
+                            i += run as usize;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                seg_start = seg_end + 1;
+            }
+        }
+        if !any_changed {
+            return false;
+        }
+        // Rewrite `Extract(merged_load, 0)` -> `Extract(first_load, k)`.
+        for inst in &mut self.insts {
+            if let Op::Extract(V::Inst(src), 0) = inst.op
+                && let Some(&(new_load, lane)) = extract_rewrites.get(&src)
+            {
+                inst.op = Op::Extract(new_load, lane);
+            }
+        }
+        true
     }
 }
 
@@ -2123,6 +2586,8 @@ mod tests {
                 LOADS,
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
+                INT_RANGE | IDIOMS | DEAD,
+                DOM_LOADS | WIDE | DEAD,
                 ALL,
             ] {
                 let mut m = random_program(seed);
@@ -2139,5 +2604,59 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn int_range_and_idioms_eliminate_redundant_masks_and_selects() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let x = m.call(b, reads, vec![one, two]);
+        let m15 = m.i32(0xF);
+        let m255 = m.i32(0xFF);
+        let low = m.bin(b, Bin::And, x, m15);
+        // Redundant wider mask: `unsigned_max(low) == 15 <= 255`.
+        let redundant = m.bin(b, Bin::And, low, m255);
+        // Constant-outcome compare: `low < 16` is always true.
+        let k16 = m.i32(16);
+        let always_lt = m.cmp(b, pred::IULT, redundant, k16);
+        let t = m.bool(true);
+        let f = m.bool(false);
+        let sel = m.select(b, always_lt, t, f);
+        let i32t = m.int(32);
+        let ext = m.cast(b, Cast::ZExt, sel, i32t);
+        m.call(b, writes, vec![redundant, ext]);
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | INT_RANGE | IDIOMS | DEAD);
+        assert_eq!(body(&m, b), 3, "only read, & 0xF, and write should remain");
+    }
+
+    #[test]
+    fn dom_loads_reuses_read_across_dominated_block_when_write_free() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let reads = m.function("dx.op.bufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let r0 = m.call(b0, reads, vec![one, two]);
+        m.terminate(b0, Term::Br(b1));
+        let r1 = m.call(b1, reads, vec![one, two]);
+        let sum = m.bin(b1, Bin::Add, r0, r1);
+        let _ = sum;
+        m.terminate(b1, Term::Ret);
+        m.optimise(DOM_LOADS);
+        assert_eq!(m.blocks[b1].body.len(), 1, "dominated load should be reused");
     }
 }
