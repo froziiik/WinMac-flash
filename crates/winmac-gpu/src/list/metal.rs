@@ -2798,19 +2798,15 @@ fn barrier_apply(
     });
 }
 
-/// `WINMAC_METAL_BARRIER_GROUPS=1`: the title's barrier groups are read for the textures they name. Off unless
-/// set: a group call is then a barrier about everything, as before.
-///
-/// The records' layout: the title
-/// records its orderings as groups only, PC `D3D12_BARRIER_GROUP`s of buffer and texture barriers. A D3D12 host
-/// would take them as they are; here they only say what a barrier is about. As a barrier about everything, each ran
-/// every waiting clear as a pass of its own. Each frame the title clears its back buffer, states a barrier on
-/// it (to a shader's read and back, in one call) and draws the frame into it with one quad: the clear was a
-/// pass that stored the target for the next to load. In the menus and on the loading screens the back buffer
-/// is 3840x2160, in the game 1280x720.
+/// `WINMAC_METAL_BARRIER_GROUPS` (default on; `=0` disables): the title's
+/// barrier groups are read for the textures they name so unrelated pending
+/// clears are not flushed as global barriers.
 fn barrier_groups_read() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("WINMAC_METAL_BARRIER_GROUPS") || barrier_groups_filter())
+    *ON.get_or_init(|| {
+        std::env::var_os("WINMAC_METAL_BARRIER_GROUPS").as_deref() != Some(std::ffi::OsStr::new("0"))
+            || barrier_groups_filter()
+    })
 }
 
 /// `WINMAC_METAL_BARRIER_FILTER=1`: skip enhanced barrier groups whose every record is a pure no-op

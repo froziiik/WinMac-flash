@@ -176,6 +176,7 @@ fn serve(shared: Shared) {
         unknown_formats: HashSet::new(),
         parked: Vec::new(),
         open: None,
+        barrier_pending: false,
         event: match device_event(&shared) {
             Some(e) => e,
             None => return,
@@ -264,6 +265,9 @@ struct Server {
     /// Ours, which D3DMetal's queue waits for ([`Cmd::BeforeD3D`]).
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     barrier: BarrierKind,
+    /// Deferred compute barrier; coalesces adjacent `Cmd::Barrier` entries and
+    /// drops trailing barriers before encoder close/commit.
+    barrier_pending: bool,
     /// Buffers made resident in every encoder ([`Cmd::Resident`]).
     resident: Vec<u32>,
     /// Buffers made untracked (`WINMAC_METAL_UNTRACKED=1`; being measured).
@@ -486,6 +490,7 @@ impl Server {
 
     fn open_buffer(&mut self, shared: &Shared) -> Option<&CommandBuffer> {
         self.end_pass();
+        self.barrier_pending = false;
         if let Some((_, enc)) = &mut self.open
             && let Some(e) = enc.take()
         {
@@ -501,9 +506,38 @@ impl Server {
         self.open.as_ref().map(|(cb, _)| cb)
     }
 
+    fn flush_pending_barrier(&mut self, shared: &Shared) -> bool {
+        if !std::mem::take(&mut self.barrier_pending) {
+            return true;
+        }
+        match self.barrier {
+            BarrierKind::Encoder => {
+                if let Some((cb, Some(enc))) = self.open.take() {
+                    enc.endEncoding();
+                    match self.encoder(&cb) {
+                        Some(e) => self.open = Some((cb, Some(e))),
+                        None => {
+                            shared.fail("no compute encoder");
+                            return false;
+                        }
+                    }
+                }
+            }
+            BarrierKind::Scope | BarrierKind::Concurrent => {
+                if let Some((_, Some(enc))) = &self.open {
+                    enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                }
+            }
+        }
+        true
+    }
+
     /// An open command buffer with a compute encoder; false if Metal made none.
     fn open_encoder(&mut self, shared: &Shared) -> bool {
         self.end_pass();
+        if !self.flush_pending_barrier(shared) {
+            return false;
+        }
         if self.open.is_none() {
             let Some(cb) = self.queue.commandBuffer() else {
                 shared.fail("no command buffer");
@@ -947,6 +981,7 @@ impl Server {
     /// is done); with `signal`, our event reaches it too.
     fn commit(&mut self, shared: &Shared, fence: u64, signal: bool) {
         self.end_pass();
+        self.barrier_pending = false;
         let cb = match self.open.take() {
             Some((cb, enc)) => {
                 if let Some(e) = enc {
@@ -1789,23 +1824,11 @@ impl Server {
             },
             Cmd::WriteValues { writes } => self.write_values(shared, writes),
             Cmd::CopyBuffers { copies } => self.copy_buffers(shared, copies),
-            Cmd::Barrier => match self.barrier {
-                // A new encoder: Metal orders encoders in a command buffer.
-                BarrierKind::Encoder => {
-                    if let Some((cb, Some(enc))) = self.open.take() {
-                        enc.endEncoding();
-                        match self.encoder(&cb) {
-                            Some(e) => self.open = Some((cb, Some(e))),
-                            None => shared.fail("no compute encoder"),
-                        }
-                    }
+            Cmd::Barrier => {
+                if matches!(self.open, Some((_, Some(_)))) {
+                    self.barrier_pending = true;
                 }
-                BarrierKind::Scope | BarrierKind::Concurrent => {
-                    if let Some((_, Some(enc))) = &self.open {
-                        enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-                    }
-                }
-            },
+            }
             Cmd::Commit { fence } => self.commit(shared, fence, false),
             Cmd::MakeRender { desc, reply } => {
                 // Its stages may still be converting: made when they are, so
