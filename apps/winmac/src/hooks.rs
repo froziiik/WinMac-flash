@@ -768,6 +768,31 @@ pub fn title_settings(base: usize) {
     }
 }
 
+/// `WINMAC_NO_SPEED_DROP=1`: holds the title's texture streaming speed threshold (`winmac_hle::speeddrop`).
+/// The threshold is data, with no code of its own to compare, so it is held only where the functions the table
+/// names around the image are the code it has. Call before any of them is detoured.
+pub fn speed_drop(base: usize) {
+    if !winmac_hle::speeddrop::asked() {
+        return;
+    }
+    static UNUSED: AtomicUsize = AtomicUsize::new(0);
+    let hooks = winmac_game::hooks::hooks();
+    let (Some(motion), Some(m), Some(list)) = (hooks.motion_state, hooks.settings.as_ref(), hooks.instance_list.as_ref()) else {
+        return;
+    };
+    let known = [
+        ("frame_settings_mgr_apply", &m.apply, 0, &UNUSED),
+        ("frame_settings_mgr_needs_update", &m.needs_update, 0, &UNUSED),
+        ("instance_list_add", &list.add, 0, &UNUSED),
+    ];
+    if group_matches(base, &known) {
+        // SAFETY: the image is mapped at `base` for the process's life, and its code is the table's.
+        unsafe { winmac_hle::speeddrop::install(base + motion) };
+    } else {
+        tracing::warn!("speed drop: not held, this executable is not the one the table is for (WINMAC_NO_SPEED_DROP)");
+    }
+}
+
 /// Opt-in bounded append guard for the 47,500-entry instance array (`WINMAC_INSTANCE_LIST_GUARD=1`).
 pub fn install_instance_list_guard(base: usize, size_of_image: usize) {
     if std::env::var_os("WINMAC_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {

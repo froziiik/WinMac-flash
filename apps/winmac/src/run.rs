@@ -838,6 +838,8 @@ pub fn run(
     if !custom_render_scale {
         crate::hooks::render_mode(image.base(), image.info().size_of_image as usize);
     }
+    // `WINMAC_NO_SPEED_DROP=1`: ahead of the detours below, which change the code it compares.
+    crate::hooks::speed_drop(image.base());
     // `WINMAC_CROWD_DENSITY`, `WINMAC_TRAFFIC_DENSITY`, `WINMAC_DRAW_SCALE`: nothing is placed with none set.
     crate::hooks::population(image.base());
     crate::hooks::draw_scale(image.base());
