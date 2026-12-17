@@ -122,6 +122,42 @@ impl Drop for TempBuffer {
     }
 }
 
+/// Slots (8 bytes each) in a pooled Metal occlusion visibility buffer arena.
+const VIS_ARENA_SLOTS: usize = 512;
+const VIS_ARENA_BYTES: usize = VIS_ARENA_SLOTS * 8;
+const VIS_ARENAS_KEPT: usize = 32;
+static VIS_ARENAS: std::sync::Mutex<Vec<crate::metal::SharedBuffer>> = std::sync::Mutex::new(Vec::new());
+
+/// A shared Metal buffer holding 8-byte occlusion query visibility slots for a
+/// segment, returned to [`VIS_ARENAS`] once the segment drops after GPU completion.
+struct VisArena(crate::metal::SharedBuffer);
+
+impl Drop for VisArena {
+    fn drop(&mut self) {
+        if self.0.handle == 0 {
+            return;
+        }
+        {
+            let mut idle = VIS_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < VIS_ARENAS_KEPT {
+                idle.push(self.0);
+                return;
+            }
+        }
+        if let Some(m) = crate::metal::metal() {
+            m.release(self.0.handle);
+        }
+    }
+}
+
+/// Whether native Metal occlusion queries (`MTLVisibilityResultMode`) are enabled.
+/// Enabled by default; set `WINMAC_METAL_OCCLUSION_QUERIES=0` to fall back to the
+/// static `1 << 20` placeholder.
+fn metal_occlusion_queries() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WINMAC_METAL_OCCLUSION_QUERIES").is_none_or(|v| v != "0"))
+}
+
 /// CPU-to-GPU staging copy for a `CopyTextureRegion` whose source title buffer
 /// lives outside wrapped memory: filled from title memory at submission time.
 pub(crate) struct BufferUpload {
@@ -224,6 +260,12 @@ pub(crate) struct Segment {
     gpu_writes: Vec<(usize, usize)>,
     /// Temporary GPU buffers (e.g. uncompressed <-> BC texture copies).
     temp_buffers: Vec<TempBuffer>,
+    /// Shared Metal visibility buffers for occlusion query segments, kept alive
+    /// until this segment finishes on the GPU and its `after` writes run.
+    vis_arenas: Vec<VisArena>,
+    vis_used: usize,
+    /// Query heaps' answer tables referenced by `after`, kept alive until completion.
+    query_answers: Vec<Arc<crate::query::Answers>>,
     /// List upload allocations (0x4a0) kept alive until this segment finishes on the GPU.
     uploads: Vec<Arc<super::Upload>>,
     /// `WINMAC_METAL_RT`: the Metal structures and layer buffers its build and view commands
@@ -274,6 +316,38 @@ impl Segment {
             let dst = unsafe { std::slice::from_raw_parts_mut(u.dst_ptr, u.len) };
             let _ = crate::host::read_into(u.src_va as *const u8, dst);
         }
+        for (i, arena) in self.vis_arenas.iter().enumerate() {
+            let slots = if i + 1 == self.vis_arenas.len() { self.vis_used } else { VIS_ARENA_SLOTS };
+            if slots > 0 {
+                // SAFETY: `arena.0.cpu` points to a shared Metal buffer of `VIS_ARENA_BYTES`.
+                unsafe { std::ptr::write_bytes(arena.0.cpu as *mut u8, 0, slots * 8) };
+            }
+        }
+    }
+
+    fn vis_arena_full(&self) -> bool {
+        self.vis_arenas.is_empty() || self.vis_used >= VIS_ARENA_SLOTS
+    }
+
+    /// Allocates one 8-byte visibility result slot: `(buffer_handle, byte_offset, cpu_ptr)`.
+    fn vis_slot(&mut self) -> Option<(Handle, u64, usize)> {
+        if self.vis_arena_full() {
+            let idle = VIS_ARENAS.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let buf = match idle {
+                Some(b) => b,
+                None => crate::metal::metal()?.new_buffer(VIS_ARENA_BYTES)?,
+            };
+            self.vis_arenas.push(VisArena(buf));
+            self.vis_used = 0;
+        }
+        let a = self.vis_arenas.last()?;
+        let slot = self.vis_used;
+        self.vis_used += 1;
+        let off = slot * 8;
+        let ptr = a.0.cpu + off;
+        // SAFETY: inside the shared visibility buffer.
+        unsafe { (ptr as *mut u64).write(0) };
+        Some((a.0.handle, off as u64, ptr))
     }
 
     /// Room for `bytes` of expanded rectangle vertices: the buffer, the offset
@@ -443,6 +517,10 @@ pub(crate) struct Recording {
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
+    /// Metal visibility buffer handle bound to the open render pass (0: none).
+    pass_vis_buf: Handle,
+    /// Active occlusion queries on this command list.
+    queries: crate::query::MetalQueries,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `move_epoch` change so every hit is already pinned
     /// in `self.current.pins`).
@@ -492,6 +570,8 @@ impl Default for Recording {
             pass_blend_dirty: false,
             pass_sref_dirty: false,
             pass_vb_valid: 0,
+            pass_vis_buf: 0,
+            queries: crate::query::MetalQueries::default(),
             cache_epoch: 0,
             wrap_cache: [None; 8],
             wrap_cache_next: 0,
@@ -691,8 +771,40 @@ impl Recording {
         Some(p)
     }
 
+    fn end_query_segment(&mut self) {
+        if self.queries.end_segment() && self.pass.is_some() {
+            self.current.stream.visibility(0, 0, 0);
+        }
+    }
+
+    fn begin_query_segment(&mut self) {
+        if !self.queries.has_open() || self.queries.has_active() || self.pass.is_none() {
+            return;
+        }
+        if self.pass_vis_buf != 0 && self.current.vis_arena_full() {
+            // A Metal render pass supports only one `visibilityResultBuffer`;
+            // end the pass so the next draw opens a fresh pass with the new arena.
+            self.end_pass();
+            return;
+        }
+        let slot = self.current.vis_slot();
+        if let Some((mode, buf, off)) = self.queries.begin_segment(slot) {
+            self.pass_vis_buf = buf;
+            self.current.stream.visibility(mode, buf, off);
+        }
+    }
+
+    fn note_query_draw(&mut self, ran: bool) {
+        if self.queries.has_open() {
+            self.queries.note_draw(ran);
+        }
+    }
+
     fn end_pass(&mut self) {
-        if self.pass.take().is_some() {
+        if self.pass.is_some() {
+            self.end_query_segment();
+            self.pass = None;
+            self.pass_vis_buf = 0;
             self.current.stream.end_pass();
             self.reset_pass_state();
             // `WINMAC_WIRE_OVERLAY`: the pass's wires, while what their draws read is still theirs.
@@ -709,7 +821,7 @@ impl Recording {
     /// `done`.
     #[cfg_attr(not(test), allow(dead_code))]
     fn close(&mut self) {
-        self.close_with(Vec::new());
+        self.close_with(Vec::new(), false);
     }
 
     fn note_texback(&mut self, resource: This) {
@@ -844,9 +956,14 @@ impl Recording {
         }
     }
 
-    fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
+    fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>, cut: bool) {
         self.flush_pending_clears("close_with");
         self.end_pass();
+        if cut {
+            self.queries.hand_over(&mut self.current.after, &mut self.current.query_answers);
+        } else {
+            self.queries.close(&mut self.current.after, &mut self.current.query_answers);
+        }
         if !self.texback_targets.is_empty() {
             self.current.stream.barrier();
             for target in self.texback_targets.drain(..) {
@@ -1593,6 +1710,7 @@ impl Recording {
         self.pass = Some(key);
         self.pass_wires.clear();
         self.reset_pass_state();
+        self.begin_query_segment();
         true
     }
 
@@ -2062,7 +2180,7 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
     let done = with_state(this, |r| {
-        r.close_with(uploads);
+        r.close_with(uploads, false);
         r.done.clone()
     });
     // SAFETY: called from the list's own methods; publishes closed segments
@@ -2308,18 +2426,24 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
             let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first))).is_some() {
+            let ran = rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first))).is_some();
+            if ran {
                 r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
             }
+            r.note_query_draw(ran);
             return;
         }
         let Ok(geometry) = r.geometry_draw() else {
+            r.note_query_draw(false);
             return;
         };
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
+            r.note_query_draw(false);
             return;
         };
-        if let Some(p) = r.bind_draw() {
+        let bound = r.bind_draw();
+        let ran = bound.is_some();
+        if let Some(p) = bound {
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {
@@ -2329,6 +2453,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
                 }
             }
         }
+        r.note_query_draw(ran);
     });
 }
 
@@ -2337,17 +2462,27 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
     super::count_masked(this);
     with(this, |r| {
         let Ok(geometry) = r.geometry_draw() else {
+            r.note_query_draw(false);
             return;
         };
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
+            r.note_query_draw(false);
             return;
         };
-        let Some((address, size, format)) = r.index else { return };
+        let Some((address, size, format)) = r.index else {
+            r.note_query_draw(false);
+            return;
+        };
         crate::metal::pages::name_holding(address, u64::from(size));
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
-        let Some(place) = r.translate_cached(address, u64::from(size)) else { return };
-        if let Some(p) = r.bind_draw() {
+        let Some(place) = r.translate_cached(address, u64::from(size)) else {
+            r.note_query_draw(false);
+            return;
+        };
+        let bound = r.bind_draw();
+        let ran = bound.is_some();
+        if let Some(p) = bound {
             match geometry {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
@@ -2368,6 +2503,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 }
             }
         }
+        r.note_query_draw(ran);
     });
 }
 
@@ -2375,11 +2511,14 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
     super::count_masked(this);
     with(this, |r| {
-        if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
+        let bound = r.bind_draw().filter(|p| p.mesh);
+        let ran = bound.is_some();
+        if let Some(p) = bound {
             let emit = |s: &mut crate::metal::Stream| s.draw_mesh([x, y, z], p.threads);
             emit(&mut r.current.stream);
             r.capture_wire(p, &emit);
         }
+        r.note_query_draw(ran);
     });
 }
 
@@ -3880,6 +4019,7 @@ impl Recording {
                 if let Some((_, _, _, _, idx_va, idx_len)) = rect_index {
                     self.current.stream.fix_place(10, 11, idx_va, idx_len);
                 }
+                self.note_query_draw(true);
                 return true;
             }
         }
@@ -3931,6 +4071,7 @@ impl Recording {
         if geometry.is_none() {
             self.capture_wire(p, &emit);
         }
+        self.note_query_draw(true);
         true
     }
 }
@@ -4704,7 +4845,7 @@ fn wait(this: This, wait: ValueWait) {
     let uploads = list_uploads(this);
     with_state(this, |r| {
         if !r.current.stream.is_empty() || !r.current.after.is_empty() || !r.pending_clears.is_empty() {
-            r.close_with(uploads);
+            r.close_with(uploads, true);
         }
         r.current.waits.push(wait);
     });
@@ -4731,10 +4872,65 @@ extern "system" fn wait64(this: This, address: u64, comparison: u32, reference: 
     wait(this, ValueWait { address, bytes: 8, comparison, reference, mask: u64::MAX });
 }
 
-extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u32, count: u32, buffer: This, offset: u64) {
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    if !metal_occlusion_queries() || (kind != crate::query::OCCLUSION && kind != crate::query::BINARY_OCCLUSION) {
+        return;
+    }
+    let Some(answers) = crate::query::occlusion(heap, index) else {
+        return;
+    };
+    let binary = kind == crate::query::BINARY_OCCLUSION;
+    with_state(this, |r| {
+        if r.queries.begin(answers, index, binary, &mut r.current.after, &mut r.current.query_answers)
+            && r.pass.is_some()
+        {
+            r.current.stream.visibility(0, 0, 0);
+        }
+        r.begin_query_segment();
+    });
+}
+
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    if !metal_occlusion_queries() || (kind != crate::query::OCCLUSION && kind != crate::query::BINARY_OCCLUSION) {
+        return;
+    }
+    let Some(answers) = crate::query::occlusion(heap, index) else {
+        return;
+    };
+    with_state(this, |r| {
+        if r.queries.end(answers, index, &mut r.current.after, &mut r.current.query_answers)
+            && r.pass.is_some()
+        {
+            r.current.stream.visibility(0, 0, 0);
+        }
+        r.begin_query_segment();
+    });
+}
+
+extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) {
     let Some((at, len)) = crate::resource::buffer_bytes(buffer) else { return };
-    // As the D3D12 path: occlusion counts pass (1 << 20), binary ones 1,
-    // timestamps the clock, statistics zero.
+    if metal_occlusion_queries()
+        && let Some((answers, addrs)) = crate::query::resolved(heap, kind, first, count)
+    {
+        let binary = kind == crate::query::BINARY_OCCLUSION;
+        with_state(this, |r| {
+            if !r.current.query_answers.iter().any(|a| Arc::ptr_eq(a, &answers)) {
+                r.current.query_answers.push(answers);
+            }
+            for (i, ans) in addrs.into_iter().enumerate() {
+                let Some(address) = (at as u64).checked_add(offset).and_then(|b| b.checked_add(i as u64 * 8)) else {
+                    break;
+                };
+                if address + 8 <= at as u64 + len {
+                    let what = if binary { Written::BinaryAnswer(ans) } else { Written::Answer(ans) };
+                    r.current.after.push((address, what, 8));
+                }
+            }
+        });
+        return;
+    }
+    // Fallback for non-occlusion queries (timestamps, statistics) or when
+    // `WINMAC_METAL_OCCLUSION_QUERIES=0`.
     let (what, bytes) = super::query_value(kind);
     for i in 0..u64::from(count) {
         let address = at as u64 + offset + i * bytes;
@@ -4749,7 +4945,7 @@ extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u
 
 /// The Metal method table: [`super::list_table`]'s, with these in their slots.
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
-    const METHODS: [(usize, *const ()); 44] = [
+    const METHODS: [(usize, *const ()); 46] = [
         (9, close as *const ()),
         (10, reset as *const ()),
         (12, draw as *const ()),
@@ -4766,6 +4962,8 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         (24, stencil_ref as *const ()),
         (25, set_pipeline as *const ()),
         (26, barrier as *const ()),
+        (28, begin_query as *const ()),
+        (29, end_query as *const ()),
         (30, resolve_queries as *const ()),
         (32, heaps as *const ()),
         (35, compute_table as *const ()),
@@ -5286,7 +5484,7 @@ mod tests {
                 r.pipeline = 0x1234;
                 r.arg_buf.reserve(64);
                 r.current.stream.barrier();
-                r.close_with(Vec::new());
+                r.close_with(Vec::new(), false);
                 r.done.clone()
             })
         };
@@ -5322,7 +5520,7 @@ mod tests {
             slot.with_recording_mut(|r| {
                 assert_eq!(r.pipeline, 0x5678);
                 r.current.stream.barrier();
-                r.close_with(Vec::new());
+                r.close_with(Vec::new(), false);
                 r.done.clone()
             })
         };
@@ -5338,7 +5536,7 @@ mod tests {
         let done = unsafe {
             slot.with_recording_mut(|r| {
                 r.current.stream.barrier();
-                r.close_with(Vec::new());
+                r.close_with(Vec::new(), false);
                 r.done.clone()
             })
         };

@@ -92,6 +92,9 @@ pub(crate) enum Kind {
     ClearRect = 44,
     /// `WINMAC_WIRE_OVERLAY`: darkens an upscaled output by a wire coverage target ([`Stream::wire_resolve`]).
     WireResolve = 45,
+    /// Occlusion query visibility mode: mode (0 disabled, 1 boolean, 2 counting),
+    /// visibility buffer handle (0 when disabled), byte offset (8-byte aligned).
+    Visibility = 46,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -733,6 +736,14 @@ impl Stream {
 
     pub(crate) fn end_pass(&mut self) {
         self.push(Kind::EndPass, &[]);
+    }
+
+    /// Sets the render pass's occlusion query visibility result mode:
+    /// `mode` 0 = disabled, 1 = boolean, 2 = counting; `buffer` is the shared
+    /// visibility result `MTLBuffer` handle (0 when disabled); `offset` is an
+    /// 8-byte-aligned byte offset into `buffer`.
+    pub(crate) fn visibility(&mut self, mode: u64, buffer: Handle, offset: u64) {
+        self.push(Kind::Visibility, &[mode, buffer, offset]);
     }
 
     pub(crate) fn render_pipeline(&mut self, pipeline: Handle, depth_stencil: Handle) {

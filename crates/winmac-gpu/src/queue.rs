@@ -604,6 +604,17 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// Stores `v` atomically into an internal query answer (`query::Answers`).
+    Own(u64),
+    /// Reads a 64-bit sample count from a held visibility buffer slot at `from`
+    /// and adds it atomically to an internal query answer (`query::Answers`).
+    Add(usize),
+    /// Loads a completed occlusion query count from `query::Answers` at `from`
+    /// and stores it into title memory.
+    Answer(usize),
+    /// Loads a completed occlusion query count from `query::Answers` at `from`
+    /// and stores `0` or `1` into title memory (binary occlusion).
+    BinaryAnswer(usize),
 }
 
 impl Written {
@@ -617,6 +628,20 @@ impl Written {
                 (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
             }
             Written::SystemTimestamp => system_timestamp(),
+            Written::Own(v) => {
+                // SAFETY: `at` is an `AtomicU64` inside a `query::Answers` held by the segment.
+                unsafe { &*(at as *const AtomicU64) }.store(v, Ordering::Relaxed);
+                return;
+            }
+            Written::Add(from) => {
+                // SAFETY: `from` is an 8-byte visibility slot in a `VisArena` held by the segment,
+                // written by the GPU before completion; `at` is an `AtomicU64` inside a held `query::Answers`.
+                let delta = unsafe { (from as *const u64).read_unaligned() };
+                unsafe { &*(at as *const AtomicU64) }.fetch_add(delta, Ordering::Relaxed);
+                return;
+            }
+            Written::Answer(from) => crate::query::landed(from),
+            Written::BinaryAnswer(from) => u64::from(crate::query::landed(from) != 0),
         };
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {

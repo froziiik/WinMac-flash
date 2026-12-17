@@ -56,6 +56,10 @@ impl Object {
             refs: AtomicU32::new(0),
         }
     }
+
+    pub(crate) fn table(&self) -> *const *const () {
+        self.functions
+    }
 }
 
 pub(crate) type This = *const Object;
