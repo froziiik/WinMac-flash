@@ -16,6 +16,7 @@
 //! misses (untracked memory) is not uploaded.
 
 mod assist;
+pub(crate) mod detile_gpu;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -1322,6 +1323,12 @@ pub(crate) fn remove_slot(t: &MetalTexture) {
     }
 }
 
+struct DetileJob {
+    src_buf: Handle,
+    src_off: u64,
+    params: [u32; 24],
+}
+
 struct UploadCmd {
     buf: Handle,
     offset: u64,
@@ -1332,6 +1339,27 @@ struct UploadCmd {
     slice: u32,
     origin: [u32; 3],
     size: [u32; 3],
+    detile: Option<DetileJob>,
+}
+
+fn emit_upload_wave(stream: &mut Stream, cmds: &[UploadCmd]) {
+    if detile_gpu::batch_enabled() {
+        for c in cmds {
+            if let Some(d) = &c.detile {
+                stream.detile_bc(d.src_buf, d.src_off, c.buf, c.offset, &d.params);
+            }
+        }
+        for c in cmds {
+            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+        }
+    } else {
+        for c in cmds {
+            if let Some(d) = &c.detile {
+                stream.detile_bc(d.src_buf, d.src_off, c.buf, c.offset, &d.params);
+            }
+            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+        }
+    }
 }
 
 /// Dirty pages/checksum taken for one texture in Phase 1 before parallel detiling.
@@ -1415,15 +1443,15 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 (cmds, batch.finish())
             })
             .collect();
+        let mut all_cmds = Vec::new();
         let mut stagings = Vec::new();
         for (cmds, staging) in results {
-            for c in cmds {
-                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-            }
+            all_cmds.extend(cmds);
             if let Some(s) = staging {
                 stagings.push(s);
             }
         }
+        emit_upload_wave(stream, &all_cmds);
         stagings
     } else {
         let mut cmds = Vec::new();
@@ -1431,9 +1459,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         for dw in &work {
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
         }
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
+        emit_upload_wave(stream, &cmds);
         batch.finish().into_iter().collect()
     }
 }
@@ -1647,15 +1673,15 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         } else {
             buckets.into_par_iter().map(|bucket| encode(&work, &bucket)).collect()
         };
+        let mut all_cmds = Vec::new();
         let mut stagings = Vec::new();
         for (cmds, staging) in results {
-            for c in cmds {
-                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-            }
+            all_cmds.extend(cmds);
             if let Some(s) = staging {
                 stagings.push(s);
             }
         }
+        emit_upload_wave(stream, &all_cmds);
         stagings
     } else {
         let mut cmds = Vec::new();
@@ -1663,9 +1689,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         for dw in &work {
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
         }
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
+        emit_upload_wave(stream, &cmds);
         batch.finish().into_iter().collect()
     };
     stagings
@@ -3897,9 +3921,7 @@ impl MetalTexture {
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
         self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch);
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
+        emit_upload_wave(stream, &cmds);
         batch.finish()
     }
 
@@ -3915,9 +3937,7 @@ impl MetalTexture {
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
         self.detile_dirty_inner(tracked, tried, &copy, &zero, sum, &mut cmds, &mut batch);
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
+        emit_upload_wave(stream, &cmds);
         batch.finish()
     }
 
@@ -4370,6 +4390,7 @@ impl MetalTexture {
                             slice,
                             origin: [0, y_px, 0],
                             size: [mip_w, h_px, 1],
+                            detile: None,
                         });
                         // Sentinel 2: uploaded via partial rows, so `st.hashes[sub] == 0`
                         // ("never uploaded") does not re-upload clean subresources, while
@@ -4388,6 +4409,53 @@ impl MetalTexture {
                     // Fresh Metal private textures already contain zeros.
                     st.hashes[sub] = 1;
                     continue;
+                }
+                // Optional GPU compute detiling (`WINMAC_GPU_DETILE=1`) for
+                // full 2D non-XOR BC mips: stage the raw tiled slice and run
+                // `detile_bc` on Metal instead of detiling on Rosetta CPU.
+                if detile_gpu::enabled()
+                    && depth == 1
+                    && slice == 0
+                    && let Some(params) = detile_gpu::parameters(layout, mip, row as u32)
+                    && let Ok(mip_base) = layout.offset(mip, 0, 0, 0)
+                {
+                    let src_start = mip_base as usize;
+                    let src_len = b.max(src_start).min(tiled.len()).saturating_sub(src_start);
+                    if src_len >= sub_bytes
+                        && src_len <= u32::MAX as usize
+                        && let Some((src_buf, src_off, src_ptr, src_saved)) = batch.alloc(src_len)
+                    {
+                        if let Some((dst_buf, dst_off, _dst_ptr, _dst_saved)) = batch.alloc(sub_bytes) {
+                            // SAFETY: `batch.alloc(src_len)` returned a unique writable slice of `src_len` bytes.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    tiled[src_start..src_start + src_len].as_ptr(),
+                                    src_ptr,
+                                    src_len,
+                                );
+                            }
+                            cmds.push(UploadCmd {
+                                buf: dst_buf,
+                                offset: dst_off,
+                                row,
+                                image,
+                                tex: self.handle,
+                                mip: mip - self.drop,
+                                slice,
+                                origin: [0; 3],
+                                size: [mip_w, mip_h, depth],
+                                detile: Some(DetileJob {
+                                    src_buf,
+                                    src_off,
+                                    params,
+                                }),
+                            });
+                            st.hashes[sub] = hash;
+                            uploaded_any = true;
+                            continue;
+                        }
+                        batch.rewind(src_saved);
+                    }
                 }
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
@@ -4430,6 +4498,7 @@ impl MetalTexture {
                     slice,
                     origin: [0; 3],
                     size: [mip_w, mip_h, depth],
+                    detile: None,
                 });
                 st.hashes[sub] = hash;
                 uploaded_any = true;

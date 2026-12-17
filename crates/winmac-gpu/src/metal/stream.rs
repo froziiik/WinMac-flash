@@ -92,6 +92,8 @@ pub(crate) enum Kind {
     ClearRect = 44,
     /// `WINMAC_WIRE_OVERLAY`: darkens an upscaled output by a wire coverage target ([`Stream::wire_resolve`]).
     WireResolve = 45,
+    /// Native Metal compute-shader detiling of a 2D BC subresource (`WINMAC_GPU_DETILE=1`).
+    DetileBc = 47,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -1020,6 +1022,26 @@ impl Stream {
     /// bytes per depth slice) into `size` texels of `texture`'s level and
     /// slice at `origin`.
     #[allow(clippy::too_many_arguments)]
+    /// Native Metal compute-shader detiling of a 2D BC subresource (`K_DETILE_BC`).
+    pub(crate) fn detile_bc(
+        &mut self,
+        src_buf: u64,
+        src_off: u64,
+        dst_buf: u64,
+        dst_off: u64,
+        params: &[u32; 24],
+    ) {
+        let mut ops = [0u64; 16];
+        ops[0] = src_buf;
+        ops[1] = src_off;
+        ops[2] = dst_buf;
+        ops[3] = dst_off;
+        for i in 0..12 {
+            ops[4 + i] = u64::from(params[i * 2]) | (u64::from(params[i * 2 + 1]) << 32);
+        }
+        self.push(Kind::DetileBc, &ops);
+    }
+
     pub(crate) fn upload(
         &mut self,
         buffer: Handle,
