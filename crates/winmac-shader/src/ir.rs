@@ -806,6 +806,15 @@ type Effects = (Vec<(Reg, Value)>, Vec<(Reg, Value)>);
 
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
+/// Registers an instruction reads as operands (without implicit EXEC or old VGPR destinations).
+pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
+    let lanes = 1 + u8::from(p.wave64);
+    effects(&inst.machine, &inst.fields, inst.name(), lanes, 256, None)
+        .ok()
+        .flatten()
+        .map_or_else(Vec::new, |e| e.0.into_iter().map(|(r, _)| r).collect())
+}
+
 fn effects(
     inst: &Instruction,
     fields: &Fields,
