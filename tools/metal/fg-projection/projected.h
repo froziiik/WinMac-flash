@@ -12,15 +12,14 @@ static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInte
 {
     // motionRank leaves 20 bits for the source pixel index.
     if (!w || !h || w > (1u << 20) / h) return NO;
-    if (outW == 1920 && outH == 1080) return (w == 1120 && h == 624) || (w == 1280 && h == 720);
-    return outW == 2560 && outH == 1440 && w == 1280 && h == 720;
+    return outW >= w && outH >= h && outW <= 3840 && outH <= 2160;
 }
 
 typedef struct {
     uint32_t w, h, outW, outH;
     float sx, sy;
     uint32_t reverse, flags;
-    float f, invF, pixelAspect, pad;
+    float f, invF, pixelAspect, t;
 } FGProjectParams;
 _Static_assert(sizeof(FGProjectParams) == 48, "metal motion layout");
 static id<MTLComputePipelineState> fg_project_pso, fg_synthesize_pso, fg_camera_pso, fg_risk_pso;
@@ -74,7 +73,7 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    uint w, h, outW, outH;\n"
             @"    float sx, sy;\n"
             @"    uint reverse, flags;\n"
-            @"    float f, invF, pixelAspect, pad;\n"
+            @"    float f, invF, pixelAspect, t;\n"
             @"};\n"
             @"// The field already has one value per input pixel. A key is the\n"
             @"// monotone depth rank (zero is reserved for an empty cell) and the\n"
@@ -204,11 +203,14 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    if (p.x >= a.w || p.y >= a.h) return;\n"
             @"    float4 view = *camera;\n"
             @"    float2 center = float2(p) + 0.5f;\n"
+            @"    float s = 1.0f - a.t;\n"
+            @"    float arc = 4.0f * a.t * s;\n"
             @"    if (a.flags & 1u) {\n"
             @"        float2 past = velocity(oldM, p, a);\n"
+            @"        float rotK = -tan(a.t * atan(view.x));\n"
             @"        float2 r = atInfinity(center, velocity(m, p, a), view, a)\n"
-            @"                       ? rotateEye(center, -view.y, view.z, a)\n"
-            @"                       : center - 0.5f * past - 3.0f * bend(center, past, view, a);\n"
+            @"                       ? rotateEye(center, rotK, view.z, a)\n"
+            @"                       : center - a.t * past - 3.0f * arc * bend(center, past, view, a);\n"
             @"        if (all(r >= 0.0f) && all(r < float2(a.w, a.h))) {\n"
             @"            uint2 hit = uint2(r);\n"
             @"            float oldD = oldZ.read(p).r;\n"
@@ -218,7 +220,7 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"        }\n"
             @"    }\n"
             @"    float2 now = velocity(m, p, a);\n"
-            @"    float2 q = center + 0.5f * now + bend(center, now, view, a);\n"
+            @"    float2 q = center + s * now + arc * bend(center, now, view, a);\n"
             @"    if (any(q < 0.0f) || any(q >= float2(a.w, a.h))) return;\n"
             @"    uint2 to = uint2(q);\n"
             @"    float d = z.read(p).x;\n"
@@ -268,7 +270,10 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    float2 v;\n"
             @"    float4 view = *camera;\n"
             @"    float2 curve = float2(0);\n"
-            @"    half prevWeight = 0.5h;\n"
+            @"    float s = 1.0f - a.t;\n"
+            @"    float arc = 4.0f * a.t * s;\n"
+            @"    half prevWeight = half(s);\n"
+            @"    bool applyConfidence = false;\n"
             @"    uint back = history ? mid[a.w * a.h + cell.y * a.w + cell.x] : 0u;\n"
             @"    bool useHistory = back && (!key || (back >> 20) > (key >> 20) + 14u);\n"
             @"    if (useHistory) {\n"
@@ -314,7 +319,10 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"            // Do not mix in a foreground object that covered the\n"
             @"            // reprojected surface only in the previous frame.\n"
             @"            if (before > now * 1.12f + 0.00001f) prevWeight = 0.0h;\n"
-            @"            if (now > before * 1.12f + 0.00001f) prevWeight = 0.0h;\n"
+            @"            else if (now > before * 1.12f + 0.00001f) prevWeight = 0.0h;\n"
+            @"            else applyConfidence = true;\n"
+            @"        } else {\n"
+            @"            applyConfidence = true;\n"
             @"        }\n"
             @"    } else {\n"
             @"        // Uncovered at the midpoint. Pick the far surface from the two\n"
@@ -336,17 +344,17 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    }\n"
             @"    // Motion points to the previous input pixel. Convert each axis\n"
             @"    // separately (Balanced rounds the two input sizes independently).\n"
-            @"    float2 cur = uv - 0.5f * scale * (v + curve);\n"
-            @"    float2 old = uv + 0.5f * scale * (v - curve);\n"
+            @"    float2 cur = uv - scale * (s * v + 0.5f * arc * curve);\n"
+            @"    float2 old = uv + scale * (a.t * v - 0.5f * arc * curve);\n"
             @"    float2 extent = float2(a.outW, a.outH);\n"
-            @"    if (any(old < 0.0f) || any(old >= extent)) prevWeight = 0.0h;\n"
-            @"    if (any(cur < 0.0f) || any(cur >= extent)) prevWeight = 1.0h;\n"
+            @"    if (any(old < 0.0f) || any(old >= extent)) { prevWeight = 0.0h; applyConfidence = false; }\n"
+            @"    if (any(cur < 0.0f) || any(cur >= extent)) { prevWeight = 1.0h; applyConfidence = false; }\n"
             @"    half4 b = current.sample(lin, cur);\n"
             @"    half4 c = previous.sample(lin, old);\n"
             @"    half deviation = max(max(abs(c.r - b.r), abs(c.g - b.g)), abs(c.b - b.b));\n"
             @"    // Suppress conspicuous double contours on large photometric changes.\n"
             @"    half confidence = 1.0h - smoothstep(0.10h, 0.38h, deviation);\n"
-            @"    if (prevWeight == 0.5h) prevWeight *= confidence;\n"
+            @"    if (applyConfidence) prevWeight *= confidence;\n"
             @"    half4 rgb = mix(b, c, prevWeight);\n"
             @"    output.write(half4(rgb.rgb, actual.a), p);\n"
             @"}\n";
@@ -432,17 +440,18 @@ static BOOL fg_project_match(id<MTLTexture> tex, MTLPixelFormat fmt, NSUInteger 
            tex.storageMode != MTLStorageModeMemoryless && !tex.framebufferOnly;
 }
 
-static BOOL fg_project_encode(
+static BOOL fg_project_encode_at(
     id<MTLCommandBuffer> cb, id<MTLFence> gate, id<MTLTexture> current, id<MTLTexture> previous,
     id<MTLTexture> ui, id<MTLTexture> dst, id<MTLTexture> depth, id<MTLTexture> mv, float sx, float sy,
-    float fov, BOOL reverse, BOOL reset)
+    float fov, BOOL reverse, BOOL reset, float t, BOOL runCamera, BOOL advanceHistory)
 {
     BOOL valid = fg_project_ready && !reset;
-    fg_project_ready = NO;
+    if (advanceHistory) fg_project_ready = NO;
     NSUInteger w = depth.width, h = depth.height, outW = dst.width, outH = dst.height;
     MTLPixelFormat fmt = MTLPixelFormatRGBA8Unorm;
     MTLTextureUsage read = MTLTextureUsageShaderRead;
-    if (!cb || !gate || !isfinite(fov) || fov < 5.0f || fov > 150.0f || !fg_project_size(w, h, outW, outH) ||
+    if (!cb || !gate || !isfinite(fov) || fov < 5.0f || fov > 150.0f || !isfinite(t) || t <= 0.0f || t >= 1.0f ||
+        !fg_project_size(w, h, outW, outH) ||
         !isfinite(sx) || !isfinite(sy) || fabsf(sx) > w || fabsf(sy) > h || !sx || !sy ||
         previous == current || previous == dst || dst == current || dst == ui || ui == current ||
         previous == ui || !fg_project_match(current, fmt, outW, outH, read) ||
@@ -450,9 +459,14 @@ static BOOL fg_project_encode(
         !fg_project_match(dst, fmt, outW, outH, read | MTLTextureUsageShaderWrite) ||
         !fg_project_match(depth, MTLPixelFormatR32Float, w, h, read) ||
         (mv.pixelFormat != MTLPixelFormatRG16Float && mv.pixelFormat != MTLPixelFormatRG32Float) ||
-        !fg_project_match(mv, mv.pixelFormat, w, h, read))
+        !fg_project_match(mv, mv.pixelFormat, w, h, read)) {
+        fg_project_ready = NO;
         return NO;
-    if (!fg_project_init(cb.device, depth, mv)) return NO;
+    }
+    if (!fg_project_init(cb.device, depth, mv)) {
+        fg_project_ready = NO;
+        return NO;
+    }
     valid = valid && fg_project_previous.w == w && fg_project_previous.h == h &&
             fg_project_previous.outW == outW && fg_project_previous.outH == outH &&
             fg_project_previous.reverse == (uint32_t)reverse && fg_project_previous.sx == sx &&
@@ -471,17 +485,16 @@ static BOOL fg_project_encode(
         focal,
         1.0f / focal,
         (float)(outW * h) / (float)(outH * w),
-        0};
+        t};
     id<MTLBlitCommandEncoder> clear = [cb blitCommandEncoder];
-    if (!clear) return NO;
+    if (!clear) { fg_project_ready = NO; return NO; }
     [clear waitForFence:gate];
     [clear fillBuffer:fg_project_map range:NSMakeRange(0, w * h * 8) value:0];
     [clear updateFence:gate];
     [clear endEncoding];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-    if (!enc) return NO;
+    if (!enc) { fg_project_ready = NO; return NO; }
     [enc waitForFence:gate];
-    [enc setComputePipelineState:fg_camera_pso];
     [enc setTexture:depth atIndex:0];
     [enc setTexture:mv atIndex:1];
     [enc setTexture:valid ? fg_project_depth : depth atIndex:6];
@@ -489,8 +502,11 @@ static BOOL fg_project_encode(
     [enc setBuffer:fg_project_map offset:0 atIndex:0];
     [enc setBytes:&args length:sizeof args atIndex:1];
     [enc setBuffer:fg_project_camera offset:0 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (runCamera) {
+        [enc setComputePipelineState:fg_camera_pso];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
     [enc setComputePipelineState:fg_project_pso];
     MTLSize shape = MTLSizeMake(16, 8, 1);
     [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:shape];
@@ -503,16 +519,27 @@ static BOOL fg_project_encode(
     [enc dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:shape];
     [enc updateFence:gate];
     [enc endEncoding];
-    id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
-    // If the blit encoder is unavailable, this frame is complete but
-    // the next starts cold. Only these copies advance history.
-    if (!copy) return YES;
-    [copy waitForFence:gate];
-    [copy copyFromTexture:depth toTexture:fg_project_depth];
-    [copy copyFromTexture:mv toTexture:fg_project_motion];
-    [copy updateFence:gate];
-    [copy endEncoding];
-    fg_project_previous = args;
-    fg_project_ready = YES;
+    if (advanceHistory) {
+        id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+        // If the blit encoder is unavailable, this frame is complete but
+        // the next starts cold. Only these copies advance history.
+        if (!copy) return YES;
+        [copy waitForFence:gate];
+        [copy copyFromTexture:depth toTexture:fg_project_depth];
+        [copy copyFromTexture:mv toTexture:fg_project_motion];
+        [copy updateFence:gate];
+        [copy endEncoding];
+        fg_project_previous = args;
+        fg_project_ready = YES;
+    }
     return YES;
+}
+
+static BOOL fg_project_encode(
+    id<MTLCommandBuffer> cb, id<MTLFence> gate, id<MTLTexture> current, id<MTLTexture> previous,
+    id<MTLTexture> ui, id<MTLTexture> dst, id<MTLTexture> depth, id<MTLTexture> mv, float sx, float sy,
+    float fov, BOOL reverse, BOOL reset)
+{
+    return fg_project_encode_at(cb, gate, current, previous, ui, dst, depth, mv, sx, sy, fov, reverse, reset,
+                                0.5f, YES, YES);
 }
