@@ -53,8 +53,8 @@ let display = [
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
-    Option("PREWARM", "Shader cache", "1:Rescan before launch|only:Prepare only|0:Off",
-           "Prepare shaders before play when needed. Metal builds pipelines during gameplay."),
+    Option("PREWARM", "Shader cache", "1:Rescan before launch|full:All pipelines before launch|only:Prepare only|0:Off",
+           "Prepare shaders, Metal IR, and standalone compute pipelines before play. All pipelines before launch prebuilds every graphics and compute pipeline from the shader pack before starting the game."),
     Option("METAL_FPS_OVERLAY", "Frame rate and pipeline progress"),
     Option("METAL_HUD_SCALE", "Counter size", "1|2|3|4|5|6"),
     Option("SETTINGS_MENU", "In-game settings (F10)")
@@ -605,7 +605,7 @@ struct Settings: Codable {
         }
     }
 
-    func process(root: URL, prepareRecent: Bool = false) -> Process {
+    func process(root: URL, prepareRecent: Bool = false, prewarmMode: String? = nil) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = root.appendingPathComponent(arguments[0])
@@ -613,7 +613,11 @@ struct Settings: Codable {
         var base = Self.baseEnvironment
         for key in ignoredOverrides { base.removeValue(forKey: key) }
         var launch = base.merging(environment) { _, new in new }
-        if prepareRecent { launch["WINMAC_PREWARM"] = "recent" }
+        if let mode = prewarmMode {
+            launch["WINMAC_PREWARM"] = mode
+        } else if prepareRecent {
+            launch["WINMAC_PREWARM"] = "recent"
+        }
         p.environment = launch
         return p
     }
@@ -656,8 +660,9 @@ struct Settings: Codable {
         for folder in ["bridge", "frame-replay"] {
             let dir = root.appendingPathComponent("tools/metal/" + folder)
             for file in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
-                let input = folder == "bridge" ? file.hasSuffix(".h") || (file.hasPrefix("dualsense") && file.hasSuffix(".m"))
-                                               : file.hasSuffix("capture.h")
+                let input = folder == "bridge"
+                    ? file.hasSuffix(".h") || file == "msc-worker.c" || (file.hasPrefix("dualsense") && file.hasSuffix(".m"))
+                    : file.hasSuffix("capture.h")
                 if input, let changed = modified(dir.appendingPathComponent(file)), changed > built { return false }
             }
         }

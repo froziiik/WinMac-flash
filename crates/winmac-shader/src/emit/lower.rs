@@ -30,11 +30,13 @@ mod bvh;
 mod code_table;
 mod pages;
 mod exchange;
+mod f16_lean;
 mod f64_cvt;
 mod f64_sum;
 mod fast_math;
 mod halves;
 mod host16;
+mod native16;
 mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
@@ -57,8 +59,11 @@ pub(crate) use mac::take_uav_size_queries;
 #[cfg(test)]
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
+pub(crate) use together::together_blocks;
 pub(crate) use uav_order::take_halves_order;
-use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
+#[cfg(test)]
+use barriers::split_wave_barriers;
+use barriers::{in_step_with, split_wave_barriers_in, split_wave_barriers_with};
 use mesh::prune_signature;
 
 type Why = &'static str;
@@ -953,7 +958,9 @@ impl<'a> Lower<'a> {
                                 if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                                     if !i.read(Reg::V(reg)).is_some_and(|val| {
                                         computed_alike
-                                            .get_or_insert_with(|| halves::lane_uniform(x))
+                                            .get_or_insert_with(|| {
+                                                halves::lane_uniform_with(x, lockstep)
+                                            })
                                             .contains(&val)
                                     }))
                         )
@@ -966,7 +973,7 @@ impl<'a> Lower<'a> {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
                 // program then runs as before.
-                if let Some(b) = split_wave_barriers(p, x.st) {
+                if let Some(b) = split_wave_barriers_with(p, x.st, lockstep) {
                     split_barriers = b;
                     synced = true;
                 }
@@ -981,7 +988,7 @@ impl<'a> Lower<'a> {
                 }
             }
             // Mac: across loop rounds, past lanes that leave (`lds_rounds`).
-            if !synced && let Some(b) = lds_rounds::wanted(x, group, s.lds_dwords) {
+            if !synced && let Some(b) = lds_rounds::wanted_with(x, group, s.lds_dwords, lockstep) {
                 (split_barriers, synced, unordered) = (b, true, None);
             }
             if let Some(plan) = lockstep {
@@ -1007,7 +1014,7 @@ impl<'a> Lower<'a> {
             // across 32-lane host waves (`uav_order`),
             // counted for the log, ordered with `halves_order`.
             let order = uav_order::applies(x)
-                .then(|| uav_order::analyze(p, x.st, x.native, x.res, &split_barriers))
+                .then(|| uav_order::analyze_with(p, x.st, x.native, x.res, &split_barriers, lockstep))
                 .flatten();
             uav_order::note(order.as_ref());
             // Ordered with group barriers that fence UAVs too (title memory
@@ -1136,12 +1143,12 @@ impl<'a> Lower<'a> {
             halves_refused,
             relabelled: None,
             exchange: Default::default(),
-            step: if halves { in_step(p, x.st) } else { Vec::new() },
+            step: if halves { in_step_with(p, x.st, lockstep) } else { Vec::new() },
             half_words: None,
             level: 0,
             alike: {
                 let mut a = if halves {
-                    computed_alike.unwrap_or_else(|| halves::lane_uniform(x))
+                    computed_alike.unwrap_or_else(|| halves::lane_uniform_with(x, lockstep))
                 } else {
                     HashSet::new()
                 };
@@ -3084,6 +3091,9 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if self.x.mac.fast_minmax {
+            return self.binary(if max { 35 } else { 36 }, a, b);
+        }
         let r = match self.max_min_known(max, a, b) {
             Some(r) => r,
             None => {
@@ -3133,6 +3143,9 @@ impl<'a> Lower<'a> {
     fn narrow16(&mut self, f: V) -> V {
         if self.f16_host() {
             return self.narrow16_host(f);
+        }
+        if !self.x.mac.native_f16_rne && self.mode16 == Some(0) && self.f16_lean() {
+            return self.narrow16_rne(f);
         }
         let rtz = self.mode16 == Some(3);
         let c = self.cur;
@@ -3229,6 +3242,9 @@ impl<'a> Lower<'a> {
     /// of two finite f16s is exact in f32. TwoSum recovers the error of the
     /// f32 addition so a rounded sum at an f16 midpoint can be resolved.
     fn fma_f16(&mut self, a: V, b: V, addend: V, clamp: bool) -> V {
+        if self.f16_lean() {
+            return self.fma_f16_odd(a, b, addend, clamp);
+        }
         let c = self.cur;
         let m = &mut self.s.m;
         let product = m.bin(c, Bin::Mul, a, b);
@@ -3358,6 +3374,9 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if self.x.mac.fast_minmax {
+            return self.med3_fast_minmax(a, b, third);
+        }
         let c = self.cur;
         let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
         let lo = self.max_min_flushed(false, a, b);
@@ -8385,6 +8404,9 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        if let Some(res) = self.try_native16_scalar(inst, name, guard) {
+            return res;
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -8701,6 +8723,9 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
+        if let Some(res) = self.try_native16_packed(inst, op, n, float, guard) {
+            return res;
+        }
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();

@@ -114,6 +114,7 @@ enum SubmitJob {
         seq: u64,
         stream: super::Stream,
         staging: Vec<super::texture::Staging>,
+        coalesce_hint: bool,
     },
     Signal {
         fence: usize,
@@ -535,6 +536,23 @@ fn pump(s: &mut State) -> u32 {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
         }
+        // Drain any GPU-ordered page-table or deferred-forget descriptor patches
+        // queued after `upload_viewed()` (or before a held segment became ready)
+        // directly onto the front of this batch while holding `BUILDING.read()`.
+        let want_pages = super::pages::has_pending_gpu_patches();
+        let want_late = !crate::descriptor::metal::late_entries() && crate::descriptor::metal::has_late();
+        if want_pages || want_late {
+            let mut patch_stream = super::Stream::default();
+            if want_late {
+                o.staging.extend(crate::descriptor::metal::take_late(&mut patch_stream));
+            }
+            if want_pages {
+                o.staging.extend(super::pages::take_gpu_patches(&mut patch_stream));
+            }
+            if !patch_stream.is_empty() {
+                batch_words = batch_words.prepend(patch_stream);
+            }
+        }
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
@@ -692,7 +710,12 @@ fn upload_viewed() {
             true
         }
     };
-    if !full && !super::texture::has_untried() && !crate::descriptor::metal::has_late() && !crate::mips::has_ops() {
+    if !full
+        && !super::texture::has_untried()
+        && !crate::descriptor::metal::has_late()
+        && !super::pages::has_pending_gpu_patches()
+        && !crate::mips::has_ops()
+    {
         return;
     }
     if super::metal().is_none() {
@@ -710,14 +733,19 @@ fn upload_viewed() {
     if crate::mips::on() {
         staging.extend(super::mipcard::drain(&mut uploads));
     }
-    // `WINMAC_METAL_LATE_ENTRIES`: after the uploads, the entries of slots that waited for them.
-    staging.extend(crate::descriptor::metal::take_late(&mut uploads));
+    // `WINMAC_METAL_LATE_ENTRIES` and deferred-forget descriptor patches: after the uploads, the entries
+    // of slots that waited for them, followed by any GPU-ordered page-table patches.
+    let late_staging = crate::descriptor::metal::take_late(&mut uploads);
+    let page_staging = super::pages::take_gpu_patches(&mut uploads);
+    let coalesce_hint = late_staging.is_some() || page_staging.is_some() || crate::descriptor::metal::late_entries();
+    staging.extend(late_staging);
+    staging.extend(page_staging);
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     UPLOAD_ALL_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if uploads.is_empty() {
         return;
     }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, coalesce_hint });
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was
@@ -804,9 +832,9 @@ fn workers() {
                         q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
                     let first = q.pop_front().unwrap();
-                    // `WINMAC_METAL_LATE_ENTRIES`: `execute` enqueues its batch right after
-                    // its uploads: wait for it rather than commit the uploads alone.
-                    if matches!(first, SubmitJob::Uploads { .. }) && q.is_empty() && crate::descriptor::metal::late_entries() {
+                    // When uploads carry GPU-ordered patches (or `WINMAC_METAL_LATE_ENTRIES`),
+                    // `execute` enqueues its batch right after: wait briefly to commit them together.
+                    if matches!(first, SubmitJob::Uploads { coalesce_hint: true, .. }) && q.is_empty() {
                         q = SUBMIT_CV.wait_timeout(q, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     let limit = merge_window(&q, wider);
@@ -814,7 +842,7 @@ fn workers() {
                     // and coalesce back-to-back queued non-empty Batches within the window so
                     // steady-state CB count stays low while an idle queue still commits immediately.
                     let mut job = match first {
-                        SubmitJob::Uploads { seq: up_seq, stream, staging }
+                        SubmitJob::Uploads { seq: up_seq, stream, staging, .. }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
                         {
                             let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
@@ -911,7 +939,7 @@ fn workers() {
                         };
                         record_committed_token(seq, s);
                     }
-                    SubmitJob::Uploads { seq, mut stream, staging } => {
+                    SubmitJob::Uploads { seq, mut stream, staging, .. } => {
                         let res = m.submit(&mut stream);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());

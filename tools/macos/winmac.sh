@@ -57,14 +57,51 @@ for loader in "$WINE" "$wine_loader" "$wine_loader-preloader"; do
     codesign --verify "$loader" 2> /dev/null || codesign -f -s - "$loader" > /dev/null 2>&1 ||
         echo "winmac.sh: could not sign $loader; MetalFX temporal upscaling will fall back to spatial" >&2
 done
-if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
-    cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET"
-else
-    cargo build --quiet --release -p winmac --target "$TARGET"
-fi
-# Ask Cargo where it built the executable, including any configured target directory.
+# Ask Cargo where it builds executables, including any configured target directory.
 metadata=$(cargo metadata --format-version 1 --no-deps)
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+
+ensure_windows_build() {
+    [ -z "${_WINMAC_WIN_BUILT:-}" ] || return 0
+    if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
+        cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET"
+    else
+        cargo build --quiet --release -p winmac --target "$TARGET"
+    fi
+    _WINMAC_WIN_BUILT=1
+}
+
+# Native ARM64 offline prebuilder: runs Stage-1 Rust DXIL and Stage-3 Metal 4
+# natively on Apple Silicon (zero Wine / zero Rosetta), spawning the x86_64
+# winmac-msc-worker pool for Stage-2 libmetalirconverter. Set WINMAC_NATIVE_PREBUILD=0
+# to force Wine winmac.exe instead.
+NATIVE_WINMAC=
+ensure_native_prebuilder() {
+    [ "${WINMAC_GPU:-}" = metal ] || return 1
+    [ "${WINMAC_NATIVE_PREBUILD:-1}" != 0 ] || return 1
+    [ "$(uname -m)" = arm64 ] || return 1
+    _dylib="${WINMAC_METAL_DYLIB:-}"
+    if [ -z "$_dylib" ] && [ -n "${WINMAC_METAL_DLL:-}" ]; then
+        _dll_posix=$(printf '%s' "$WINMAC_METAL_DLL" | sed 's/^[Zz]://' | tr '\\' '/')
+        _dylib="$(dirname "$(dirname "$_dll_posix")")/arm64-unix/winmac_metal.dylib"
+    fi
+    if [ -z "$_dylib" ] || [ ! -f "$_dylib" ]; then
+        _dylib="$ROOT/target/metal/arm64-unix/winmac_metal.dylib"
+    fi
+    [ -f "$_dylib" ] || return 1
+    if [ -z "${WINMAC_MSC_LIB:-}" ]; then
+        _msc="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+        [ -f "$_msc" ] && export WINMAC_MSC_LIB="$_msc"
+    fi
+    if [ -z "${_WINMAC_NATIVE_BUILT:-}" ]; then
+        cargo build --quiet --release -p winmac || return 1
+        _WINMAC_NATIVE_BUILT=1
+    fi
+    [ -x "$target_dir/release/winmac" ] || return 1
+    export WINMAC_METAL_DYLIB="$_dylib"
+    NATIVE_WINMAC="$target_dir/release/winmac"
+    return 0
+}
 # WINMAC_SET=<name> reads the switches in tools/macos/sets/<name>.txt (one
 # NAME=value a line, # comments), as a named set testers can compare runs by.
 # A variable already set in the environment wins over the set.
@@ -115,6 +152,23 @@ export ROSETTA_ADVERTISE_AVX=1
 # WINMAC_METAL=1: the native Metal bridge (docs/metal/). Builds the Mac-side
 # dylib and injects it into Wine's process; winmac.exe connects to it through
 # the file WINMAC_METAL_BOX names.
+# Direct native ARM64 execution for offline `translate --cache`
+# when WINMAC_GPU=metal (falls through to Wine if native prebuilder is unavailable).
+if [ "${WINMAC_GPU:-}" = metal ]; then
+    if [ "${1:-}" = translate ]; then
+        for _a in "$@"; do
+            if [ "$_a" = --cache ]; then
+                if ensure_native_prebuilder; then
+                    WINMAC_PREBUILD=1 exec "$NATIVE_WINMAC" "$@"
+                fi
+                break
+            fi
+        done
+    fi
+fi
+
+# Save the raw POSIX exe path (for native ARM64 prewarm) before Wine Z:\ rewriting.
+raw_exe="${3:-}"
 # A macOS path is turned into the Wine one (Z: is the Mac's /): the title profile
 # (WINMAC_TITLE_PROFILE), and any argument that names an existing file or folder.
 case "${WINMAC_TITLE_PROFILE:-}" in /*) WINMAC_TITLE_PROFILE="Z:$(printf '%s' "$WINMAC_TITLE_PROFILE" | tr '/' '\\')"; export WINMAC_TITLE_PROFILE ;; esac
@@ -127,35 +181,127 @@ for arg in "$@"; do
 done
 # Warm with the final launch environment, including the selected switch set.
 # Resolve the pack after Wine path conversion using the launcher executable path.
+start_prewarm_window() {
+    [ "${WINMAC_PREWARM_WINDOW:-1}" != 0 ] || return 0
+    _win="$ROOT/target/prewarm-window"
+    _src="$ROOT/tools/macos/prewarm-window.swift"
+    if [ ! -x "$_win" ] || [ "$_src" -nt "$_win" ]; then
+        if ! swiftc -swift-version 5 "$_src" -o "$_win.$$" || ! mv -f "$_win.$$" "$_win"; then
+            echo "Progress window unavailable. Continuing in the terminal." >&2
+            return 0
+        fi
+    fi
+    "$_win" "$1" "$$" </dev/null >/dev/null 2>&1 &
+}
+
+run_logged_step() {
+    _log="$1"
+    shift
+    _rc_file=$(mktemp "${TMPDIR:-/tmp}/winmac-prebuild-rc.XXXXXX")
+    _pid_file=$(mktemp "${TMPDIR:-/tmp}/winmac-prebuild-pid.XXXXXX")
+    trap '
+        _p=$(cat "$_pid_file" 2>/dev/null || true)
+        [ -n "$_p" ] && kill "$_p" 2>/dev/null || true
+        printf "\nWINMAC_END 130\n" >> "$_log"
+        rm -f "$_rc_file" "$_pid_file"
+        exit 130
+    ' INT TERM
+    {
+        "$@" 2>&1 &
+        _child=$!
+        printf '%s\n' "$_child" > "$_pid_file"
+        wait "$_child"
+        printf '%s\n' "$?" > "$_rc_file"
+    } | tee -i -a "$_log" >&2
+    trap - INT TERM
+    _rc=$(cat "$_rc_file" 2>/dev/null || echo 1)
+    rm -f "$_rc_file" "$_pid_file"
+    return "$_rc"
+}
+
+run_pack_pipelines_step() {
+    _log="$1"
+    _mode="$2"
+    _jobs="$3"
+    if [ -n "${NATIVE_WINMAC:-}" ]; then
+        run_logged_step "$_log" env WINMAC_PREBUILD=1 WINMAC_PREWARM="$_mode" "$NATIVE_WINMAC" translate --cache --pipelines --jobs "$_jobs" "$native_pack"
+    else
+        ensure_windows_build
+        run_logged_step "$_log" env WINMAC_PREBUILD=1 WINMAC_PREWARM="$_mode" "$WINE" "$target_dir/$TARGET/release/winmac.exe" translate --cache --pipelines --jobs "$_jobs" "$pack"
+    fi
+}
+
 if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal ]; then
     mode=${WINMAC_PREWARM:-auto}
     case "$mode" in
         0) ;;
-        auto|1|only|recent)
-            jobs=${WINMAC_PREWARM_JOBS:-4}
+        auto|1|only|recent|pipelines|full)
+            if [ -n "${WINMAC_PREWARM_JOBS:-}" ]; then
+                jobs=$WINMAC_PREWARM_JOBS
+            else
+                ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+                mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)
+                mem_gb=$((mem_bytes / 1073741824))
+                if [ "$mem_gb" -ge 24 ] 2>/dev/null && [ "$ncpu" -ge 4 ] 2>/dev/null; then
+                    jobs=$ncpu
+                elif [ "$ncpu" -ge 8 ] 2>/dev/null; then
+                    jobs=8
+                else
+                    jobs=4
+                fi
+            fi
             case "$jobs" in ''|*[!0-9]*|0*) echo "Expected positive WINMAC_PREWARM_JOBS" >&2; exit 2 ;; esac
             pack=$(printf '%s' "$3" | tr '\\' '/')
             pack="${pack%/*}/shaders.rpf"
-            if [ "$mode" = recent ]; then
+            native_pack=$(printf '%s' "$raw_exe" | sed 's/^[Zz]://' | tr '\\' '/')
+            native_pack="${native_pack%/*}/shaders.rpf"
+            if [ "$mode" = recent ] || [ "$mode" = pipelines ] || [ "$mode" = full ]; then
                 if [ -n "${WINMAC_METAL_NO_CACHE+x}" ] || [ "${WINMAC_METAL_CACHE:-}" = 0 ]; then
-                    echo "Recent pipeline preparation requires Metal caching" >&2
+                    echo "Metal pipeline preparation requires Metal caching" >&2
                     exit 2
                 fi
-                exec "$WINE" "$target_dir/$TARGET/release/winmac.exe" translate --cache --pipelines --jobs "$jobs" "$pack"
-            fi
-            if [ "$mode" = auto ] && { [ -n "${WINMAC_METAL_NO_CACHE+x}" ] || [ "${WINMAC_METAL_CACHE:-}" = 0 ]; }; then
+                mkdir -p "$ROOT/target"
+                prebuild_log=$(mktemp "$ROOT/target/prebuild.XXXXXXXX")
+                echo "Metal pipeline preparation log: $prebuild_log" >&2
+                if [ "$mode" = recent ]; then
+                    printf 'WINMAC_STEPS 1\nWINMAC_STAGE pipelines\n' >> "$prebuild_log"
+                else
+                    printf 'WINMAC_STEPS 2\n' >> "$prebuild_log"
+                    [ "$mode" = full ] && printf 'WINMAC_LAUNCH 1\n' >> "$prebuild_log"
+                    printf 'WINMAC_STAGE shaders\n' >> "$prebuild_log"
+                fi
+                start_prewarm_window "$prebuild_log"
+                ensure_native_prebuilder || true
+                _rc=0
+                run_pack_pipelines_step "$prebuild_log" "$mode" "$jobs" || _rc=$?
+                printf '\nWINMAC_END %s\n' "$_rc" >> "$prebuild_log"
+                [ "$_rc" -eq 0 ] || exit "$_rc"
+                [ "$mode" = full ] || exit 0
+            elif [ "$mode" = auto ] && { [ -n "${WINMAC_METAL_NO_CACHE+x}" ] || [ "${WINMAC_METAL_CACHE:-}" = 0 ]; }; then
                 echo "Skipping shader preparation with caching disabled" >&2
-            elif WINMAC_PREWARM="$mode" bash tools/macos/prewarm-metal.sh "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$pack" "$jobs" "$3"; then
-                [ "$mode" != only ] || exit 0
+            elif ensure_native_prebuilder; then
+                if WINMAC_PREBUILD=1 WINMAC_PREWARM="$mode" bash tools/macos/prewarm-metal.sh "" "$NATIVE_WINMAC" "$native_pack" "$jobs" "${3:-}"; then
+                    [ "$mode" != only ] || exit 0
+                else
+                    status=$?
+                    [ "$mode" = auto ] || exit "$status"
+                    echo "Shader preparation failed. Continuing with in-game translation." >&2
+                fi
             else
-                status=$?
-                [ "$mode" = auto ] || exit "$status"
-                echo "Shader preparation failed. Continuing with in-game translation." >&2
+                ensure_windows_build
+                if WINMAC_PREBUILD=1 WINMAC_PREWARM="$mode" bash tools/macos/prewarm-metal.sh "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$pack" "$jobs"; then
+                    [ "$mode" != only ] || exit 0
+                else
+                    status=$?
+                    [ "$mode" = auto ] || exit "$status"
+                    echo "Shader preparation failed. Continuing with in-game translation." >&2
+                fi
             fi
             ;;
-        *) echo "Expected WINMAC_PREWARM=auto, 0, 1, only or recent" >&2; exit 2 ;;
+        *) echo "Expected WINMAC_PREWARM=auto, 0, 1, only, recent, pipelines or full" >&2; exit 2 ;;
     esac
 fi
+ensure_windows_build
 winmac_exe="$target_dir/$TARGET/release/winmac.exe"
 # WINMAC_VISE=1 (or WINMAC_VISE_DIR=<dir>): run winmac.exe from a VISE mod
 # directory (default target/vise) with Wine's xinput1_4 override so VISE's

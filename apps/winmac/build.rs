@@ -113,7 +113,10 @@ fn parallel_jobs() -> usize {
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    // Read at run time: `env!` would keep the folder the build script was compiled in, so a moved checkout
+    // would watch paths that no longer exist and Cargo would relink winmac on every build.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR for build scripts");
+    let repo = PathBuf::from(manifest).join("..").join("..");
     // The sources: the folder `WINMAC_SHADERS_DIR` names (yours, as the launcher takes it: `tools/macos/rays.sh`),
     // with its includes; else the repository's `shaders/replace`, where there is one.
     println!("cargo:rerun-if-env-changed=WINMAC_SHADERS_DIR");
@@ -123,6 +126,8 @@ fn replacements() {
         None => (repo.join("shaders"), repo.join("shaders").join("replace")),
     };
     let out = repo.join("target").join("shader-replace");
+    // A watched path that does not exist counts as changed on every build, so the output folder is made first.
+    let _ = std::fs::create_dir_all(&out);
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=WINMAC_HELPER_DXC");

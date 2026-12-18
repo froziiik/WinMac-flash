@@ -953,10 +953,46 @@ fn stand_in(m: &Metal) -> Option<&'static StandIn> {
     .as_ref()
 }
 
+/// Maximum absolute coordinate accepted for RT transforms and vertex positions.
+const RT_MAX_COORD: f32 = 100_000.0;
+
+/// Geometry or instance transforms rejected for non-finite or out-of-range values.
+static BAD_TRANSFORMS: AtomicU64 = AtomicU64::new(0);
+
+/// `WINMAC_METAL_RT_CLAMP_PLAIN` (default on; `"0"` disables): clamp plain 16-bit and 32-bit
+/// index buffers on the GPU ahead of bottom-level builds so out-of-bounds indices cannot read
+/// past the geometry's vertex buffer.
+fn plain_clamp_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WINMAC_METAL_RT_CLAMP_PLAIN").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `WINMAC_METAL_RT_SANITIZE_FLOAT3` (default on; `"0"` disables): sanitize plain Float3
+/// (`vertex_format == 6`) vertex buffers on the GPU ahead of bottom-level builds, replacing
+/// non-finite or out-of-range coordinates with qNaN so Metal drops degenerate triangles.
+fn sanitize_float3_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WINMAC_METAL_RT_SANITIZE_FLOAT3").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Returns true iff every float in a 3x4 transform is finite and within `RT_MAX_COORD`.
+fn transform_finite_and_bounded(words: &[u32; 12]) -> bool {
+    words.iter().all(|&b| {
+        let f = f32::from_bits(b);
+        f.is_finite() && f.abs() <= RT_MAX_COORD
+    })
+}
+
 /// `decoded_indices`: the bytes the indices' pass writes for `triangles`
 /// triangles, on 256 bytes: 12 a pair.
 fn decoded_indices(triangles: u32) -> u64 {
     (u64::from(triangles.div_ceil(2)) * 12).next_multiple_of(256)
+}
+
+/// The bytes the 32-bit plain index clamp pass writes for `triangles` triangles, on 256 bytes:
+/// 12 bytes per triangle.
+fn decoded_indices32(triangles: u32) -> u64 {
+    (u64::from(triangles) * 12).next_multiple_of(256)
 }
 
 /// The bytes of a call's decoded inputs that `g` takes ([`Decoded`]).
@@ -965,8 +1001,17 @@ fn decoded_bytes(g: &Geometry) -> u64 {
     if triangles == 0 {
         return 0;
     }
-    let indices = if g.described.index_format == 53 { decoded_indices(triangles) } else { 0 };
-    let positions = if g.described.vertex_format == 16 { decoded_positions(g.described.vertices) } else { 0 };
+    let indices = match g.described.index_format {
+        53 => decoded_indices(triangles),
+        57 if plain_clamp_on() => decoded_indices(triangles),
+        42 if plain_clamp_on() => decoded_indices32(triangles),
+        _ => 0,
+    };
+    let positions = match g.described.vertex_format {
+        16 => decoded_positions(g.described.vertices),
+        6 if sanitize_float3_on() => decoded_positions(g.described.vertices),
+        _ => 0,
+    };
     indices + positions
 }
 
@@ -1004,8 +1049,9 @@ struct Decoded {
 /// (their triangles are made 0 0 0 by the pass), packed buffers with a triangle whose block
 /// is past the block records or whose indices lie past the sized bytes, packed buffers asked
 /// for more triangles than they hold, quantised headers with a number that is not finite,
-/// index buffers that could not be read.
-static CHECKED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// index buffers that could not be read, float3 vertex buffers with non-finite or out-of-range
+/// coordinates.
+static CHECKED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Reads `g`'s inputs on the CPU as the build and the passes will read them on the GPU, and
 /// counts and says (the first twenty of a kind) what lies out of bounds.
@@ -1087,6 +1133,32 @@ fn check(dest: u64, index: usize, g: &Geometry) {
     {
         say(5, format!("a quantised header with a number that is not finite: {:?} mode {}", [0, 1, 2, 4, 5, 6].map(|i| f32::from_bits(header[i])), header[3]));
     }
+    if d.vertex_format == 6 && d.stride >= 12 && g.vertex_len > 0 && g.vertex_len <= (1 << 20) {
+        let mut vbytes = vec![0u8; g.vertex_len as usize];
+        if crate::host::read_into(d.vb as *const u8, &mut vbytes) {
+            let stride = d.stride as usize;
+            let mut bad = 0u32;
+            let mut first = [0.0f32; 3];
+            for v in 0..d.vertices as usize {
+                let at = v * stride;
+                let Some(slice) = vbytes.get(at..at + 12) else { break };
+                let p = [
+                    f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+                    f32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]),
+                    f32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]),
+                ];
+                if p.iter().any(|&f| !f.is_finite() || f.abs() > RT_MAX_COORD) {
+                    if bad == 0 {
+                        first = p;
+                    }
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                say(7, format!("{bad} non-finite or out-of-range float3 vertices (first {first:?})"));
+            }
+        }
+    }
 }
 
 /// One geometry as the library builds it, and the title addresses in it to resolve again at
@@ -1129,6 +1201,25 @@ fn place(
         out.at += decoded_positions(d.vertices);
         out.passes.push(Pass { pass: RtPass::Positions, source: (source.handle, source.offset), va: header, len, out: at, count: d.vertices, argument: d.stride as u32, most: 0 });
         (out.buffer.handle, at, 12, FLOAT3, 12 * u64::from(d.vertices))
+    } else if d.vertex_format == 6 && sanitize_float3_on() && decoded.is_some() {
+        let vertices = held(d.vb, g.vertex_len)?;
+        if vertices.offset % 4 != 0 || d.stride % 4 != 0 {
+            return Err(Refusal::Alignment);
+        }
+        let out = decoded.as_deref_mut().unwrap();
+        let at = out.at;
+        out.at += decoded_positions(d.vertices);
+        out.passes.push(Pass {
+            pass: RtPass::Float3Positions,
+            source: (vertices.handle, vertices.offset),
+            va: d.vb,
+            len: g.vertex_len,
+            out: at,
+            count: d.vertices,
+            argument: d.stride as u32,
+            most: 0,
+        });
+        (out.buffer.handle, at, 12, FLOAT3, 12 * u64::from(d.vertices))
     } else {
         let format = attribute(d.vertex_format).ok_or(Refusal::VertexFormat)?;
         let vertices = held(d.vb, g.vertex_len)?;
@@ -1158,8 +1249,31 @@ fn place(
             if indices.offset % size != 0 {
                 return Err(Refusal::Alignment);
             }
-            fixes.push((4, d.ib, g.index_len));
-            (indices.handle, indices.offset, size / 2, g.index_len)
+            if plain_clamp_on()
+                && let Some(out) = decoded.as_deref_mut()
+            {
+                let at = out.at;
+                let (pass, need, index_bytes) = if f == 57 {
+                    (RtPass::PlainIndices16, decoded_indices(triangles), 6 * u64::from(triangles))
+                } else {
+                    (RtPass::PlainIndices32, decoded_indices32(triangles), 12 * u64::from(triangles))
+                };
+                out.at += need;
+                out.passes.push(Pass {
+                    pass,
+                    source: (indices.handle, indices.offset),
+                    va: d.ib,
+                    len: g.index_len,
+                    out: at,
+                    count: triangles,
+                    argument: 0,
+                    most: d.vertices,
+                });
+                (out.buffer.handle, at, size / 2, index_bytes)
+            } else {
+                fixes.push((4, d.ib, g.index_len));
+                (indices.handle, indices.offset, size / 2, g.index_len)
+            }
         }
     };
     let (matrix, matrix_at) = transform.unwrap_or((0, 0));
@@ -1269,7 +1383,11 @@ pub(crate) fn prebuild_sizes(top: bool, flags: u32, count: u32, described: &[cra
             } else {
                 d.indices / 3
             };
-            let (stride, format) = if d.vertex_format == 16 { (12, FLOAT3) } else { (d.stride, attribute(d.vertex_format).unwrap_or(FLOAT3)) };
+            let (stride, format) = if d.vertex_format == 16 || (d.vertex_format == 6 && sanitize_float3_on()) {
+                (12, FLOAT3)
+            } else {
+                (d.stride, attribute(d.vertex_format).unwrap_or(FLOAT3))
+            };
             let kind = match d.index_format {
                 0 => 0,
                 42 => 2,
@@ -1417,7 +1535,15 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         for (i, g) in p.job.geometries.iter().enumerate() {
             let transform = match (&matrices, &g.transform) {
                 (Some(b), Some((_, bytes))) if g.triangles() > 0 => {
-                    b.write(48 * matrix, bytes);
+                    if transform_finite_and_bounded(bytes) {
+                        b.write(48 * matrix, bytes);
+                    } else {
+                        let k = BAD_TRANSFORMS.fetch_add(1, Ordering::Relaxed);
+                        if k < 20 {
+                            tracing::warn!(dest = format_args!("{:#x}", p.job.dest), geometry = i, "metal rt: sanitized non-finite or out-of-range geometry transform");
+                        }
+                        b.write(48 * matrix, &[0u32; 12]);
+                    }
                     matrix += 1;
                     Some((b.handle, 48 * (matrix as u64 - 1)))
                 }
@@ -1495,11 +1621,12 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             stream.rt_decode(p.pass, p.source, (d.buffer.handle, p.out), p.count, p.argument, p.most, unmapped);
             stream.fix_place(1, 2, p.va, p.len);
             match p.pass {
-                RtPass::Indices => count(C_DECODED, 1),
+                RtPass::Indices | RtPass::PlainIndices16 | RtPass::PlainIndices32 => count(C_DECODED, 1),
                 RtPass::Positions => {
                     count(C_POSITIONS, 1);
                     count(C_POSITION_VERTICES, u64::from(p.count));
                 }
+                RtPass::Float3Positions => {}
             }
         }
         kept.push(Kept::Buffer(d.buffer));
@@ -1741,19 +1868,26 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                     }
                 },
             };
-            let (id, mask) = match named {
-                Some(object) => {
+            let mut raw_tf = [0u32; 12];
+            raw_tf.copy_from_slice(&d[..12]);
+            let tf_ok = transform_finite_and_bounded(&raw_tf);
+            if named.is_some() && !tf_ok {
+                let k = BAD_TRANSFORMS.fetch_add(1, Ordering::Relaxed);
+                if k < 20 {
+                    tracing::warn!(dest = format_args!("{:#x}", job.dest), instance = i, "metal rt: sanitized non-finite or out-of-range instance transform");
+                }
+            }
+            let (id, mask, transform) = match named {
+                Some(object) if tf_ok && (d[12] >> 24) != 0 => {
                     let p = [f32::from_bits(d[3]), f32::from_bits(d[7]), f32::from_bits(d[11])];
                     stats.include(p);
                     if let Some(v) = &mut positions {
                         v.push(p);
                     }
-                    (object.id, d[12] >> 24)
+                    (object.id, d[12] >> 24, raw_tf)
                 }
-                None => (stand.object.id, 0),
+                _ => (stand.object.id, 0, [0u32; 12]),
             };
-            let mut transform = [0u32; 12];
-            transform.copy_from_slice(&d[..12]);
             let record = Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF, bottom: id };
             data.write(records + i * size_of::<Record>(), &[record]);
             data.write(CONTRIBUTIONS_AT + 4 * i, &[d[13] & 0x00FF_FFFF]);
@@ -2064,12 +2198,16 @@ pub(crate) fn tick() {
     );
     *last = Some((now, c.to_vec()));
     if crate::mac_switches::metal_rt_check() {
-        let k: [u64; 7] = std::array::from_fn(|i| CHECKED[i].load(Ordering::Relaxed));
+        let k: [u64; 8] = std::array::from_fn(|i| CHECKED[i].load(Ordering::Relaxed));
         tracing::info!(
             "metal rt check: {} geometries read; a plain index past the vertices {}; packed: an index past the vertices {}, a read past the buffer {}, \
-             more triangles asked than held {}; a quantised header not finite {}; indices unreadable {}",
-            k[0], k[1], k[2], k[3], k[4], k[5], k[6]
+             more triangles asked than held {}; a quantised header not finite {}; indices unreadable {}; float3 vertices invalid {}",
+            k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]
         );
+    }
+    let bad_tf = BAD_TRANSFORMS.load(Ordering::Relaxed);
+    if bad_tf > 0 {
+        tracing::info!("metal rt: sanitized bad transforms: {}", bad_tf);
     }
     if crate::mac_switches::metal_rt_free() {
         let f: [u64; 6] = std::array::from_fn(|i| FREED[i].load(Ordering::Relaxed));
@@ -2261,5 +2399,66 @@ mod tests {
         assert_eq!(usage(8, true), 2);
         assert_eq!(usage(1 | 2 | 4 | 16, true), 0);
         assert_eq!(usage(1 | 8, false), 2, "a refit is asked for only under its switch");
+    }
+
+    #[test]
+    fn transform_sanitization_rejects_nonfinite_and_extreme() {
+        let mut identity = [0u32; 12];
+        identity[0] = 1.0f32.to_bits();
+        identity[5] = 1.0f32.to_bits();
+        identity[10] = 1.0f32.to_bits();
+        identity[3] = (-3500.0f32).to_bits();
+        identity[7] = 4200.0f32.to_bits();
+        identity[11] = 199.0f32.to_bits();
+        assert!(transform_finite_and_bounded(&identity));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 200_000.0, -200_000.0] {
+            let mut tf = identity;
+            tf[7] = bad.to_bits();
+            assert!(!transform_finite_and_bounded(&tf), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn decoded_bytes_accounts_for_plain_indices_when_clamped() {
+        let make = |index_format: u32, vertex_format: u32, indices: u32| Geometry {
+            described: crate::rt::Described {
+                flags: 1,
+                index_format,
+                vertex_format,
+                transform: 0,
+                indices,
+                vertices: 64,
+                ib: 0x1000,
+                vb: 0x2000,
+                stride: 12,
+                swap: false,
+            },
+            vertex_len: 64 * 12,
+            index_len: u64::from(indices) * 4,
+            transform: None,
+        };
+        assert_eq!(decoded_indices32(1), 256);
+        assert_eq!(decoded_indices32(22), 512);
+        // Non-Float3 vertex format (Half4 = 10) isolates index-only sizing.
+        assert_eq!(decoded_bytes(&make(0, 10, 0)), 0);
+        assert_eq!(decoded_bytes(&make(53, 10, 90)), decoded_indices(30));
+        if plain_clamp_on() {
+            assert_eq!(decoded_bytes(&make(57, 10, 90)), decoded_indices(30));
+            assert_eq!(decoded_bytes(&make(42, 10, 90)), decoded_indices32(30));
+        } else {
+            assert_eq!(decoded_bytes(&make(57, 10, 90)), 0);
+            assert_eq!(decoded_bytes(&make(42, 10, 90)), 0);
+        }
+        // Float3 (format 6) adds decoded_positions(64) when sanitization is enabled.
+        let pos_bytes = if sanitize_float3_on() { decoded_positions(64) } else { 0 };
+        assert_eq!(decoded_bytes(&make(53, 6, 90)), decoded_indices(30) + pos_bytes);
+        if plain_clamp_on() {
+            assert_eq!(decoded_bytes(&make(57, 6, 90)), decoded_indices(30) + pos_bytes);
+            assert_eq!(decoded_bytes(&make(42, 6, 90)), decoded_indices32(30) + pos_bytes);
+        } else {
+            assert_eq!(decoded_bytes(&make(57, 6, 90)), pos_bytes);
+            assert_eq!(decoded_bytes(&make(42, 6, 90)), pos_bytes);
+        }
     }
 }

@@ -60,8 +60,29 @@ unsafe impl Sync for RectExpand {}
 const RECT_ARENA: usize = 1 << 20;
 /// Most idle arenas kept in [`RECT_ARENAS`].
 const RECT_ARENAS_KEPT: usize = 16;
-/// Idle arenas, the GPU done with them.
-static RECT_ARENAS: std::sync::Mutex<Vec<crate::metal::SharedBuffer>> = std::sync::Mutex::new(Vec::new());
+/// Idle arenas, the GPU done with them, paired with the frame they returned.
+static RECT_ARENAS: std::sync::Mutex<std::collections::VecDeque<(crate::metal::SharedBuffer, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Under governor pressure, trims idle rect arenas above a warm floor
+/// (oldest first, paced per pass) without touching active burst arenas.
+pub(crate) fn trim_rect_arenas(frame: u64) {
+    const RECT_PRESSURE_KEEP: usize = 4;
+    const RECT_IDLE_FRAMES: u64 = 60;
+    const RECT_TRIM_PER_PASS: usize = 2;
+
+    let dropped = {
+        let mut idle = RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+        crate::metal::texture::drain_idle_front(&mut idle, frame, RECT_PRESSURE_KEEP, RECT_IDLE_FRAMES, RECT_TRIM_PER_PASS)
+    };
+    if !dropped.is_empty()
+        && let Some(m) = crate::metal::metal()
+    {
+        for buf in dropped {
+            m.release(buf.handle);
+        }
+    }
+}
 
 /// A shared Metal buffer that a segment's rectangle-list draws carve their
 /// expanded vertices from ([`Segment::rect_room`]), and its size. A buffer
@@ -78,7 +99,7 @@ impl Drop for RectArena {
         if self.1 == RECT_ARENA {
             let mut idle = RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
             if idle.len() < RECT_ARENAS_KEPT {
-                idle.push(self.0);
+                idle.push_back((self.0, crate::frame::current()));
                 return;
             }
         }
@@ -332,7 +353,11 @@ impl Segment {
         let need = bytes.next_multiple_of(256);
         if !self.rect_arenas.last().is_some_and(|a| a.1 - self.rect_used >= need) {
             let size = if need <= RECT_ARENA { RECT_ARENA } else { need.next_multiple_of(65536) };
-            let idle = if size == RECT_ARENA { RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            let idle = if size == RECT_ARENA {
+                RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner()).pop_back().map(|(b, _)| b)
+            } else {
+                None
+            };
             let buf = match idle {
                 Some(b) => b,
                 None => crate::metal::metal()?.new_buffer(size)?,
@@ -2771,6 +2796,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.initialize_probe_rays(p);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        if p.barrier_after {
+            r.current.stream.barrier();
+        }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
@@ -3373,6 +3401,9 @@ impl Recording {
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
+            if p.barrier_after {
+                self.current.stream.barrier();
+            }
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);

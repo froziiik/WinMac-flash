@@ -4,6 +4,9 @@
 # Any switch you set yourself before running this wins over the defaults below.
 [ -n "$1" ] || { echo "usage: $0 <the game's executable>" >&2; exit 2; }
 exe="$1"; shift
+# Log WinMac, macOS, and Mac hardware info up front so early failures (e.g. Wine/prewarm) still identify the host.
+_banner_dir=$(dirname "$0")
+[ -f "$_banner_dir/host-banner.sh" ] && sh "$_banner_dir/host-banner.sh" "$_banner_dir/../.." >&2 || true
 # A macOS path (/Users/...) becomes the Z: drive path Wine gives the same file.
 case "$exe" in /*) exe="Z:$(printf '%s' "$exe" | tr '/' '\\')" ;; esac
 # The BCPack tables file (WINMAC_BCPACK_TABLES, docs/tuning.md) the same way.
@@ -200,7 +203,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_LAZY_RESIDENCY 1
   # Compute dispatches overlap until a direct dispatch changes the pipeline or the title's own barrier, and a single
   # uncounted indirect dispatch runs from the title's arguments with no clamp ahead of it (5 ms less GPU time a frame).
-  # 0 turns each off; WINMAC_METAL_SERIAL_COMPUTE=1 is the old order (`pipeline` showed wrong exposure, 0 a white screen).
+  # 0 turns each off; WINMAC_METAL_SERIAL_COMPUTE=1 is the old order (`pipeline` showed wrong exposure, 0 a white screen
+  # without WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90 after the exposure histogram clear).
   # With it WINMAC_METAL_CONCURRENT_RUN has nothing to do.
   d WINMAC_METAL_SERIAL_COMPUTE direct
   d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 1

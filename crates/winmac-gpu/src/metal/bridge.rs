@@ -15,6 +15,7 @@
 
 use std::ffi::c_void;
 
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 
 /// The library's version of the entries, structs and stream commands;
@@ -52,7 +53,24 @@ pub(crate) enum Call {
     PollMouse = 23,
     FlushArchive = 24,
     DualSense = 25,
-    ExtOverlay = 26,
+    ArchiveStats = 26,
+    ExtOverlay = 27,
+}
+
+/// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ArchiveStatsArgs {
+    pub(crate) flush: u64,
+    pub(crate) enabled: u64,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) shards_loaded: u64,
+    pub(crate) shards_written: u64,
+    pub(crate) add_failures: u64,
+    pub(crate) save_failures: u64,
+    pub(crate) rename_failures: u64,
+    pub(crate) compiler_mtl4: u64,
 }
 
 /// `poll_mouse`'s: the AppKit mouse look's input since the last call: relative motion
@@ -126,7 +144,7 @@ pub(crate) struct PanelArgs {
     pub(crate) ok: u64,
 }
 
-/// `ext_overlay`'s (entry 26): generic external ImGui overlay host.
+/// `ext_overlay`'s (entry 27): generic external ImGui overlay host.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct ExtOverlayArgs {
@@ -267,6 +285,8 @@ pub(crate) struct InitArgs {
     pub(crate) working_set: u64,
     pub(crate) unified: u64,
     pub(crate) max_samplers: u64,
+    /// Bit 0: archive read-only (`WINMAC_METAL_ARCHIVE_WRITE=0`); bit 1: offline prebuild mode.
+    pub(crate) flags: u64,
     pub(crate) name: [u8; 64],
     pub(crate) err: [u8; 128],
     /// The folder for the library's shader cache, a POSIX path ending in
@@ -325,9 +345,17 @@ pub(crate) struct ReleaseArgs {
     pub(crate) handle: u64,
 }
 
+/// Set in `InitArgs::flags`: keep binary archives read-only.
+pub(crate) const INIT_ARCHIVE_READONLY: u64 = 1;
+/// Set in `InitArgs::flags`: offline archive-only prebuild mode.
+pub(crate) const INIT_PREBUILD: u64 = 2;
+
 /// Set in a pipeline's `kind`: its programs come from the library's IR cache
 /// only; `ok` 2 when one is not there.
 pub(crate) const ONLY_CACHED: u64 = 1 << 32;
+/// Set in `Call::Pipeline`'s `kind`: convert DXIL to Metal IR (`.ir` cache)
+/// only, without compiling a PSO.
+pub(crate) const WARM_IR_ONLY: u64 = 1 << 33;
 
 #[repr(C)]
 pub(crate) struct PipelineArgs {
@@ -513,15 +541,36 @@ pub(crate) fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
+#[cfg(windows)]
 type UnixCall = unsafe extern "system" fn(u64, u32, *mut c_void) -> i32;
+#[cfg(windows)]
 type QueryMemory = unsafe extern "system" fn(*mut c_void, *const c_void, i32, *mut c_void, usize, *mut usize) -> i32;
 
 /// The loaded library.
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 pub(crate) struct Bridge {
     handle: u64,
     unix_call: UnixCall,
 }
+
+#[cfg(target_os = "macos")]
+type DirectCall = unsafe extern "C" fn(*mut c_void) -> i32;
+
+/// The loaded native macOS Metal bridge (`arm64-unix/winmac_metal.dylib`).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub(crate) struct Bridge {
+    funcs: *const DirectCall,
+}
+
+// SAFETY: `funcs` points at the immutable static `__wine_unix_call_funcs` table
+// inside a `dlopen`ed dylib that stays loaded for the lifetime of the process.
+#[cfg(target_os = "macos")]
+unsafe impl Send for Bridge {}
+// SAFETY: as above.
+#[cfg(target_os = "macos")]
+unsafe impl Sync for Bridge {}
 
 static SHARED: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
 
@@ -556,12 +605,15 @@ pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
 /// `MemoryWineUnixFuncs`).
+#[cfg(windows)]
 const WINE_UNIX_FUNCS: i32 = 1000;
 
+#[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+#[cfg(windows)]
 impl Bridge {
     /// Loads the stub and finds its unix library.
     pub(crate) fn load() -> Result<Bridge, String> {
@@ -619,5 +671,97 @@ impl Bridge {
     pub(crate) fn nop(&self) {
         // SAFETY: the entry reads nothing.
         unsafe { (self.unix_call)(self.handle, Call::Nop as u32, std::ptr::null_mut()) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Bridge {
+    /// Loads `arm64-unix/winmac_metal.dylib` directly via `dlopen` and binds
+    /// its `__wine_unix_call_funcs` entry table.
+    pub(crate) fn load() -> Result<Bridge, String> {
+        use std::ffi::{CStr, CString};
+        use std::path::PathBuf;
+
+        const RTLD_NOW: i32 = 2;
+        const RTLD_LOCAL: i32 = 4;
+        unsafe extern "C" {
+            fn dlopen(filename: *const std::ffi::c_char, flag: i32) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+            fn dlerror() -> *const std::ffi::c_char;
+        }
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(p) = std::env::var_os("WINMAC_METAL_DYLIB").filter(|v| !v.is_empty()) {
+            candidates.push(winmac_core::normalize_host_path(PathBuf::from(p)));
+        }
+        if let Some(p) = std::env::var_os("WINMAC_METAL_DLL").filter(|v| !v.is_empty()) {
+            let dll = winmac_core::normalize_host_path(PathBuf::from(p));
+            if let Some(root) = dll.parent().and_then(|d| d.parent()) {
+                candidates.push(root.join("arm64-unix").join("winmac_metal.dylib"));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("arm64-unix").join("winmac_metal.dylib"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("metal").join("arm64-unix").join("winmac_metal.dylib"));
+                if let Some(grand) = parent.parent() {
+                    candidates.push(grand.join("metal").join("arm64-unix").join("winmac_metal.dylib"));
+                }
+            }
+        }
+
+        let path = candidates
+            .iter()
+            .find(|p| p.is_file())
+            .cloned()
+            .ok_or_else(|| {
+                let tried: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
+                format!(
+                    "arm64-unix/winmac_metal.dylib not found (tried: {}; set WINMAC_METAL_DYLIB or rebuild tools/macos/metal-bridge.sh)",
+                    tried.join(", ")
+                )
+            })?;
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| format!("invalid path for Metal bridge: {}", path.display()))?;
+
+        // SAFETY: `c_path` is a valid NUL-terminated path; the exported symbol
+        // `__wine_unix_call_funcs` is a static table of `DirectCall` pointers.
+        unsafe {
+            let handle = dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL);
+            if handle.is_null() {
+                let msg = dlerror();
+                let err = if msg.is_null() {
+                    "unknown dlopen error".to_owned()
+                } else {
+                    CStr::from_ptr(msg).to_string_lossy().into_owned()
+                };
+                return Err(format!("dlopen {} failed: {err}", path.display()));
+            }
+            let sym = dlsym(handle, c"__wine_unix_call_funcs".as_ptr());
+            if sym.is_null() {
+                return Err(format!("{} does not export __wine_unix_call_funcs", path.display()));
+            }
+            let bridge = Bridge { funcs: sym.cast::<DirectCall>() };
+            let _ = SHARED.set(bridge);
+            Ok(bridge)
+        }
+    }
+
+    /// Runs entry `call` with `args`; returns its status (0 when the call ran).
+    ///
+    /// # Safety
+    /// `T` is the struct entry `call` reads and writes, and every address
+    /// in it is valid for what the entry does with it.
+    pub(crate) unsafe fn call<T>(&self, call: Call, args: &mut T) -> i32 {
+        // SAFETY: `call as usize` is within `__wine_unix_call_funcs` and `args` matches.
+        unsafe { (*self.funcs.add(call as usize))((args as *mut T).cast()) }
+    }
+
+    /// Runs [`Call::Nop`]: the cost of a call.
+    pub(crate) fn nop(&self) {
+        // SAFETY: `Call::Nop` ignores its argument pointer.
+        unsafe { (*self.funcs.add(Call::Nop as usize))(std::ptr::null_mut()) };
     }
 }

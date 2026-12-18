@@ -1015,6 +1015,7 @@ dependencies = [
  "tracing-subscriber",
  "windows",
  "windows-sys",
+ "winmac-core",
  "winmac-formats",
  "winmac-gpu",
  "winmac-metal-proto",

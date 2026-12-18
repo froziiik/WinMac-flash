@@ -131,16 +131,16 @@ mod native_format_reads;
 // over it; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod native_write_dests;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
 #[cfg(windows)]
 pub use metal::external_overlay;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use metal::use_cache as use_metal_cache;
 #[cfg(any(windows, test))]
 mod metal_pass_samples;
-// Native builds still exercise mip handles and their layouts, without the Wine bridge.
-#[cfg(not(windows))]
+// Native non-macOS builds still exercise mip handles and their layouts, without the bridge.
+#[cfg(not(any(windows, target_os = "macos")))]
 mod metal {
     // Plain std: the format table's tests run everywhere.
     #[allow(dead_code)]
@@ -207,18 +207,18 @@ pub mod streamed;
 pub mod pager;
 #[cfg(windows)]
 mod sampler;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod shader_cache;
 
 /// Translation settings shared by a launch and its offline shader pass.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn shader_warmup_key() -> &'static [u8; 32] {
     shader_cache::translation_build(shader_cache::runtime_options())
 }
 
 /// mac: replacement shaders in place of a named program's
 /// translation (`WINMAC_SHADER_REPLACE`).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod shader_replace;
 /// Screen effects left out at the switches' request (the screen-effect rows).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -260,7 +260,7 @@ mod mac_switches;
 // mac (prep115): the read and write marks' switches (`WINMAC_READ_MARKS`,
 // `WINMAC_WRITE_MARKS`) and the read marks the host sets; plain std, so
 // its tests run everywhere.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod marks;
 mod memory_kinds;
 mod sync_census;
@@ -496,7 +496,7 @@ pub use watch::{
 /// in ntdll, which takes Wine's loader lock, and draws ask it per descriptor,
 /// barrier and heap write. Not in `shader_cache`, whose bytes key the
 /// translation caches.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn under_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(shader_cache::under_wine)
@@ -524,7 +524,7 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use winmac_pipeline::make_dir;
 
 /// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (and

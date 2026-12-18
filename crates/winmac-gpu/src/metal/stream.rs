@@ -104,6 +104,12 @@ pub(crate) enum RtPass {
     Indices = 0,
     /// Vertex format 16 as packed float3: 12 bytes a vertex.
     Positions = 1,
+    /// Plain 16-bit indices (format 57) clamped to `most`: 12 bytes a pair of triangles.
+    PlainIndices16 = 2,
+    /// Plain 32-bit indices (format 42) clamped to `most`: 12 bytes a triangle.
+    PlainIndices32 = 3,
+    /// Plain Float3 vertices (format 6) sanitized to qNaN when non-finite or out of range: 12 bytes a vertex.
+    Float3Positions = 4,
 }
 
 /// One geometry of a bottom level as the library reads it ([`Stream::build_bottom`]): vertex

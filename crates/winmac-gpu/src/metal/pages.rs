@@ -31,7 +31,9 @@
 //! shortcut: at most [`IDS`] wraps and `CAPACITY` 256 MiB regions are
 //! named; past that, memory reads as missing.
 
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use winmac_formats::pagetable::{BLOCK, CAPACITY, LEVEL1};
@@ -147,12 +149,26 @@ impl Table {
         unsafe { self.dwords.at.cast::<u32>().add(at).write_volatile(value) };
     }
 
+    /// Packed `(pair_index, low_va)` 64-bit page-table entry value for `owner`.
+    #[inline]
+    fn packed_entry(&self, owner: Option<(u32, u64)>) -> u64 {
+        let (index, low) = owner.map_or((self.null(), 0), |(id, va)| (self.first + 2 * id, va as u32));
+        u64::from(index) | (u64::from(low) << 32)
+    }
+
     /// Entry `entry` (block × BLOCK + page) names wrap `id` at title
     /// address `va`, or nothing.
     fn name(&self, entry: usize, owner: Option<(u32, u64)>) {
-        let (index, low) = owner.map_or((self.null(), 0), |(id, va)| (self.first + 2 * id, va as u32));
-        self.set(LEVEL1 + 2 * entry, index);
-        self.set(LEVEL1 + 2 * entry + 1, low);
+        let dword = LEVEL1 + 2 * entry;
+        debug_assert!(dword + 1 < TABLE_DWORDS && dword.is_multiple_of(2));
+        let packed = self.packed_entry(owner);
+        // SAFETY: `self.dwords.at` is 64 KiB page-aligned (`VirtualAlloc`), `LEVEL1` is even,
+        // and `dword + 1 < TABLE_DWORDS`, so `at + dword * 4` is 8-byte aligned inside the table.
+        // A single 64-bit atomic store prevents concurrent GPU readers from observing a torn
+        // `(pair_index, low_va)` pair.
+        unsafe {
+            (&*(self.dwords.at.cast::<u32>().add(dword) as *const AtomicU64)).store(packed, Ordering::Release);
+        }
     }
 
     /// Id `id`'s pair: `len` bytes at GPU address `gpu` (0: null).
@@ -179,6 +195,12 @@ struct Named {
     len: u64,
     /// True once at least one page owned by this wrap was exposed in a page table.
     exposed: bool,
+    /// True once this wrap has been retired by a deferred unmap while in-flight
+    /// GPU work may still index its pair slot or read its pages from `Table::dwords`.
+    retired: bool,
+    /// True for an owned canonical multi-wrap span whose page-table publication
+    /// on live tables is deferred through GPU-ordered `K_COPY` patches.
+    owned_span: bool,
     /// mac: the wrap's buffer while it is not resident
     /// (`super::memory::lazy_residency`): made so when a page of it is
     /// exposed, the moment a shader can reach it by an address it computes.
@@ -218,6 +240,58 @@ struct Owners {
     ids: Vec<Option<Named>>,
     free: std::collections::VecDeque<u32>,
     tables: Vec<Weak<Table>>,
+    /// Page-table entries whose GPU `Table.dwords` update is deferred to the
+    /// next GPU-ordered `K_COPY` patch pass (`WINMAC_METAL_GPU_PAGE_PATCH`).
+    gpu_patches: std::collections::BTreeSet<usize>,
+    /// Per-entry count of emitted-but-not-yet-completed GPU `K_COPY` patches.
+    inflight_entries: std::collections::BTreeMap<usize, u32>,
+    /// Retired wrap ids whose submission token completed while at least one
+    /// page in their VA range still had a queued or in-flight `K_COPY` patch;
+    /// their pair slots stay live and unrecycled until every watched entry
+    /// leaves both `gpu_patches` and `inflight_entries`.
+    retired_pairs_waiting: Vec<(u32, Vec<usize>)>,
+}
+
+#[cfg(test)]
+static GPU_PAGE_PATCH_TEST_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// `WINMAC_METAL_GPU_PAGE_PATCH` (on by default; set `=0` to disable):
+/// apply page-table entry updates over retired in-flight wraps and owned-span
+/// takeovers via GPU-ordered 8-byte `K_COPY` blits instead of overwriting
+/// live GPU page tables on the CPU.
+pub(crate) fn gpu_page_patch_enabled() -> bool {
+    #[cfg(test)]
+    match GPU_PAGE_PATCH_TEST_OVERRIDE.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("WINMAC_METAL_GPU_PAGE_PATCH").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("WINMAC_METAL_GPU_PAGE_PATCH=0: disabled GPU-ordered page-table K_COPY patching");
+        }
+        on
+    })
+}
+
+static HAS_GPU_PAGE_PATCHES: AtomicBool = AtomicBool::new(false);
+static GPU_PAGE_PATCH_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static GPU_PAGE_PATCH_BATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free check whether any page-table entries have pending GPU-ordered patches.
+#[inline]
+pub(crate) fn has_pending_gpu_patches() -> bool {
+    HAS_GPU_PAGE_PATCHES.load(Ordering::Acquire)
+}
+
+/// Returns and resets `(entries_patched, batches_emitted)` since the last call.
+pub(crate) fn take_gpu_page_patch_stats() -> (u64, u64) {
+    (
+        GPU_PAGE_PATCH_ENTRIES.swap(0, Ordering::Relaxed),
+        GPU_PAGE_PATCH_BATCHES.swap(0, Ordering::Relaxed),
+    )
 }
 
 /// Lock-free reverse map from 1-based block index to 256 MiB region index,
@@ -251,6 +325,9 @@ static OWNERS: Mutex<Owners> = Mutex::new(Owners {
     ids: Vec::new(),
     free: std::collections::VecDeque::new(),
     tables: Vec::new(),
+    gpu_patches: std::collections::BTreeSet::new(),
+    inflight_entries: std::collections::BTreeMap::new(),
+    retired_pairs_waiting: Vec::new(),
 });
 
 /// The bytes of a window made for a root address outside buffers, as the
@@ -321,17 +398,51 @@ impl Owners {
         block != 0 && self.covered(block as usize * BLOCK + (page as usize & (BLOCK - 1)))
     }
 
-    /// What the tables name at `entry`: its owner, where the page is covered.
+    /// What the tables name at `entry`: its live (non-retired) owner, where the page is covered.
     fn named(&self, entry: usize) -> Option<(u32, u64)> {
         let word = self.owner(entry);
         if word == 0 || !self.covered(entry) {
             return None;
         }
         let id = (word & 0xffff_ffff) as u32 - 1;
-        self.ids[id as usize].map(|n| (id, n.va))
+        self.ids.get(id as usize).copied().flatten().filter(|n| !n.retired).map(|n| (id, n.va))
     }
 
     fn own(&mut self, entry: usize, owner: Option<(u32, u32)>) {
+        self.own_entry_with(entry, owner, false, gpu_page_patch_enabled());
+    }
+
+    fn own_entry_with(
+        &mut self,
+        entry: usize,
+        owner: Option<(u32, u32)>,
+        allow_retired_cpu_clear: bool,
+        gpu_patch: bool,
+    ) {
+        let prev_word = self.owner(entry);
+        let prev_id = (prev_word & 0xffff_ffff) as u32;
+        let new_id = owner.map_or(0, |(id, _)| id + 1);
+        let prev_retired_exposed = !allow_retired_cpu_clear
+            && prev_id != 0
+            && self
+                .ids
+                .get((prev_id - 1) as usize)
+                .copied()
+                .flatten()
+                .is_some_and(|n| n.retired && n.exposed);
+        let new_owned_span = new_id != 0
+            && new_id != prev_id
+            && self
+                .ids
+                .get((new_id - 1) as usize)
+                .copied()
+                .flatten()
+                .is_some_and(|n| n.owned_span);
+        let defer_gpu = gpu_patch
+            && !self.tables.is_empty()
+            && (((prev_retired_exposed || new_owned_span) && self.covered(entry))
+                || self.gpu_patches.contains(&entry)
+                || self.inflight_entries.contains_key(&entry));
         let word = owner.map_or(0, |(id, bytes)| u64::from(id + 1) | u64::from(bytes) << 32);
         self.blocks[entry / BLOCK - 1].owner[entry % BLOCK] = word;
         let named = self.named(entry);
@@ -339,6 +450,11 @@ impl Owners {
             && let Some(Some(n)) = self.ids.get_mut(id as usize)
         {
             n.expose();
+        }
+        if defer_gpu {
+            self.gpu_patches.insert(entry);
+            HAS_GPU_PAGE_PATCHES.store(true, Ordering::Release);
+            return;
         }
         for t in self.live() {
             t.name(entry, named);
@@ -348,6 +464,10 @@ impl Owners {
     /// Adds `delta` to the cover of the pages `[start, start + len)` touches,
     /// naming or unnaming those it changes.
     fn cover(&mut self, start: u64, len: u64, delta: i32) {
+        self.cover_with(start, len, delta, gpu_page_patch_enabled());
+    }
+
+    fn cover_with(&mut self, start: u64, len: u64, delta: i32, gpu_patch: bool) {
         for (page, _) in pages(start, len) {
             let Some(entry) = self.entry(page, delta > 0) else { continue };
             let count = &mut self.blocks[entry / BLOCK - 1].covered[entry % BLOCK];
@@ -369,12 +489,186 @@ impl Owners {
                 {
                     n.expose();
                 }
-                for t in self.live() {
-                    t.name(entry, named);
+                let prev_word = self.owner(entry);
+                let prev_id = (prev_word & 0xffff_ffff) as u32;
+                let prev_retired_exposed = before
+                    && !after
+                    && prev_id != 0
+                    && self
+                        .ids
+                        .get((prev_id - 1) as usize)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|n| n.retired && n.exposed);
+                let new_owned_span = !before
+                    && after
+                    && named.is_some_and(|(id, _)| {
+                        self.ids.get(id as usize).copied().flatten().is_some_and(|n| n.owned_span)
+                    });
+                let defer_gpu = gpu_patch
+                    && !self.tables.is_empty()
+                    && (prev_retired_exposed
+                        || new_owned_span
+                        || self.gpu_patches.contains(&entry)
+                        || self.inflight_entries.contains_key(&entry));
+                if defer_gpu {
+                    self.gpu_patches.insert(entry);
+                    HAS_GPU_PAGE_PATCHES.store(true, Ordering::Release);
+                } else {
+                    for t in self.live() {
+                        t.name(entry, named);
+                    }
                 }
             }
         }
     }
+
+    /// Zeroes and recycles any retired wrap ids whose watched page-table entries
+    /// are no longer queued in `gpu_patches` or in flight in `inflight_entries`.
+    fn drain_retired_pairs_waiting(&mut self) {
+        if self.retired_pairs_waiting.is_empty() {
+            return;
+        }
+        let mut ready_ids = Vec::new();
+        let mut remaining = Vec::new();
+        for (id, entries) in std::mem::take(&mut self.retired_pairs_waiting) {
+            let still_pending = entries
+                .iter()
+                .any(|e| self.gpu_patches.contains(e) || self.inflight_entries.contains_key(e));
+            if still_pending {
+                remaining.push((id, entries));
+            } else {
+                ready_ids.push(id);
+            }
+        }
+        self.retired_pairs_waiting = remaining;
+        if !ready_ids.is_empty() {
+            for &id in &ready_ids {
+                self.ids[id as usize] = None;
+            }
+            for t in self.live() {
+                for &id in &ready_ids {
+                    t.pair(id, 0, 0);
+                }
+            }
+            self.free.extend(ready_ids);
+        }
+    }
+}
+
+/// GPU-ordered page-table patch state kept alive by `Staging` until the
+/// command buffer carrying its `K_COPY` blits completes on the GPU.
+pub(crate) struct PagePatchPublished {
+    entries: Vec<usize>,
+    _keep_tables: Vec<Arc<Table>>,
+}
+
+impl Drop for PagePatchPublished {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            let mut o = owners();
+            for &e in &self.entries {
+                if let Some(c) = o.inflight_entries.get_mut(&e) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        o.inflight_entries.remove(&e);
+                    }
+                }
+            }
+            o.drain_retired_pairs_waiting();
+        }
+        // `self.keep_tables` drops after `OWNERS` is unlocked.
+    }
+}
+
+/// Groups sorted `entry` indices into contiguous `(start_idx, count)` runs.
+fn coalesce_entry_runs(entries: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < entries.len() {
+        let mut j = i + 1;
+        while j < entries.len() && entries[j] == entries[i] + (j - i) {
+            j += 1;
+        }
+        runs.push((i, j - i));
+        i = j;
+    }
+    runs
+}
+
+/// Emits GPU-ordered 8-byte `K_COPY` blits into each live [`Table::dwords`] for
+/// all deferred page-table entry updates, keeping `OWNERS` a strict leaf lock
+/// (dropped before staging allocation).
+pub(crate) fn take_gpu_patches(stream: &mut super::Stream) -> Option<super::texture::Staging> {
+    if !HAS_GPU_PAGE_PATCHES.load(Ordering::Acquire) {
+        return None;
+    }
+    let (sorted_entries, resolved, live) = {
+        let mut o = owners();
+        HAS_GPU_PAGE_PATCHES.store(false, Ordering::Release);
+        if o.gpu_patches.is_empty() {
+            return None;
+        }
+        let entries: Vec<usize> = std::mem::take(&mut o.gpu_patches).into_iter().collect();
+        let live: Vec<Arc<Table>> = o.live().collect();
+        if live.is_empty() {
+            o.drain_retired_pairs_waiting();
+            return None;
+        }
+        let resolved: Vec<(usize, Option<(u32, u64)>)> = entries.iter().map(|&e| (e, o.named(e))).collect();
+        for &e in &entries {
+            *o.inflight_entries.entry(e).or_insert(0) += 1;
+        }
+        (entries, resolved, live)
+    };
+    let elem_size = size_of::<u64>();
+    let total_bytes = live.len() * resolved.len() * elem_size;
+    let Some((src_buf, dst_ptr, mut staging)) = super::texture::stage(total_bytes) else {
+        // Fallback when staging cannot be allocated: apply directly on CPU and
+        // release inflight counts cleanly.
+        let mut o = owners();
+        for t in &live {
+            for &(entry, owner) in &resolved {
+                t.name(entry, owner);
+            }
+        }
+        for &e in &sorted_entries {
+            if let Some(c) = o.inflight_entries.get_mut(&e) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    o.inflight_entries.remove(&e);
+                }
+            }
+        }
+        o.drain_retired_pairs_waiting();
+        return None;
+    };
+    let runs = coalesce_entry_runs(&sorted_entries);
+    let mut elem_idx = 0usize;
+    for t in &live {
+        let table_base = elem_idx;
+        for &(_, owner) in &resolved {
+            // SAFETY: `stage(total_bytes)` is page-aligned and holds
+            // `live.len() * resolved.len()` contiguous `u64` entries.
+            unsafe { dst_ptr.cast::<u64>().add(elem_idx).write(t.packed_entry(owner)) };
+            elem_idx += 1;
+        }
+        for &(run_start, run_len) in &runs {
+            let first_entry = resolved[run_start].0;
+            let dst_byte_off = ((LEVEL1 + 2 * first_entry) * 4) as u64;
+            let src_byte_off = ((table_base + run_start) * elem_size) as u64;
+            stream.copy(
+                (src_buf, src_byte_off),
+                (t.dwords.handle(), dst_byte_off),
+                (run_len * elem_size) as u64,
+            );
+        }
+    }
+    stream.barrier();
+    GPU_PAGE_PATCH_ENTRIES.fetch_add(resolved.len() as u64, Ordering::Relaxed);
+    GPU_PAGE_PATCH_BATCHES.fetch_add(1, Ordering::Relaxed);
+    staging.keep_page_patches(PagePatchPublished { entries: sorted_entries, _keep_tables: live });
+    Some(staging)
 }
 
 /// A title buffer of `len` bytes at `start` is used: its pages are named
@@ -429,7 +723,7 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64, lazy: Option<Handle>) -> Option
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false, lazy });
+    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: false, retired: false, owned_span: false, lazy });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -449,6 +743,7 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64, lazy: Option<Handle>) -> Option
 /// means the caller must return `id` via [`free_ids`]; `was_exposed` means
 /// at least one page of this wrap was named in a page table so in-flight
 /// GPU shaders may have indexed it.
+#[cfg(test)]
 pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Option<(u32, u32)>) -> (bool, bool) {
     let mut o = owners();
     let Some(was) = o.ids.get(id as usize).copied().flatten() else {
@@ -458,7 +753,8 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
         let Some(entry) = o.entry(page, false) else { continue };
         if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
             let start = page << PAGE_SHIFT;
-            let next = best(start, start + (1 << PAGE_SHIFT)).filter(|(other, _)| o.ids.get(*other as usize).is_some_and(Option::is_some));
+            let next = best(start, start + (1 << PAGE_SHIFT))
+                .filter(|(other, _)| o.ids.get(*other as usize).copied().flatten().is_some_and(|n| !n.retired));
             o.own(entry, next);
         }
     }
@@ -467,6 +763,134 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
         t.pair(id, 0, 0);
     }
     (true, was.exposed)
+}
+
+/// Retires wrap `id` (`len` bytes at `va`) without synchronously overwriting
+/// live GPU page-table entries or zeroing its pair slot while in-flight GPU
+/// work may still reference it. Returns `(was_live, was_exposed, retired_deferred)`:
+/// when `retired_deferred` is `true`, the caller must pass `(id, va, len)` to
+/// [`finish_deferred_unmaps`] once in-flight GPU work finishes (instead of [`free_ids`]);
+/// otherwise, if `was_live` is `true`, return `id` via [`free_ids`].
+pub(crate) fn unmap_deferred(
+    id: u32,
+    va: u64,
+    len: u64,
+    touched: bool,
+    best: impl Fn(u64, u64) -> Option<(u32, u32)>,
+) -> (bool, bool, bool) {
+    let mut o = owners();
+    let Some(was) = o.ids.get(id as usize).copied().flatten().filter(|n| !n.retired) else {
+        return (false, false, false);
+    };
+    let gpu_patch = gpu_page_patch_enabled();
+    if !gpu_patch || (!was.exposed && !touched) {
+        for (page, _) in pages(va, len) {
+            let Some(entry) = o.entry(page, false) else { continue };
+            if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
+                let start = page << PAGE_SHIFT;
+                let next = best(start, start + (1 << PAGE_SHIFT))
+                    .filter(|(other, _)| o.ids.get(*other as usize).copied().flatten().is_some_and(|n| !n.retired));
+                o.own_entry_with(entry, next, true, gpu_patch);
+            }
+        }
+        o.ids[id as usize] = None;
+        for t in o.live() {
+            t.pair(id, 0, 0);
+        }
+        return (true, was.exposed, false);
+    }
+    if let Some(Some(n)) = o.ids.get_mut(id as usize) {
+        n.retired = true;
+    }
+    for (page, _) in pages(va, len) {
+        let Some(entry) = o.entry(page, false) else { continue };
+        if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
+            let start = page << PAGE_SHIFT;
+            let next = best(start, start + (1 << PAGE_SHIFT))
+                .filter(|(other, _)| o.ids.get(*other as usize).copied().flatten().is_some_and(|n| !n.retired));
+            if next.is_some() {
+                o.own_entry_with(entry, next, false, true);
+            } else if was.exposed {
+                // Keep `Table::dwords` untouched for in-flight GPU readers while
+                // setting byte count to 0 so any new wrap mapping over this page
+                // immediately wins ownership and queues a GPU-ordered `K_COPY`.
+                o.blocks[entry / BLOCK - 1].owner[entry % BLOCK] = u64::from(id + 1);
+            } else {
+                o.own_entry_with(entry, None, true, true);
+            }
+        }
+    }
+    (true, was.exposed, true)
+}
+
+/// Retires a pair slot allocated by [`add_pair`], keeping its heap pair live
+/// until [`finish_deferred_unmaps`] runs once in-flight GPU work completes.
+/// Returns `(was_live, retired_deferred)`.
+pub(crate) fn unmap_pair_deferred(id: u32) -> (bool, bool) {
+    let mut o = owners();
+    let Some(named) = o.ids.get_mut(id as usize) else {
+        return (false, false);
+    };
+    let Some(n) = named.as_mut() else {
+        return (false, false);
+    };
+    if n.retired {
+        return (false, false);
+    }
+    if gpu_page_patch_enabled() {
+        n.retired = true;
+        return (true, true);
+    }
+    *named = None;
+    for t in o.live() {
+        t.pair(id, 0, 0);
+    }
+    (true, false)
+}
+
+/// Completes retired deferred unmaps once their GPU submission token has
+/// finished: clears any pages still holding the retired id, and zeroes/recycles
+/// each pair slot once no page in its range has a queued or in-flight `K_COPY`.
+pub(crate) fn finish_deferred_unmaps(items: &[(u32, u64, u64)]) {
+    if items.is_empty() {
+        return;
+    }
+    let mut o = owners();
+    let gpu_patch = gpu_page_patch_enabled();
+    let mut ready_ids = Vec::new();
+    for &(id, va, len) in items {
+        let Some(named) = o.ids.get(id as usize).copied().flatten() else {
+            continue;
+        };
+        if !named.retired {
+            continue;
+        }
+        let retired_word = u64::from(id + 1);
+        let mut pending_entries = Vec::new();
+        for (page, _) in pages(va, len) {
+            let Some(entry) = o.entry(page, false) else { continue };
+            if o.owner(entry) == retired_word {
+                o.own_entry_with(entry, None, true, gpu_patch);
+            }
+            if gpu_patch && (o.gpu_patches.contains(&entry) || o.inflight_entries.contains_key(&entry)) {
+                pending_entries.push(entry);
+            }
+        }
+        if !pending_entries.is_empty() {
+            o.retired_pairs_waiting.push((id, pending_entries));
+        } else {
+            o.ids[id as usize] = None;
+            ready_ids.push(id);
+        }
+    }
+    if !ready_ids.is_empty() {
+        for t in o.live() {
+            for &id in &ready_ids {
+                t.pair(id, 0, 0);
+            }
+        }
+        o.free.extend(ready_ids);
+    }
 }
 
 /// Allocates a descriptor-heap pair slot (`len` bytes at GPU address `gpu`)
@@ -482,7 +906,7 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true, lazy: None });
+    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true, retired: false, owned_span: false, lazy: None });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -501,7 +925,7 @@ pub(crate) fn take_over_pages(va: u64, len: u64, gpu: u64, existing_id: Option<u
     }
     let mut o = owners();
     let id = match existing_id {
-        Some(id) if o.ids.get(id as usize).copied().flatten().is_some() => id,
+        Some(id) if o.ids.get(id as usize).copied().flatten().is_some_and(|n| !n.retired) => id,
         _ => match o.free.pop_front() {
             Some(id) => id,
             None if (o.ids.len() as u32) < IDS => {
@@ -511,7 +935,7 @@ pub(crate) fn take_over_pages(va: u64, len: u64, gpu: u64, existing_id: Option<u
             None => return None,
         },
     };
-    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: true, lazy: None });
+    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: true, retired: false, owned_span: true, lazy: None });
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -520,20 +944,6 @@ pub(crate) fn take_over_pages(va: u64, len: u64, gpu: u64, existing_id: Option<u
         o.own(entry, Some((id, bytes)));
     }
     Some(id)
-}
-
-/// Clears a pair slot allocated by [`add_pair`]; returns `true` when the
-/// caller must return `id` via [`free_ids`] once in-flight GPU work finishes.
-pub(crate) fn unmap_pair(id: u32) -> bool {
-    let mut o = owners();
-    if o.ids.get(id as usize).copied().flatten().is_none() {
-        return false;
-    }
-    o.ids[id as usize] = None;
-    for t in o.live() {
-        t.pair(id, 0, 0);
-    }
-    true
 }
 
 /// Returns unmapped wrap ids to the free pool once no in-flight GPU work
@@ -560,7 +970,7 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
         t.set(region, block);
     }
     for (id, named) in o.ids.iter().enumerate() {
-        let n = named.unwrap_or(Named { va: 0, gpu: 0, len: 0, exposed: false, lazy: None });
+        let n = named.unwrap_or(Named { va: 0, gpu: 0, len: 0, exposed: false, retired: false, owned_span: false, lazy: None });
         t.pair(id as u32, n.gpu, n.len);
     }
     for b in 0..o.blocks.len() {
@@ -796,5 +1206,121 @@ mod tests {
             free_ids(&[wrap_id]);
         }
         buffer_released(va, len);
+    }
+
+    #[test]
+    fn coalesce_entry_runs_groups_contiguous_page_entries() {
+        assert_eq!(coalesce_entry_runs(&[]), vec![]);
+        assert_eq!(coalesce_entry_runs(&[42]), vec![(0, 1)]);
+        assert_eq!(coalesce_entry_runs(&[10, 11, 12, 20, 21, 30]), vec![(0, 3), (3, 2), (5, 1)]);
+    }
+
+    #[test]
+    fn gpu_page_patch_defers_retired_overwrite_and_tracks_inflight() {
+        let mut o = Owners {
+            level1: vec![0; LEVEL1],
+            blocks: Vec::new(),
+            windows: std::collections::BTreeSet::new(),
+            named: std::collections::BTreeSet::new(),
+            ids: Vec::new(),
+            free: std::collections::VecDeque::new(),
+            tables: vec![Weak::new()],
+            gpu_patches: std::collections::BTreeSet::new(),
+            inflight_entries: std::collections::BTreeMap::new(),
+            retired_pairs_waiting: Vec::new(),
+        };
+        let base = 0x7b_0000_0000u64;
+        let page = 1u64 << PAGE_SHIFT;
+        o.cover_with(base, page, 1, true);
+        let entry = o.entry(base >> PAGE_SHIFT, true).unwrap();
+
+        o.ids.push(Some(Named { va: base, gpu: 0x1000, len: page, exposed: true, retired: true, owned_span: false, lazy: None }));
+        o.blocks[entry / BLOCK - 1].owner[entry % BLOCK] = 1;
+
+        o.ids.push(Some(Named { va: base, gpu: 0x2000, len: page, exposed: false, retired: false, owned_span: false, lazy: None }));
+        o.own_entry_with(entry, Some((1, page as u32)), false, true);
+        assert!(o.gpu_patches.contains(&entry), "overwrite of retired exposed entry must queue GPU patch");
+        assert_eq!(o.named(entry), Some((1, base)));
+
+        o.ids[1].as_mut().unwrap().retired = true;
+        assert_eq!(o.named(entry), None);
+
+        o.gpu_patches.remove(&entry);
+        *o.inflight_entries.entry(entry).or_insert(0) += 1;
+
+        o.own_entry_with(entry, None, true, true);
+        assert!(o.gpu_patches.contains(&entry), "inflight entry must defer CPU clear");
+        o.gpu_patches.remove(&entry);
+        o.cover_with(base, page, -1, true);
+        assert!(o.gpu_patches.contains(&entry), "inflight entry must defer cover change");
+
+        o.gpu_patches.remove(&entry);
+        o.inflight_entries.remove(&entry);
+        o.own_entry_with(entry, None, true, true);
+        assert!(!o.gpu_patches.contains(&entry), "non-inflight clear should take CPU path");
+
+        o.cover_with(base, page, 1, true);
+        o.ids[0] = Some(Named { va: base, gpu: 0x1000, len: page, exposed: true, retired: true, owned_span: false, lazy: None });
+        o.blocks[entry / BLOCK - 1].owner[entry % BLOCK] = 1;
+        o.cover_with(base, page, -1, true);
+        assert!(o.gpu_patches.contains(&entry), "uncovering retired exposed page must queue GPU patch");
+
+        o.retired_pairs_waiting.push((0, vec![entry]));
+        o.drain_retired_pairs_waiting();
+        assert!(o.ids[0].is_some(), "retired pair must stay live while entry is in gpu_patches");
+        o.gpu_patches.remove(&entry);
+        *o.inflight_entries.entry(entry).or_insert(0) += 1;
+        o.drain_retired_pairs_waiting();
+        assert!(o.ids[0].is_some(), "retired pair must stay live while entry is in inflight_entries");
+        o.inflight_entries.remove(&entry);
+        o.drain_retired_pairs_waiting();
+        assert!(o.ids[0].is_none(), "retired pair must clear once entry leaves gpu_patches and inflight_entries");
+        assert!(o.free.contains(&0), "retired id must be returned to free pool once drained");
+    }
+
+    #[test]
+    fn gpu_page_patch_defers_owned_span_takeover_and_cover() {
+        let mut o = Owners {
+            level1: vec![0; LEVEL1],
+            blocks: Vec::new(),
+            windows: std::collections::BTreeSet::new(),
+            named: std::collections::BTreeSet::new(),
+            ids: Vec::new(),
+            free: std::collections::VecDeque::new(),
+            tables: vec![Weak::new()],
+            gpu_patches: std::collections::BTreeSet::new(),
+            inflight_entries: std::collections::BTreeMap::new(),
+            retired_pairs_waiting: Vec::new(),
+        };
+        let page = 1u64 << PAGE_SHIFT;
+        let va_a = 0x7b_1000_0000u64;
+        let va_b = 0x7b_1001_0000u64;
+        let va_c = 0x7b_1002_0000u64;
+
+        o.cover_with(va_a, page, 1, true);
+        let e_a = o.entry(va_a >> PAGE_SHIFT, true).unwrap();
+        o.ids.push(Some(Named { va: va_a, gpu: 0x1000, len: page, exposed: true, retired: false, owned_span: false, lazy: None }));
+        o.ids.push(Some(Named { va: va_a, gpu: 0x2000, len: page, exposed: true, retired: false, owned_span: true, lazy: None }));
+        o.blocks[e_a / BLOCK - 1].owner[e_a % BLOCK] = 1 | (page << 32);
+        o.own_entry_with(e_a, Some((1, page as u32)), false, true);
+        assert!(o.gpu_patches.contains(&e_a), "owned-span takeover of covered page must queue GPU patch");
+        assert_eq!(o.named(e_a), Some((1, va_a)));
+
+        o.gpu_patches.remove(&e_a);
+        o.own_entry_with(e_a, Some((1, page as u32)), false, true);
+        assert!(!o.gpu_patches.contains(&e_a), "same-id owned-span update must not re-queue GPU patch");
+
+        let e_b = o.entry(va_b >> PAGE_SHIFT, true).unwrap();
+        o.ids.push(Some(Named { va: va_b, gpu: 0x3000, len: page, exposed: true, retired: false, owned_span: true, lazy: None }));
+        o.own_entry_with(e_b, Some((2, page as u32)), false, true);
+        assert!(!o.gpu_patches.contains(&e_b), "uncovered owned-span page should not queue GPU patch yet");
+        o.cover_with(va_b, page, 1, true);
+        assert!(o.gpu_patches.contains(&e_b), "covering an owned-span page must queue GPU patch");
+
+        let e_c = o.entry(va_c >> PAGE_SHIFT, true).unwrap();
+        o.ids.push(Some(Named { va: va_c, gpu: 0x4000, len: page, exposed: false, retired: false, owned_span: false, lazy: None }));
+        o.own_entry_with(e_c, Some((3, page as u32)), false, true);
+        o.cover_with(va_c, page, 1, true);
+        assert!(!o.gpu_patches.contains(&e_c), "covering a regular wrap must not queue GPU patch");
     }
 }

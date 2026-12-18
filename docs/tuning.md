@@ -291,6 +291,20 @@ modes = [[1280, 720], [1664, 936], [1920, 1080]]                           # the
 
 The run checks that each place holds those instructions and compares every byte before it writes any; one that differs leaves the title as it is (`resolution not applied`, with the reason). The start-up lines say which profile was read (`title profile`) and what came of it (`resolution on: the title's output is 1280x720`).
 
+### Upscaler routing and render scale (`WINMAC_UPSCALER`, `WINMAC_RENDER_SCALE`, `WINMAC_RENDER_SIZE`)
+
+All three switches are off by default and apply pure in-place x86-64 guest patches at load time (`crates/winmac-loader/src/upscaler.rs`), so they work identically under both Rosetta and native ARM64/ARM64EC Wine:
+
+- **`WINMAC_UPSCALER=fsr|metalfx|ffx|fidelityfx|own|title`** *(numeric aliases `7|6`; default off)*: Forces both copies of the title's upscaler picker to return type `6` (`own`/`title`, the title's own upscaler) or type `7` (`fsr`/`metalfx`/`ffx`/`fidelityfx`). On the Series X profile, setting `WINMAC_UPSCALER=metalfx` (or `fsr` / `7`) routes upscaling through WinMac's FidelityFX / MetalFX path (`WINMAC_FIDELITYFX_METALFX`); if neither `WINMAC_RENDER_SCALE` nor `WINMAC_RENDER_SIZE` is set, a render scale is automatically derived from `WINMAC_UPSCALER_MODE` (`quality` = `0.67`, `balanced` = `0.58`, `performance` = `0.50`, or `50%..99%`, defaulting to `0.67`) so the title does not assert at `1.0x` on init. Not measured on any Apple family yet.
+- **`WINMAC_RENDER_SCALE=<0.2..2.0>`** *(default off)*: Sets an explicit render-scale multiplier for both the title's own upscaler and the FidelityFX path (scales above `1.0` lift the 1.0 upper clamp on the title's own path; render dimensions are capped at 3840×2160). When active, it takes precedence over `WINMAC_UPSCALER_MODE`. Not measured on any Apple family yet.
+- **`WINMAC_RENDER_SIZE=<w>x<h>`** *(default off)*: Computes the exact scale for `<w>x<h>` relative to `WINMAC_OUTPUT` (requires `WINMAC_OUTPUT` and wins if both `WINMAC_RENDER_SIZE` and `WINMAC_RENDER_SCALE` are set). Not measured on any Apple family yet.
+
+When `WINMAC_UPSCALER` or a custom render scale is applied without `WINMAC_OUTPUT`, the upscaler's divide-by-zero guard from `[resolution]` is installed automatically so lower render scales (such as `0.5` at 4K) cannot trap. Site offsets can be overridden via an optional `[upscaler]` section in a title profile (`picker`, `picker_copy`, `own_scale`, `own_scale_max`, `own_scale_clamp`, `ffx_scale`).
+
+### Virtual-4K UI scaling (`WINMAC_VIRTUAL_4K_UI`)
+
+- **`WINMAC_VIRTUAL_4K_UI=1`** *(default `0`, off)*: When `WINMAC_OUTPUT` sets a non-4K display mode (such as `2560x1440` or `1920x1080`), applies an atomic 14-site in-place x86-64 guest patch (`crates/winmac-loader/src/virtual_ui.rs`) that keeps Scaleform UI layout in virtual 3840×2160, rescales `Movie::SetViewport` into the physical output size (`Viewport::Scale = 3840.0 / width`), and converts pause-map cursor, hit-testing, world-unproject, and GPU picking coordinates between virtual 4K and physical output pixels. Works identically under both Rosetta and native ARM64/ARM64EC Wine. Site offsets can be overridden via an optional `[virtual_ui]` section in a title profile. Not measured on any Apple family yet.
+
 **After adding replacement shaders, build WinMac again.** Shader sources (`<hash>.<stage>.hlsl`) in the folder `WINMAC_SHADERS_DIR` names are compiled only when WinMac is built, into `target/shader-replace`. Run `./setup.sh` again (finished steps are skipped) or `tools/macos/winmac.sh --version`, then start the game. A folder of compiled replacements (`.dxil` with their `.views` files) named by `WINMAC_SHADER_REPLACE_DIR` needs no build; give it as a `Z:\...` path, and name the programs to replace with `WINMAC_SHADER_REPLACE=<hash>,<hash>,...` (the launcher lists them by itself only from `shaders/replace`).
 
 ---
@@ -357,7 +371,8 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
 | `WINMAC_METAL_BLIT_SCRATCH=1` | Experimental, off by default. Skip the CPU clear between allocation and paired GPU copies for block-compressed formats and depth planes. Set to 0 if those copies show artifacts. |
 | `WINMAC_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
-| `WINMAC_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set, and refuses a settings change that resets the frame with less than 1.5 GiB of room. The `16gb` set turns it on (`0` turns it off). Its line once a minute says how much of the use is outside the residency set: that part is counted, and no pass can free it |
+| `WINMAC_METAL_GOVERNOR=1` | Frees unused textures and trims idle upload/readback/rect staging buffer pools down to warm floors when the device nears its working set, and refuses a settings change that resets the frame with less than 1.5 GiB of room. The `16gb` set turns it on (`0` turns it off). Its line once a minute says how much of the use is outside the residency set: that part is counted, and no pass can free it |
+| `WINMAC_METAL_BUF_HEAP_MB=<32..256>` | Size of each shared Metal buffer heap in MiB (default 256; 64 in the `16gb` set). Smaller heaps empty and return to macOS sooner when pager steps or idle staging chunks are released |
 | `WINMAC_TRIM_DEFER=1` | Experimental, off by default. With mip handles on the card, defer the submission-time cache check if the store is busy. After three consecutive deferrals the next check waits for the lock. Releasing a texture still enforces the cache limit. |
 
 ---
@@ -380,7 +395,10 @@ compare the shader paths on synthetic data. Ray-traced lighting is unaffected.
 | `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
 | `WINMAC_METALFX_FG_SPACING` | `1` on Apple family 10 (M5), `0` on other GPUs | Targets half the smoothed render interval, with feedback from actual drawable presentation times. Feedback starts at 46 ms per rendered frame and stops below 42 ms. Requests stay within 4–35 ms. A longer delay may increase latency or expose interpolation artifacts. `0` goes back to the fixed delay. On an M4 Max (#250) it held pacing at 50 ms / 20 fps, so other GPUs keep it off unless it is set to `1`. |
 | `WINMAC_METALFX_FG_FALLBACK` | off | Set `1` to use the first drawable for the rendered frame when the second request fails during frame generation. This skips interpolation for that pair and lets the normal single-frame path refresh history. It does not shorten the wait for the second drawable. |
+| `WINMAC_METALFX_FG_PASS_CAPTURE` | off | Set `1` to track render passes (`>= 640×360`) writing `Depth32Float[_Stencil8]` and `RG16Float` motion-vector targets so MetalFX Frame Generation (`WINMAC_METALFX_FG=1`) can run even when the title does not invoke FidelityFX (`K_TEMPORAL_UPSCALE`), such as RAGE `type 6`. Snapshots targets ahead of any overwriting pass (or during `present()` when intact). Distinct from `WINMAC_METALFX_FG_FALLBACK`. Not measured on any Apple family yet. |
+| `WINMAC_METALFX_FG_REVERSE_Z` | auto | Optional `0` or `1` override for the reverse-Z depth convention inferred by `WINMAC_METALFX_FG_PASS_CAPTURE=1`. Pairs with `WINMAC_METALFX_FG_MV_SCALE` (`sx,sy`) if motion-vector scaling needs tuning. Not measured on any Apple family yet. |
 | `WINMAC_METALFX_FG_PROJECT` | `1` | [Motion projection](#projected-frames) for the frame between two rendered pictures. Apple family 10 GPUs only: other GPUs keep MetalFX interpolation whatever this is set to. Requires frame generation. `0` goes back to MetalFX interpolation. |
+| `WINMAC_METALFX_FG_UI_SPLIT` | off (on with `WINMAC_METALFX_FG_PROJECT=1`) | Opt-in, macOS 26+. Not measured per Apple family: on M5 (family 10) an FG-on run with it on by default was 0.8 fps slower, and each frame the HUD pass is not found restarts the interpolator's history. Decouples single-plane HUD composite splitting from `WINMAC_METALFX_FG_PROJECT` so native `MTLFXFrameInterpolator` receives a clean pre-UI `colorTexture` and post-UI `uiTexture` (`uiTextureComposited = YES`) on all Apple Silicon GPUs when the title blends its HUD onto the backbuffer in a final single-quad pass. Set `1` to enable (always on when `WINMAC_METALFX_FG_PROJECT=1`). |
 | `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
 | `WINMAC_METALFX_FG_TILED` | off | Set to `1` to share depth and motion validity across each 16×16 frame generation group. Helps when many vectors need repair. Can cost more when all are valid. Compare both paths with `swift tools/macos/tests/FrameMotion.swift --benchmark`. |
 | `WINMAC_METALFX_FG_SAFE_MATH` | off | `1` preserves non-finite checks in the frame generation depth and motion snapshot shaders. Motion cleanup still follows `WINMAC_METALFX_FG_CLEAN`. |
@@ -413,6 +431,8 @@ compare the shader paths on synthetic data. Ray-traced lighting is unaffected.
 | `WINMAC_METAL_CPU_TIMES` | unset | Set to `1` for five-second bridge reports. GPU intervals include MetalFX and presentation. “Before commit” is the part of idle time before the CPU submitted the next buffer. Pacing and loading can contribute. Scratch savings count cumulative requests, not resident memory. Unset to disable. |
 | `WINMAC_METAL_BUFFER_CACHE` | `1` | Keeps buffer view entries per recording thread while nothing moves; `0` off |
 | `WINMAC_METAL_CANONICAL_SPANS` | off (the launcher turned it on from 16 to 18 Dec 2026) | `1` routes buffer lookups and GPU page-table entries inside owned multi-wrap spans through the canonical owned `MTLBuffer`, meant to fix disappearing and reappearing geometry. With it on and `WINMAC_METAL_LAZY_RESIDENCY` on (whose 32 MiB steps make those spans), the water showed sharp black squares for a frame at a time, 64x64 render pixels each; they went away with this off alone |
+| `WINMAC_HANDLE_FIX` | off | `1` enables the supported build's instance handle-table guard and bounded-lookup fix (adapted from earlier GPL-3.0-or-later projects, see NOTICE) to prevent multi-core frame freezes where the emptier loses finish-job counts or a view lookup probes forever. Not measured on any Apple family yet. |
+| `WINMAC_METAL_BARRIER_AFTER_PIPES` | off | Comma-separated compute shader hashes after which Metal emits a targeted compute memory barrier. Pairing `WINMAC_METAL_SERIAL_COMPUTE=0` with `WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90` (the exposure histogram clear) replaces whole-frame direct-dispatch pipeline barriers with one targeted barrier per frame. Not measured on any Apple family yet. |
 | `WINMAC_METAL_TEX_HEAP_CACHE` | off | `1` caches full private texture heaps so `alloc_private_texture` skips redundant `maxAvailableSizeWithAlignment:` scans until a heap texture is released, and allocates new heaps outside `tex_heap_lock` |
 | `WINMAC_METAL_SYNC_SCRATCH` | off | `1` reuses empty descriptor vectors on each recording thread, up to 640 KiB per thread |
 | `WINMAC_PACKET_REUSE` | off | `1` borrows large single Metal command segments and defers assembly of multi-segment batches to the submit thread. Single segments up to 640 bytes keep the copy path. Retains up to 1 MiB of scratch space. |
@@ -434,6 +454,10 @@ compare the shader paths on synthetic data. Ray-traced lighting is unaffected.
 | `WINMAC_TRAFFIC_DENSITY` | `0.5` | The same for vehicles, on the road and parked |
 | `WINMAC_WAIT_FOR_CULL` | off | Set to `1` if distant scenery blinks out for a frame. Waits for the GPU before meshlet culling, which can reduce FPS. An explicit `WINMAC_DRAIN_BEFORE` overrides it, including an empty value. |
 | `WINMAC_DRAW_SCALE` | `0.7` | How far the world's detail is drawn, as a part of the title's own, 0.2 to 1.5. Lower is lighter, and far things appear later. `1` leaves it alone |
+| `WINMAC_F16_LEAN` | off | `1` uses shorter exact f16 nearest-even narrowing (f32 addition) and round-to-odd fused `v_fma_f16` (separate shader cache key). Not measured on any Apple family yet. |
+| `WINMAC_NATIVE_F16` | off | `1` lowers scalar and packed f16 add/sub/mul/fma/fmac to native DXIL binary16 arithmetic (`half` ALU, separate shader cache key). Not measured on any Apple family yet. |
+| `WINMAC_FAST_MINMAX` | off | `1` lowers float `min`/`max`/`med3` directly to DXIL `FMin`/`FMax` without bitcast denormal flushes or signed-zero ordering (separate shader cache key). Not measured on any Apple family yet. |
+| `WINMAC_HALVES_GROUP_SKIP` | off | `1` (with `WINMAC_HALVES_WHOLE_WAVE=1`) preserves non-trivial opened `s_cbranch_execz` skips as threadgroup-uniform lockstep branches so empty threadgroups skip the body in hardware (separate shader cache key). Not measured on any Apple family yet. |
 | `WINMAC_DEPTH_OF_FIELD` | `1` | `0` leaves depth of field out: the programs that work out a pixel's circle of confusion make it 0, so the whole picture stays in focus, backgrounds in cutscenes and when aiming included. 12 programs in the supported build |
 | `WINMAC_DARK_EDGES` | `1` | `0` leaves out the screen gradient behind the dark screen edges (at night the top of the picture is multiplied by 0.1 and the bottom by 0.3), in the composite and in the local-exposure grid's copy of it together. 7 programs |
 | `WINMAC_VIGNETTE` | `1` | `0` leaves out the composite's vignette, the darker corners. 13 programs |
@@ -520,6 +544,22 @@ build and the available observers. See [requirements and recovery](macos.md#nati
 * **Reset DualSense** restores the dialog's launch settings, including button prompts and any old swipe override.
   Existing Advanced entries for managed switches move to the dialog when loaded. The reset leaves
   the selected control layout, saved F10 choices, Wine input and graphics alone.
+
+### Changes on by default since v0.1.10, by Apple family
+
+**Applies to:** measured on Apple family 10 (M5 Pro, 24 GB) only; families 7 to 9 (M1 to M4) are not tested.
+Together they gave +2.0 to +3.2 fps and 3 to 6 ms less GPU time a frame with frame generation off (1920x1080,
+Balanced, FSR 4, `RAYS=1`). Each one can be turned off on its own if it misbehaves on your Mac:
+
+| Switch | Off with | What it does |
+|---|---|---|
+| `WINMAC_METAL_GPU_PAGE_PATCH` | `=0` | GPU page-table and released-descriptor patches go through ordered GPU copies, so streamed geometry no longer pops or shows black bands |
+| `WINMAC_METAL_RT_CLAMP_PLAIN`, `WINMAC_METAL_RT_SANITIZE_FLOAT3` | `=0` | Out-of-range indices and broken vertices are cleaned before ray-tracing structures are built (`RAYS=1`). Bad vertices become NaN, which the hardware builder of family 9 and 10 and the older builder of families 7 and 8 may treat differently |
+| `WINMAC_VIEW_SHAPE_PADDING` | `=0` | Unused fields of a view are zeroed so the view-shape table stays small |
+| `WINMAC_PREWARM_METAL`, `WINMAC_NATIVE_PREBUILD` | `=0` | Shader preparation also builds Metal compute pipelines, natively on Apple Silicon |
+| `WINMAC_METAL_REQ_TPG` | `=0` | Compute pipelines declare their threadgroup size to Metal |
+| `WINMAC_METAL_MTL4_COMPILER` | `=0` | Apple families 9 and 10 (M3, M4, M5): pipelines are compiled and cached with Metal 4, also when a warm Metal 3 archive exists (the first launch after the switch prepares shaders again, about 3–4 minutes on an M5 Pro). Family 10: same frame rate and GPU time as Metal 3 on an M5 Pro, about 10 s faster loads. Family 9: a tester's M3 Max built 28,128 of 28,164 pipelines with Metal 4 and no failures and saw fewer freezes; frame rate not compared. Families 7 and 8 (M1, M2) keep a warm Metal 3 archive and move to Metal 4 only with `=1` or Prepare all pipelines; not measured there |
+| `WINMAC_METALFX_FG_UI_SPLIT` | (off by default) | Opt-in; see the frame generation rows above |
 
 ## 7. `settings.ini`
 
@@ -620,3 +660,60 @@ and handle releases. Concurrent operations can overlap and counters may
 straddle a tick boundary. `pending` and `peak` track outstanding timed
 command buffers. Shader translation overlap is elapsed wall time, not a
 measurement of time blocked on compilation.
+
+## Metal 4 live command path (macOS 26+)
+
+- **`WINMAC_METAL4_CMD=1`** *(default `0`)*: Opts into the Metal 4 command
+  submission path (`MTL4CommandQueue`, `MTL4CommandAllocator` ring,
+  `MTL4CommandBuffer`, `MTL4ArgumentTable`, unified compute/blit/RT encoding,
+  disjoint upload/blit barrier coalescing, and TBDR fragment-only render pass
+  pipelining) on macOS 26+ Apple Silicon GPUs supporting `MTLGPUFamilyMetal4`.
+  Automatically falls back to Metal 3 on older macOS or GPUs. Works with both
+  Metal 3 and Metal 4 (`WINMAC_METAL_MTL4_COMPILER=1`) pipeline archives and
+  preserves `WINMAC_FSR4=1` and `WINMAC_METALFX_FG=1` via shared-event
+  synchronization. When combined with `WINMAC_METAL_GPU_TIMES=1..4`, uses
+  pooled `MTL4CounterHeap` timestamp heaps feeding the same per-stage summary.
+- **`WINMAC_MTL4_TBDR_PIPE`** *(default `1`)*: Fragment-only `MTLFence`
+  pipelining between consecutive render passes (`0` forces full render-stage
+  waits).
+- **`WINMAC_MTL4_BLIT_COALESCE`** *(default `1`)*: Coalesces disjoint buffer
+  and texture blit barriers (`0` disables, `1` uses 64×64 tile-rounded texture
+  regions, `2` uses exact texture boxes).
+- **`WINMAC_MTL4_HALT_ON_FAULT`** *(default `1`)*: Halts further Metal 4
+  submissions on fatal GPU faults (`AccessRevoked` / `iogpu=11`) or repeated
+  timeouts (3 in 15 s) to protect WindowServer.
+- **`WINMAC_MTL4_WAIT_SECS`** *(default `20`, range `6`–`60`)*: Bounded wait
+  before tripping the Metal 4 halt breaker on a stalled ring slot.
+- **`WINMAC_MTL4_MESH_WAR`** *(default `1`)*: Toggles an unused mesh/object
+  argument-table slot before mesh draws to work around macOS 26 dirty-tracking
+  issues.
+- **`WINMAC_MTL4_RT_SPLIT`** *(default `0`, disabled)*: Optionally splits
+  compute encoders after N indirect compute dispatches to aid debugging
+  long-running IOGPU command buffers.
+- **`WINMAC_MTL4_FX`** *(default `1` when `WINMAC_METAL4_CMD=1`)*: Encodes
+  `MTL4FXTemporalScaler`, `MTL4FXSpatialScaler`, and
+  `MTL4FXFrameInterpolator` inline on the Metal 4 command queue (eliminating
+  cross-queue handoffs during upscaling and presentation, while keeping
+  `WINMAC_FSR4=1` on its shared-event Metal 3 bridge). Set `WINMAC_MTL4_FX=0`
+  to force the Metal 3 MetalFX fallback for A/B testing. Not measured on any Apple family yet.
+- **`WINMAC_MTL4_QUEUE_RECOVERY`** *(default `1` when `WINMAC_METAL4_CMD=1`)*:
+  Replaces a Metal 4 command queue (`mtl4_queue` or `mtl4_disp_queue`) with a
+  fresh `MTL4CommandQueue` on the same device when macOS revokes it, hits
+  repeated timeouts, or silently ignores submitted work while advancing fences
+  (capped at 32 replacements before falling back to the halt breaker). Adapted
+  from earlier GPL-3.0-or-later projects (see NOTICE). Set `0`
+  to disable queue replacement and keep the immediate halt breaker. Not measured on any Apple family yet.
+- **`WINMAC_MTL4_GPU_TRAIL`** *(default `1` when `WINMAC_METAL4_CMD=1`)*:
+  Stamps a lightweight GPU breadcrumb serial at the end of each Metal 4
+  submission and keeps a 64-entry ring of bound pipeline handles and
+  draw/dispatch/RT counts so any fault or silent queue skip logs the first
+  uncompleted submission. Set `0` to disable. Not measured on any Apple family yet.
+- **`WINMAC_MTL4_TEST_QUEUE_REPLACE`** *(default `0`, test-only)*: When set to
+  a positive submission count `N`, forces a live `MTL4CommandQueue`
+  replacement once `last_serial >= N` and probes the replacement queue.
+- **Note on `WINMAC_METAL_GPU_TIMES` with `WINMAC_METAL4_CMD=1`:** Metal 4
+  `MTL4CounterHeap` timestamps (`writeTimestampIntoHeap:`) drain prior GPU work
+  in the command buffer; use `WINMAC_METAL_GPU_TIMES=1..4` for pass attribution
+  and leave it off (`0`) when benchmarking frame rate.
+
+

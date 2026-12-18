@@ -387,7 +387,11 @@ struct LauncherTests {
         precondition(settings.process(root: repo).environment?["WINMAC_PREWARM"] == "only")
         let recent = settings.process(root: repo, prepareRecent: true)
         precondition(recent.environment?["WINMAC_PREWARM"] == "recent")
+        let pipelines = settings.process(root: repo, prewarmMode: "pipelines")
+        precondition(pipelines.environment?["WINMAC_PREWARM"] == "pipelines")
         precondition(settings.process(root: repo).environment?["WINMAC_PREWARM"] == "only")
+        settings.values["WINMAC_PREWARM"] = "full"
+        precondition(settings.process(root: repo).environment?["WINMAC_PREWARM"] == "full")
         settings.values["WINMAC_PREWARM"] = nil
         let aspect = "WINMAC_METAL_ASPECT_16_9"
         precondition(settings.environment[aspect] == nil)

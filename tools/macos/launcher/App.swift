@@ -141,11 +141,17 @@ struct Launcher: View {
                         case .play: play
                         case .graphics:
                             options(display)
-                            Button("Prepare recent pipelines") {
-                                s.start(prepareRecent: true)
-                                if s.running { page = .session }
-                            }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
-                            Text("Uses previous play history to rebuild matching Metal pipelines. This can take several minutes and leaves your Play settings unchanged.")
+                            HStack(spacing: 10) {
+                                Button("Prepare all pipelines") {
+                                    s.start(prewarmMode: "pipelines")
+                                    if s.running { page = .session }
+                                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                                Button("Prepare recent pipelines") {
+                                    s.start(prepareRecent: true)
+                                    if s.running { page = .session }
+                                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                            }
+                            Text("Prepare all pipelines prebuilds every graphics and compute pipeline from the shader pack ahead of play; Prepare recent pipelines rebuilds only the pipelines used in earlier sessions. Both leave your Play settings unchanged.")
                                 .foregroundStyle(.secondary)
                             heading("World detail")
                             options(world)

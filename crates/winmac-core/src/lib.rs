@@ -12,5 +12,5 @@ pub mod pad;
 pub mod policy;
 pub mod profile;
 
-pub use config::Config;
+pub use config::{Config, normalize_host_path};
 pub use policy::{PolicyError, ensure_outside_repo};

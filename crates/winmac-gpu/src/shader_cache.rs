@@ -73,7 +73,18 @@ fn build() -> &'static [u8; 32] {
 /// (made here if it is not yet: the cache belongs to the GPU it was filled
 /// on, as the pipeline library does); none without one.
 fn host_wave32() -> bool {
-    crate::metal::on() || crate::host::host().is_some_and(crate::host::Host::wave32)
+    #[cfg(windows)]
+    {
+        crate::metal::on() || crate::host::host().is_some_and(crate::host::Host::wave32)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
 }
 
 /// This file, whose `encode` and `decode` define the entries.
@@ -305,7 +316,12 @@ pub(crate) fn under_wine() -> bool {
     .is_some()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn under_wine() -> bool {
+    true
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn under_wine() -> bool {
     false
 }
@@ -431,6 +447,24 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And the shorter exact f16 roundings (`WINMAC_F16_LEAN=1`); off, nothing.
+    let key = if options.f16_lean {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"f16 lean");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And native binary16 arithmetic (`WINMAC_NATIVE_F16=1`); off, nothing.
+    let key = if options.native_f16 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native f16");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And typed accesses adding their view's gap (`WINMAC_METAL_TYPED_FOLD=1`);
     // off, nothing.
     let key = if options.typed_gap {
@@ -530,6 +564,16 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"halves whole wave no lds");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And lockstep execz group skip (`WINMAC_HALVES_GROUP_SKIP=1`);
+    // off, it adds nothing.
+    let key = if options.halves_group_skip {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves group skip");
         *h.finalize().as_bytes()
     } else {
         key
@@ -641,6 +685,16 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"fast flush");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And direct DXIL FMin/FMax without bitcast flushes or signed-zero
+    // fix-ups (`WINMAC_FAST_MINMAX=1`); off, nothing.
+    let key = if options.fast_minmax {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"fast minmax");
         *h.finalize().as_bytes()
     } else {
         key
@@ -783,6 +837,8 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
         native_f16_rne: crate::metal::on() && crate::mac_switches::native_f16_rne(),
+        native_f16: crate::mac_switches::native_f16(),
+        f16_lean: crate::mac_switches::f16_lean(),
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
@@ -793,6 +849,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `WINMAC_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
+        halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         // Per program (`host_shader_with`, `WINMAC_EXPOSURE_REALTIME`).
@@ -807,6 +864,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_fast_first: crate::mac_switches::fast_first(),
         halves_exec_ballot: crate::mac_switches::exec_ballot(),
         fast_flush: crate::mac_switches::fast_flush(),
+        fast_minmax: crate::mac_switches::fast_minmax(),
         reflection_limit: None,
         // mac (prep115): `WINMAC_READ_MARKS`, `WINMAC_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
@@ -958,7 +1016,7 @@ pub(crate) fn host_shader_with(
 /// Linked translation of a mesh shader and optional paired pixel shader,
 /// cached on disk by `(translation_build, mesh_hash, pixel_hash, merge_rows)`.
 /// `load` runs only on cache misses so warm hits avoid cloning raw containers.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn host_linked(
     mesh_hash: &[u8; 32],
     pixel_hash: Option<&[u8; 32]>,
@@ -978,7 +1036,7 @@ pub(crate) fn host_linked(
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn linked_key(
     build: &[u8; 32],
     mesh_hash: &[u8; 32],
@@ -994,14 +1052,14 @@ fn linked_key(
     input
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 struct TranslateLinked<F> {
     translate: F,
     ran: AtomicBool,
     made: Mutex<Option<Result<(HostShader, Option<HostShader>), String>>>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl<F: Fn() -> Result<(HostShader, Option<HostShader>), String> + Send + Sync> Converter
     for TranslateLinked<F>
 {
@@ -1020,7 +1078,7 @@ impl<F: Fn() -> Result<(HostShader, Option<HostShader>), String> + Send + Sync> 
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn cached_linked(
     cache: &Cache,
     input: &[u8],
@@ -1158,7 +1216,7 @@ fn cached(
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const LINKED_MAGIC: &[u8; 4] = b"VSL1";
 /// A container that does not translate: the reason follows.
 const REFUSED: &[u8; 4] = b"VSHE";
@@ -1382,7 +1440,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     }))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn encode_linked(translation: &Result<(HostShader, Option<HostShader>), String>) -> Vec<u8> {
     let (ms, ps) = match translation {
         Ok(pair) => pair,
@@ -1407,7 +1465,7 @@ fn encode_linked(translation: &Result<(HostShader, Option<HostShader>), String>)
     out
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn decode_linked(bytes: &[u8]) -> Option<Result<(HostShader, Option<HostShader>), String>> {
     if let Some(reason) = bytes.strip_prefix(REFUSED) {
         return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
@@ -1454,6 +1512,16 @@ mod tests {
         let on = winmac_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(winmac_shader::emit::Options { bvh_miss: false, ..off }));
+    }
+
+    #[test]
+    fn the_cache_keys_on_f16_lean_native_f16_and_fast_minmax() {
+        let off = winmac_shader::emit::Options::default();
+        assert_ne!(translation_build(off), translation_build(winmac_shader::emit::Options { f16_lean: true, ..off }));
+        assert_ne!(translation_build(off), translation_build(winmac_shader::emit::Options { native_f16: true, ..off }));
+        assert_ne!(translation_build(off), translation_build(winmac_shader::emit::Options { fast_minmax: true, ..off }));
+        let fast = winmac_shader::emit::Options { fast_math: true, fast_flush: true, ..off };
+        assert_ne!(translation_build(fast), translation_build(winmac_shader::emit::Options { fast_minmax: true, ..fast }));
     }
 
     /// The depth pyramid build's minimum gathers change its translation, so
@@ -1910,5 +1978,16 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));
+    }
+
+    #[test]
+    fn the_cache_keys_on_halves_group_skip() {
+        let off = winmac_shader::emit::Options::default();
+        let on = winmac_shader::emit::Options { halves_group_skip: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(winmac_shader::emit::Options { halves_group_skip: false, ..off })
+        );
     }
 }

@@ -44,9 +44,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
+#[cfg(windows)]
+use std::sync::Condvar;
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::core::{HSTRING, Interface, PCWSTR};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -62,6 +66,7 @@ pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
 struct Library {
     library: ID3D12PipelineLibrary1,
     /// The blob the library was made from: it must outlive the library
@@ -77,9 +82,11 @@ struct Library {
 
 // SAFETY: D3D12 objects are free-threaded (a pipeline library with the
 // exception `NAMES` takes care of).
+#[cfg(windows)]
 unsafe impl Send for Library {}
 
 /// The library for loads, beside the one stores and saves lock.
+#[cfg(windows)]
 struct Shared {
     device: ID3D12Device1,
     /// The library as opened, `state`'s until a new one replaces it,
@@ -101,12 +108,15 @@ struct Shared {
 }
 
 // SAFETY: as for `Library`.
+#[cfg(windows)]
 unsafe impl Send for Shared {}
 // SAFETY: the libraries are free-threaded but for loads of one name, which
 // `NAMES` keeps apart; the rest is behind `state`'s and `kept`'s locks.
+#[cfg(windows)]
 unsafe impl Sync for Shared {}
 
 /// Pipelines a library must have refused as stale before it is replaced.
+#[cfg(windows)]
 const STALE_MIN: u64 = 32;
 
 /// Whether a library that refused `stale` pipelines whose stored entries did
@@ -115,22 +125,26 @@ const STALE_MIN: u64 = 32;
 /// leave the library as it is, since it also holds the pipelines of places
 /// the run has not been to; when most of what the run asked of it did not
 /// load, those likely do not load either.
+#[cfg(windows)]
 fn worn_out(stale: u64, loaded: u64) -> bool {
     stale >= STALE_MIN && stale > loaded
 }
 
 /// Names one thread at a time holds.
+#[cfg(windows)]
 struct Names {
     held: Mutex<Option<HashSet<String>>>,
     released: Condvar,
 }
 
 /// A name held until this is dropped.
+#[cfg(windows)]
 struct Held<'a> {
     names: &'a Names,
     name: &'a str,
 }
 
+#[cfg(windows)]
 impl Names {
     const fn new() -> Names {
         Names {
@@ -150,6 +164,7 @@ impl Names {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         let mut held = self.names.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -162,18 +177,23 @@ impl Drop for Held<'_> {
 }
 
 /// Pipelines being loaded, or made and stored.
+#[cfg(windows)]
 static NAMES: Names = Names::new();
 
+#[cfg(windows)]
 const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// A saved library that could not take the library file's place while the
 /// file was mapped (Wine refuses a rename over a mapped file): it takes the
 /// place at the next start, before the file is mapped.
+#[cfg(windows)]
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
+#[cfg(windows)]
 const PREBUILT_FILE: &str = "prebuilt-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 8192;
 
+#[cfg(windows)]
 fn library() -> Option<&'static Shared> {
     static LIBRARY: OnceLock<Option<Shared>> = OnceLock::new();
     LIBRARY
@@ -202,11 +222,16 @@ fn library() -> Option<&'static Shared> {
 /// the file and at an address as aligned in a mapping of it. Files of the
 /// mark before ("VPL1" and the checksum, 12 bytes) are still read, into
 /// memory.
+#[cfg(windows)]
 const MAGIC: &[u8; 4] = b"VPL2";
+#[cfg(windows)]
 const HEAD: usize = 16;
+#[cfg(windows)]
 const OLD_MAGIC: &[u8; 4] = b"VPL1";
+#[cfg(windows)]
 const OLD_HEAD: usize = 12;
 
+#[cfg(windows)]
 fn checksum(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
@@ -216,6 +241,7 @@ fn checksum(data: &[u8]) -> u64 {
 /// The mark that goes in front of the library bytes `blob` in the file. It is
 /// not joined to them: a save writes the two one after the other, so a library
 /// of hundreds of megabytes is not copied to put the mark in front of it.
+#[cfg(windows)]
 fn mark(blob: &[u8]) -> [u8; HEAD] {
     let mut head = [0; HEAD];
     head[..4].copy_from_slice(MAGIC);
@@ -227,6 +253,7 @@ fn mark(blob: &[u8]) -> [u8; HEAD] {
 /// of before), or `None` if the mark or checksum is wrong. Not every host
 /// checks the bytes itself (D3DMetal accepts any), so a damaged file is
 /// refused here before the host sees it.
+#[cfg(windows)]
 fn sealed(file: &[u8]) -> Option<usize> {
     let (head, sum) = match file.get(..4)? {
         m if m == MAGIC => (HEAD, file.get(8..HEAD)?),
@@ -240,6 +267,7 @@ fn sealed(file: &[u8]) -> Option<usize> {
 /// The library bytes of a sealed file read into memory, or `None` if the
 /// mark or checksum is wrong. The bytes stay in the file's buffer, with the
 /// mark taken off the front of it.
+#[cfg(windows)]
 fn unseal(mut file: Vec<u8>) -> Option<Vec<u8>> {
     let head = sealed(&file)?;
     file.drain(..head);
@@ -261,6 +289,7 @@ fn unseal(mut file: Vec<u8>) -> Option<Vec<u8>> {
 /// pages back without writing them anywhere when memory runs short. A save
 /// serialises into a mapping of its file, not into one more buffer of the
 /// library's size.
+#[cfg(windows)]
 fn mapped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("WINMAC_LIBRARY_MAP").is_none_or(|v| v != "0"))
@@ -270,12 +299,14 @@ fn mapped() -> bool {
 /// held open until the view is unmapped (on
 /// Windows a mapping whose file was closed and renamed over read zeros as
 /// its pages left memory). Unmapped when dropped.
+#[cfg(windows)]
 struct Mapped {
     at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
     _file: std::fs::File,
 }
 
+#[cfg(windows)]
 impl Mapped {
     /// Maps `file` (`len` bytes, not zero) for reading, or for writing.
     fn map(file: std::fs::File, len: usize, write: bool) -> Option<Mapped> {
@@ -352,6 +383,7 @@ impl Mapped {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Mapped {
     fn drop(&mut self) {
         // SAFETY: this one's view, unmapped once.
@@ -361,6 +393,7 @@ impl Drop for Mapped {
 
 /// The bytes a library is made from: the host reads them for as long as
 /// the library lives, so they are kept beside it.
+#[cfg(windows)]
 enum Blob {
     /// Read into memory (none: an empty library; `WINMAC_LIBRARY_MAP=0`,
     /// a file of the mark before, or one that could not be mapped).
@@ -370,12 +403,14 @@ enum Blob {
     Mapped(Mapped),
 }
 
+#[cfg(windows)]
 impl Default for Blob {
     fn default() -> Blob {
         Blob::Held(Vec::new())
     }
 }
 
+#[cfg(windows)]
 impl Blob {
     /// The library file in `dir`, after a library a save left beside it
     /// ([`NEXT_FILE`]) took its place; empty if there is none or it is
@@ -409,6 +444,7 @@ impl Blob {
 
 /// A library a save left beside the library file takes the file's place
 /// (before it is mapped, when nothing holds it).
+#[cfg(windows)]
 fn take_next(dir: &std::path::Path) {
     let next = dir.join(NEXT_FILE);
     if next.exists() && std::fs::rename(&next, dir.join(LIBRARY_FILE)).is_err() {
@@ -418,6 +454,7 @@ fn take_next(dir: &std::path::Path) {
 
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
+#[cfg(windows)]
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
         // The `windows` binding hands the method the pointer of the slice it
@@ -487,12 +524,14 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
 /// What the pre-build's list holds for: the library's bytes, and what
 /// names its pipelines (the translation, as the shader cache keys it; the
 /// host descriptions).
+#[cfg(windows)]
 fn tag(blob: &[u8]) -> String {
     use crate::shader_cache;
     let translation = shader_cache::translation_build(shader_cache::runtime_options());
     tag_with_settings(blob, translation, super::link_mesh_outputs())
 }
 
+#[cfg(windows)]
 fn tag_with_settings(blob: &[u8], translation: &[u8; 32], link_mesh_outputs: bool) -> String {
     let mut h = blake3::Hasher::new();
     for part in [
@@ -527,19 +566,155 @@ fn listed(list: &[u8], tag: &str) -> HashSet<String> {
     }
 }
 
+const METAL_PREBUILT_FILE: &str = "prebuilt-metal-pipelines.txt";
+
+struct MetalPrebuilt {
+    tag: String,
+    keys: HashSet<String>,
+    changed: bool,
+}
+
+static METAL_PREBUILT: Mutex<Option<MetalPrebuilt>> = Mutex::new(None);
+
+/// Resolves `WINMAC_MSC_LIB` metadata across both Wine (`winmac.exe`, where
+/// `WINMAC_MSC_LIB` holds a POSIX `/...` path) and native macOS (`winmac`).
+pub(crate) fn msc_lib_metadata() -> Option<std::fs::Metadata> {
+    let raw = std::env::var("WINMAC_MSC_LIB").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let path = if trimmed.starts_with('/') {
+        std::path::PathBuf::from(format!("Z:{}", trimmed.replace('/', "\\")))
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    #[cfg(target_os = "macos")]
+    let path = winmac_core::normalize_host_path(std::path::PathBuf::from(trimmed));
+    std::fs::metadata(&path).ok()
+}
+
+/// Normalizes a Wine `Z:\...` path or POSIX `/...` path to canonical POSIX form
+/// for cross-platform cache tag/stamp hashing.
+pub(crate) fn canonical_path_for_hash(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].eq_ignore_ascii_case(&b'z')
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return raw[2..].replace('\\', "/");
+    }
+    raw.replace('\\', "/")
+}
+
+fn metal_prebuilt_tag() -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"winmac-metal-prebuilt-v2");
+    h.update(winmac_shader::SOURCE_HASH.as_bytes());
+    h.update(crate::shader_cache::translation_build(crate::shader_cache::runtime_options()));
+    if let Some(meta) = msc_lib_metadata() {
+        h.update(&meta.len().to_le_bytes());
+        if let Ok(modified) = meta.modified()
+            && let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            h.update(&since.as_nanos().to_le_bytes());
+        }
+    }
+    for var in [
+        "WINMAC_METAL_CACHE",
+        "WINMAC_METAL_MTL4_COMPILER",
+        "WINMAC_METAL_REQ_TPG",
+        "WINMAC_METAL_FWD_PROGRESS",
+        "WINMAC_METAL_CONTENTION_RELIEF",
+        "WINMAC_METAL_IR_FLAGS",
+        "WINMAC_METAL_BOUNDS",
+        "WINMAC_METAL_NATIVE_SAMPLES",
+        "WINMAC_METAL_ARCHIVE_WRITE",
+        "WINMAC_SHADER_REPLACE",
+        "WINMAC_SHADER_REPLACE_DIR",
+        "WINMAC_GLASS_LIMIT",
+        "WINMAC_NO_DEPTH_WRITE",
+        "WINMAC_CONSERVATIVE_HIZ",
+    ] {
+        h.update(&[0]);
+        if let Ok(v) = std::env::var(var) {
+            if matches!(var, "WINMAC_SHADER_REPLACE_DIR" | "WINMAC_METAL_CACHE") {
+                h.update(canonical_path_for_hash(&v).as_bytes());
+            } else {
+                h.update(v.as_bytes());
+            }
+        }
+    }
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+fn with_metal_prebuilt<R>(f: impl FnOnce(&mut MetalPrebuilt) -> R) -> R {
+    let mut guard = METAL_PREBUILT.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(|| {
+        let tag = metal_prebuilt_tag();
+        let keys = if crate::metal::has_archive_files() {
+            DIR.get()
+                .and_then(|d| crate::read_file(&d.join(METAL_PREBUILT_FILE)).ok())
+                .map(|b| listed(&b, &tag))
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        MetalPrebuilt {
+            tag,
+            keys,
+            changed: false,
+        }
+    });
+    f(state)
+}
+
+fn save_metal_prebuilt_in(dir: &std::path::Path) {
+    let payload = with_metal_prebuilt(|m| {
+        if !m.changed {
+            return None;
+        }
+        m.changed = false;
+        Some(list(&m.tag, &m.keys))
+    });
+    if let Some(text) = payload {
+        let _ = crate::make_dir(dir)
+            .and_then(|()| write_atomically(&dir.join(METAL_PREBUILT_FILE), &[text.as_bytes()]));
+    }
+}
+
 /// Whether the pre-build has the title pipeline `key` in the library.
 pub(crate) fn prebuilt(key: &str) -> bool {
-    library().is_some_and(|l| {
-        l.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .prebuilt
-            .contains(key)
-    })
+    if crate::metal::on() {
+        return with_metal_prebuilt(|m| m.keys.contains(key));
+    }
+    #[cfg(windows)]
+    {
+        library().is_some_and(|l| {
+            l.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prebuilt
+                .contains(key)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// The pre-build has the title pipeline `key` in the library now.
 pub(crate) fn note_prebuilt(key: String) {
+    if crate::metal::on() {
+        with_metal_prebuilt(|m| {
+            m.changed |= m.keys.insert(key);
+        });
+        return;
+    }
+    #[cfg(windows)]
     if let Some(l) = library() {
         let mut l = l.state.lock().unwrap_or_else(|e| e.into_inner());
         l.prebuilt_changed |= l.prebuilt.insert(key);
@@ -548,6 +723,7 @@ pub(crate) fn note_prebuilt(key: String) {
 
 /// A pipeline's name in the library: the hash of what its host
 /// description holds.
+#[cfg(windows)]
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root]
@@ -565,6 +741,7 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 /// there with the same description, else made by `create` and stored. A
 /// name asked for by several threads is loaded or made by one at a time
 /// (the others then find it in the library); different names overlap.
+#[cfg(windows)]
 pub(crate) fn pipeline(
     name: &str,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
@@ -579,6 +756,7 @@ pub(crate) fn pipeline(
     library.pipeline(name, load, create)
 }
 
+#[cfg(windows)]
 impl Shared {
     fn new(device: ID3D12Device1, l: Library) -> Shared {
         Shared {
@@ -707,9 +885,11 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
-    let Some(library) = library() else {
-        // Metal has no D3D12 ID3D12PipelineLibrary, but still persists the
-        // early-pipelines list so subsequent runs pre-warm Metal PSOs upfront.
+    #[cfg(not(windows))]
+    {
+        if crate::metal::on() {
+            save_metal_prebuilt_in(dir);
+        }
         if !USED_CHANGED.swap(false, Ordering::Relaxed) {
             return;
         }
@@ -722,7 +902,28 @@ pub(crate) fn save(now: bool) {
             tracing::info!(early = used.len(), "saved early pipeline list");
         }
         return;
-    };
+    }
+    #[cfg(windows)]
+    {
+        let Some(library) = library() else {
+            // Metal has no D3D12 ID3D12PipelineLibrary, but still persists the
+            // early-pipelines list and Metal prebuilt index.
+            if crate::metal::on() {
+                save_metal_prebuilt_in(dir);
+            }
+            if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+                return;
+            }
+            let used = used().as_ref().map(Used::list).unwrap_or_default();
+            if let Err(e) = crate::make_dir(dir)
+                .and_then(|()| write_atomically(&dir.join(EARLY_FILE), &[used.join("\n").as_bytes()]))
+            {
+                tracing::warn!(error = %e, "early pipeline list not saved");
+            } else {
+                tracing::info!(early = used.len(), "saved early pipeline list");
+            }
+            return;
+        };
     let (blob, prebuilt) = {
         let mut l = library.state.lock().unwrap_or_else(|e| e.into_inner());
         library.store_kept(&mut l);
@@ -797,12 +998,14 @@ pub(crate) fn save(now: bool) {
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
+    }
 }
 
 /// `n` zero bytes, or `None` when the host has no memory for them. The
 /// library is about 1.7 GB on NVIDIA (each pipeline's machine code), and an
 /// infallible allocation of that size aborted the whole process mid-run
 /// ("memory allocation of 2650101862 bytes failed", RTX 4050 Laptop).
+#[cfg(windows)]
 fn zeroed(n: usize) -> Option<Vec<u8>> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).ok()?;
@@ -812,12 +1015,14 @@ fn zeroed(n: usize) -> Option<Vec<u8>> {
 
 /// Room a library is serialised into: a new file beside the library's,
 /// mapped ([`mapped`]), or a buffer.
+#[cfg(windows)]
 enum Room {
     /// The file, of [`HEAD`] bytes for the mark and the library's after.
     Mapped(std::path::PathBuf, Mapped),
     Bytes(Vec<u8>),
 }
 
+#[cfg(windows)]
 impl Room {
     /// Room for `size` serialised bytes (`None` if none could be had).
     fn new(dir: &std::path::Path, size: usize) -> Option<Room> {
@@ -864,6 +1069,7 @@ impl Room {
 }
 
 /// A serialised library on its way to the library file.
+#[cfg(windows)]
 enum Staged {
     /// A sealed file beside the library's, and the library's bytes in it.
     File(std::path::PathBuf, usize),
@@ -871,6 +1077,7 @@ enum Staged {
     Bytes(Vec<u8>),
 }
 
+#[cfg(windows)]
 impl Staged {
     /// The library's bytes.
     fn len(&self) -> usize {
@@ -1061,7 +1268,7 @@ pub(crate) fn note_used(key: &str) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -1420,7 +1627,8 @@ mod tests {
         struct Shared(ID3D12Device1, ID3D12RootSignature, ID3D12PipelineLibrary1);
         // SAFETY: D3D12 objects are free-threaded.
         unsafe impl Sync for Shared {}
-        impl Shared {
+        #[cfg(windows)]
+impl Shared {
             fn desc(&self, code: &[u8]) -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     // SAFETY: a borrowed pointer the description never releases.

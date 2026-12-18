@@ -145,14 +145,8 @@ fn block(rva: u32, b: &[u8]) -> Result<Block, &'static str> {
     Ok(block)
 }
 
-/// Whether `table` is what this is written for (the image itself is compared
-/// when the patch is placed).
-pub fn fits(table: &Table) -> Result<(), &'static str> {
-    block(table.output.0, &table.output.1)?;
-    let p = &table.pool_check.1;
-    if !(p.len() == 9 && p[0..2] == [0x48, 0x3d] && p[6..9] == [0x76, 0x01, 0xcc]) {
-        return Err("the pool check is not `cmp rax, imm32 ; jbe +1 ; int3`");
-    }
+/// Whether `table`'s divide and padding sites fit the guard.
+fn fits_divide_guard(table: &Table) -> Result<(), &'static str> {
     let d = &table.divide.1;
     if !(d.len() == 6 && d[0..2] == [0xf7, 0xb7]) {
         return Err("the divide is not `div dword [rdi + disp32]`");
@@ -161,6 +155,18 @@ pub fn fits(table: &Table) -> Result<(), &'static str> {
     if pad.len() < GUARD_LEN || pad.iter().any(|&b| b != 0xcc) {
         return Err("the padding is not 15 or more int3 bytes");
     }
+    Ok(())
+}
+
+/// Whether `table` is what this is written for (the image itself is compared
+/// when the patch is placed).
+pub fn fits(table: &Table) -> Result<(), &'static str> {
+    block(table.output.0, &table.output.1)?;
+    let p = &table.pool_check.1;
+    if !(p.len() == 9 && p[0..2] == [0x48, 0x3d] && p[6..9] == [0x76, 0x01, 0xcc]) {
+        return Err("the pool check is not `cmp rax, imm32 ; jbe +1 ; int3`");
+    }
+    fits_divide_guard(table)?;
     if table.modes.is_empty() {
         return Err("no display mode");
     }
@@ -222,13 +228,11 @@ fn guard_code(divide: &[u8]) -> Vec<u8> {
 /// written over them (as long).
 pub type Site = (u32, Vec<u8>, Vec<u8>);
 
-/// Every site with the bytes to write over it, for `width` x `height`.
-pub fn sites(table: &Table, width: u32, height: u32) -> Result<Vec<Site>, &'static str> {
-    fits(table)?;
-    let (orva, obytes) = &table.output;
-    let output = output_code(*orva, block(*orva, obytes)?, width, height);
-    let mut pool = table.pool_check.1.clone();
-    pool[6] = 0xeb; // jbe +1 -> jmp +1
+/// The two divide-guard sites (`padding -> guard` and `divide -> call`), used
+/// both by [`sites`] and standalone when upscaler routing or render-scale
+/// overrides run without `WINMAC_OUTPUT`.
+pub fn divide_guard_sites(table: &Table) -> Result<Vec<Site>, &'static str> {
+    fits_divide_guard(table)?;
     let (drva, dbytes) = &table.divide;
     let mut call = vec![0xe8];
     call.extend(rel(table.padding.0, drva + 5));
@@ -236,24 +240,33 @@ pub fn sites(table: &Table, width: u32, height: u32) -> Result<Vec<Site>, &'stat
     let mut guard = guard_code(dbytes);
     guard.resize(table.padding.1.len(), 0xcc);
     Ok(vec![
-        (*orva, obytes.clone(), output),
-        (table.pool_check.0, table.pool_check.1.clone(), pool),
         (table.padding.0, table.padding.1.clone(), guard),
         (*drva, dbytes.clone(), call),
     ])
 }
 
-/// Sets the output size of the image mapped at `base` to `width` x `height`,
-/// every site or none, before any title thread runs. Says why if nothing
-/// was written.
+/// Every site with the bytes to write over it, for `width` x `height`.
+pub fn sites(table: &Table, width: u32, height: u32) -> Result<Vec<Site>, &'static str> {
+    fits(table)?;
+    let (orva, obytes) = &table.output;
+    let output = output_code(*orva, block(*orva, obytes)?, width, height);
+    let mut pool = table.pool_check.1.clone();
+    pool[6] = 0xeb; // jbe +1 -> jmp +1
+    let mut out = vec![
+        (*orva, obytes.clone(), output),
+        (table.pool_check.0, table.pool_check.1.clone(), pool),
+    ];
+    out.extend(divide_guard_sites(table)?);
+    Ok(out)
+}
+
 #[cfg(windows)]
-pub fn patch(base: u64, width: u32, height: u32, table: &Table) -> Result<(), String> {
+fn apply_sites(base: u64, sites: &[Site]) -> Result<(), String> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let sites = sites(table, width, height)?;
     let at = |rva: u32| (base + u64::from(rva)) as *mut u8;
-    for (rva, old, _) in &sites {
+    for (rva, old, _) in sites {
         // SAFETY: the image is mapped and the sites are in its code (the
         // profile's offsets, read before anything is written).
         let now = unsafe { std::slice::from_raw_parts(at(*rva), old.len()) };
@@ -278,7 +291,7 @@ pub fn patch(base: u64, width: u32, height: u32, table: &Table) -> Result<(), St
     // runs yet. Protections go back in reverse order (two sites may share a
     // page).
     unsafe {
-        for (rva, _, new) in &sites {
+        for (rva, _, new) in sites {
             std::ptr::copy_nonoverlapping(new.as_ptr(), at(*rva), new.len());
         }
         for (i, (rva, old, _)) in sites.iter().enumerate().rev() {
@@ -287,6 +300,24 @@ pub fn patch(base: u64, width: u32, height: u32, table: &Table) -> Result<(), St
         FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0);
     }
     Ok(())
+}
+
+/// Sets the output size of the image mapped at `base` to `width` x `height`,
+/// every site or none, before any title thread runs. Says why if nothing
+/// was written.
+#[cfg(windows)]
+pub fn patch(base: u64, width: u32, height: u32, table: &Table) -> Result<(), String> {
+    let sites = sites(table, width, height)?;
+    apply_sites(base, &sites)
+}
+
+/// Installs only the divide-by-zero guard into the image mapped at `base`,
+/// before any title thread runs. Used when upscaler routing or render scale
+/// overrides run without `WINMAC_OUTPUT`.
+#[cfg(windows)]
+pub fn patch_divide_guard(base: u64, table: &Table) -> Result<(), String> {
+    let sites = divide_guard_sites(table)?;
+    apply_sites(base, &sites)
 }
 
 #[cfg(test)]
@@ -407,5 +438,13 @@ mod tests {
         assert!(wanted("720p", &t, true).is_err());
         assert!(wanted("2560x1440", &t, true).is_err(), "more than a Series S holds");
         assert_eq!(wanted("2560x1440", &t, false), Ok((2560, 1440)));
+    }
+
+    #[test]
+    fn divide_guard_sites_matches_full_sites_tail() {
+        let t = table();
+        let full = sites(&t, 1280, 720).unwrap();
+        let guard = divide_guard_sites(&t).unwrap();
+        assert_eq!(guard, full[2..4]);
     }
 }

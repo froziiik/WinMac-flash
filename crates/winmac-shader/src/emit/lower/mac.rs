@@ -204,6 +204,12 @@ pub(crate) struct Mac {
     /// The backend guarantees native float-to-half RNE with gradual underflow.
     /// Only known nearest-even sites are eligible. Takes precedence over f16_host.
     pub native_f16_rne: bool,
+    /// Native binary16 arithmetic ([`super::native16`],
+    /// `emit::Options::native_f16`).
+    pub native_f16: bool,
+    /// Shorter exact f16 roundings ([`super::f16_lean`],
+    /// `emit::Options::f16_lean`).
+    pub f16_lean: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`). Exact.
@@ -272,6 +278,10 @@ pub(crate) struct Mac {
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
     /// "Values known flushed"; `emit::Options::fast_flush`).
     pub fast_flush: bool,
+    /// Lower float min/max/med3 directly to DXIL `FMin`/`FMax` without
+    /// bitcast denormal flushes or signed-zero ordering
+    /// (`emit::Options::fast_minmax`, `WINMAC_FAST_MINMAX=1`).
+    pub fast_minmax: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks

@@ -16,6 +16,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+[ -f "$repo/tools/macos/host-banner.sh" ] && sh "$repo/tools/macos/host-banner.sh" "$repo" >&2 || true
 legacy="$HOME/Library/Application Support/fsr4-native-macos"
 port="${WINMAC_FSR4_PORT:-4.7}"
 case "$port" in

@@ -438,3 +438,48 @@ fn values_known_flushed_are_not_flushed_again() {
     let body = [vop2(V_MAX_F32, 0, vg(2), 1)];
     assert_eq!(lowered(&body, flush()).dxil, lowered(&body, Mac::default()).dxil);
 }
+
+const V_MED3_V1_V2_V3: [u32; 2] = [0xD557_0000, 0x101 | 0x102 << 9 | 0x103 << 18];
+
+#[test]
+fn fast_minmax_drops_bitcast_flushes_and_signed_zero_fixups() {
+    let med3_code: Vec<u8> = V_MED3_V1_V2_V3.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(gfx10::decode(&med3_code).unwrap()[0].text(true), "v_med3_f32 v0, v1, v2, v3");
+    let fmm = Mac { fast_minmax: true, ..Mac::default() };
+    for (what, body) in [
+        ("max", vec![vop2(V_MAX_F32, 0, vg(2), 1)]),
+        ("min", vec![vop2(V_MIN_F32, 0, vg(2), 1)]),
+        ("max3", V_MAX3_V1_V2_V3.to_vec()),
+        ("med3", V_MED3_V1_V2_V3.to_vec()),
+    ] {
+        let off = lowered(&body, Mac { fast_math: true, fast_flush: true, ..Mac::default() });
+        let on = lowered(&body, fmm);
+        assert!(
+            on.shape.instructions + 8 < off.shape.instructions,
+            "{what}: expected large op reduction, got {} -> {}",
+            off.shape.instructions,
+            on.shape.instructions
+        );
+    }
+}
+
+#[test]
+fn f16_lean_and_native_f16_reduce_instruction_count() {
+    // v_fma_f16 v0, v1, v2, v3 (VOP3 0x34B)
+    let fma_f16: [u32; 2] = [0xD74B_0000, 0x101 | (0x102 << 9) | (0x103 << 18)];
+    let base = lowered(&fma_f16, Mac::default());
+    let lean = lowered(&fma_f16, Mac { f16_lean: true, ..Mac::default() });
+    let native = lowered(&fma_f16, Mac { native_f16: true, ..Mac::default() });
+    assert!(
+        lean.shape.instructions < base.shape.instructions,
+        "f16_lean should shrink v_fma_f16: {} -> {}",
+        base.shape.instructions,
+        lean.shape.instructions
+    );
+    assert!(
+        native.shape.instructions < lean.shape.instructions,
+        "native_f16 should shrink v_fma_f16 further: {} -> {}",
+        lean.shape.instructions,
+        native.shape.instructions
+    );
+}
