@@ -31,6 +31,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
+        Page::Hud => "hud",
         Page::Controls => "controls",
         Page::DualSense => "dualsense",
     }
@@ -154,10 +155,11 @@ pub(super) fn default_text() -> String {
 ; listed are reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Controls, Page::DualSense] {
+    for page in [Page::Picture, Page::Hud, Page::Controls, Page::DualSense] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Picture: the native Metal backend's options.\n"),
+            Page::Hud => out.push_str("; HUD: which elements the frame-rate counter displays.\n"),
             Page::Controls => out.push_str("; Controls: the mouse.\n"),
             Page::DualSense => out.push_str("; Feedback for a native DualSense only.\n"),
         }

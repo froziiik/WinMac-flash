@@ -82,8 +82,10 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
+        Target::FrameGenerationMultiplier => env("WINMAC_FG_MULTIPLIER")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
+        Target::HudElement(_) => return None,
         Target::FirstPerson => env("WINMAC_FIRST_PERSON")?,
         Target::FirstPersonFov => env("WINMAC_FIRST_PERSON_FOV")?,
         Target::ScreenEffect(e) => env(screen_effect_env(e))?,
@@ -180,8 +182,22 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => UPSCALER.store(number.unwrap_or(AS_ENVIRONMENT), Ordering::Relaxed),
         Target::FrameGeneration => live::ask(Live::FrameGeneration, number),
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
+        Target::FrameGenerationMultiplier => live::ask(Live::FrameGenerationMultiplier, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
+        Target::HudElement(elem) => {
+            let on = match number {
+                Some(v) => v != 0,
+                None => elem.default_on(),
+            };
+            let bit = elem.bit();
+            let mask = if on {
+                HUD_ELEMENTS_MASK.fetch_or(bit, Ordering::AcqRel) | bit
+            } else {
+                HUD_ELEMENTS_MASK.fetch_and(!bit, Ordering::AcqRel) & !bit
+            };
+            live::ask(Live::HudElements, Some(mask));
+        }
         Target::FirstPerson => {
             let on = match number {
                 Some(v) => v != 0,
@@ -266,6 +282,12 @@ fn ours_status(target: Target) -> String {
             Some(_) => "Off: the title's motion vectors as they are, and a fixed camera.".to_owned(),
             None => String::new(),
         },
+        Target::FrameGenerationMultiplier => match live::state(Live::FrameGenerationMultiplier) {
+            Some((m @ 3..=4, true)) => format!("{m}x (projected compute interpolation)."),
+            Some((_, true)) => "2x.".to_owned(),
+            Some((_, false)) => "Unavailable on this Mac.".to_owned(),
+            None => String::new(),
+        },
         Target::PresentFilter => match live::state(Live::PresentFilter) {
             Some((0, _)) => "Nearest texel.".to_owned(),
             Some((1, _)) => "Linear.".to_owned(),
@@ -334,6 +356,10 @@ fn ours_status(target: Target) -> String {
         }
         Target::DualSense(_) => String::new(),
         Target::FrameCounter => String::new(),
+        Target::HudElement(elem) => {
+            let on = HUD_ELEMENTS_MASK.load(Ordering::Acquire) & elem.bit() != 0;
+            if on { "Shown.".to_owned() } else { "Hidden.".to_owned() }
+        }
     }
 }
 
@@ -587,6 +613,7 @@ fn motion_blur_env(mb: MotionBlur) -> &'static str {
 }
 
 static SCREEN_EFFECTS_OFF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static HUD_ELEMENTS_MASK: AtomicU32 = AtomicU32::new(options::HudElement::DEFAULT_MASK);
 /// 0 = default (title's own), 1 = off, 2 = on.
 static MOTION_BLUR_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// f32 bits, or 0 for title default.

@@ -21,12 +21,17 @@ pub enum Target {
     /// Frame interpolation's motion vectors mended (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameGenerationClean,
+    /// Frame generation multiplier (`winmac_gpu::live`):
+    /// 2 (2x MetalFX/projected), 3 (3x projected), 4 (4x projected).
+    FrameGenerationMultiplier,
     /// How the title's output is scaled to the window (`winmac_gpu::live`):
     /// 0 nearest, 1 linear, 2 MetalFX spatial.
     PresentFilter,
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// Visibility of an individual FPS HUD element (`winmac_gpu::live::Live::HudElements`).
+    HudElement(HudElement),
     /// First-person camera view (`crate::firstperson`): 0 off, 1 on (also toggled with F7).
     FirstPerson,
     /// First-person horizontal FOV in degrees (70..=120, 0 = title default).
@@ -104,11 +109,44 @@ pub enum When {
     NextLaunch,
 }
 
+/// Individual elements displayed in the FPS HUD overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudElement {
+    Fps,
+    FrameTime,
+    Cpu,
+    Ram,
+    MetalMemory,
+    Pipelines,
+}
+
+impl HudElement {
+    pub const fn bit(self) -> u32 {
+        match self {
+            Self::Fps => 1 << 0,
+            Self::FrameTime => 1 << 1,
+            Self::Cpu => 1 << 2,
+            Self::Ram => 1 << 3,
+            Self::MetalMemory => 1 << 4,
+            Self::Pipelines => 1 << 5,
+        }
+    }
+
+    pub const fn default_on(self) -> bool {
+        !matches!(self, Self::MetalMemory)
+    }
+
+    pub const DEFAULT_MASK: u32 =
+        Self::Fps.bit() | Self::FrameTime.bit() | Self::Cpu.bit() | Self::Ram.bit() | Self::Pipelines.bit();
+}
+
 /// The page of the menu and the section of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     /// The native Metal backend's picture options.
     Picture,
+    /// The FPS HUD overlay's elements.
+    Hud,
     /// The mouse.
     Controls,
     DualSense,
@@ -181,6 +219,15 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
     },
     Setting {
+        key: "frame_generation_multiplier",
+        page: Page::Picture,
+        label: "FG multiplier",
+        about: "How many frames are shown per rendered frame: 2x (MetalFX or projected), 3x, or 4x (custom projected compute shader).",
+        target: Target::FrameGenerationMultiplier,
+        choices: &[c("2x", 2.0), c("3x", 3.0), c("4x", 4.0)],
+        when: When::Now,
+    },
+    Setting {
         key: "present_filter",
         page: Page::Picture,
         label: "Window scaling",
@@ -195,6 +242,60 @@ pub const SETTINGS: &[Setting] = &[
         label: "Frame-rate counter",
         about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while Metal pipelines are being built, how many are pending and done.",
         target: Target::FrameCounter,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hud_fps",
+        page: Page::Hud,
+        label: "FPS",
+        about: "Shows the frame rate (or the FG chip when frame generation is making frames).",
+        target: Target::HudElement(HudElement::Fps),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hud_frametime",
+        page: Page::Hud,
+        label: "Frame time",
+        about: "Shows the title's frame time in milliseconds.",
+        target: Target::HudElement(HudElement::FrameTime),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hud_cpu",
+        page: Page::Hud,
+        label: "CPU usage",
+        about: "Shows total Mac CPU usage across all cores.",
+        target: Target::HudElement(HudElement::Cpu),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hud_ram",
+        page: Page::Hud,
+        label: "RAM",
+        about: "Shows the process physical memory footprint in GB.",
+        target: Target::HudElement(HudElement::Ram),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hud_metal_memory",
+        page: Page::Hud,
+        label: "Metal memory",
+        about: "Shows Metal device allocated memory in GB (off by default).",
+        target: Target::HudElement(HudElement::MetalMemory),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "hud_pipelines",
+        page: Page::Hud,
+        label: "Pipelines",
+        about: "Shows pipeline compilation progress and bar while pipelines are being built.",
+        target: Target::HudElement(HudElement::Pipelines),
         choices: SWITCH,
         when: When::Now,
     },
