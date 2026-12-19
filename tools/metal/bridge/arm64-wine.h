@@ -73,6 +73,7 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         const void *s_rarg_ptr[4]; memcpy(s_rarg_ptr, cur_rarg_ptr, sizeof(s_rarg_ptr)); \
         struct saved_vb s_vb[25]; memcpy(s_vb, cur_vb, sizeof(s_vb)); \
         int s_rect_expanded = rect_expanded_next; \
+        u64 s_vis_buf = pass_vis_buf, s_vis_mode = vis_mode, s_vis_off = vis_off; \
         END_RENDER \
         int more_split = pass_has_inpass_barrier(w, a->words, nxt); \
         MTLRenderPassDescriptor *rpass = [MTLRenderPassDescriptor renderPassDescriptor]; \
@@ -110,6 +111,10 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         rpass.renderTargetHeight = so[49]; \
         rpass.defaultRasterSampleCount = so[50] ? so[50] : 1; \
         if (so[51] > 1) rpass.renderTargetArrayLength = so[51]; \
+        if (s_vis_buf) { \
+            rpass.visibilityResultBuffer = OBJ(s_vis_buf); \
+            if (@available(macOS 26.0, *)) rpass.visibilityResultType = MTLVisibilityResultTypeAccumulate; \
+        } \
         render = [commands renderCommandEncoderWithDescriptor:rpass]; \
         ENC_LABEL(render, 'R') \
         if (!render) { ok = 0; break; } \
@@ -118,6 +123,10 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         pass_h = so[49]; \
         cur_pass_o = so; \
         rect_expanded_next = s_rect_expanded; \
+        pass_vis_buf = s_vis_buf; vis_mode = s_vis_mode; vis_off = s_vis_off; \
+        if (s_vis_buf && s_vis_mode) { \
+            [render setVisibilityResultMode:(MTLVisibilityResultMode)s_vis_mode offset:(NSUInteger)s_vis_off]; \
+        } \
         if (s_rpipe) { [render setRenderPipelineState:OBJ(s_rpipe)]; cur_rpipe = s_rpipe; } \
         if (s_rdstate != ~0ull) { [render setDepthStencilState:s_rdstate ? OBJ(s_rdstate) : default_depth]; cur_rdstate = s_rdstate; } \
         if (s_has_raster) { \

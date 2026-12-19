@@ -6263,12 +6263,15 @@ static NTSTATUS submit(void *p)
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
         u64 pass_w = 0, pass_h = 0, pass_vis_buf = 0;
+#if defined(__aarch64__)
+        u64 vis_mode = 0, vis_off = 0;
+#endif
         MTLRenderPassDescriptor *fg_pass_desc = nil;
         unsigned fg_pipe_writes = 0, fg_draw_writes = 0;
         int fg_pipe_rev_z = -1, fg_draw_rev_z = -1;
 #if defined(__aarch64__)
 #define RESET_RENDER_SPLIT_STATE() do { cur_n_vp = 0; cur_n_sc = 0; memset(cur_rarg_kind, 0, sizeof(cur_rarg_kind)); memset(cur_vb, 0, sizeof(cur_vb)); } while (0)
-#define CLEAR_PASS_O() do { cur_pass_o = NULL; } while (0)
+#define CLEAR_PASS_O() do { cur_pass_o = NULL; vis_mode = 0; vis_off = 0; } while (0)
 #else
 #define RESET_RENDER_SPLIT_STATE() do {} while (0)
 #define CLEAR_PASS_O() do {} while (0)
@@ -7662,6 +7665,9 @@ static NTSTATUS submit(void *p)
                     gt_cur = NULL;
                 }
                 pass_vis_buf = 0;
+#if defined(__aarch64__)
+                vis_mode = 0; vis_off = 0;
+#endif
                 for (u64 i = at + len; i < a->words;) {
                     u64 h = w[i], l = (h >> 16) & 0xffff, k = h & 0xffff;
                     if (l == 0 || k == K_END_PASS || k == K_PASS) break;
@@ -7698,11 +7704,17 @@ static NTSTATUS submit(void *p)
                 if (pass_vis_buf) {
                     if (o[0] == 0) {
                         [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+#if defined(__aarch64__)
+                        vis_mode = 0; vis_off = 0;
+#endif
                     } else if (o[1] == pass_vis_buf) {
                         MTLVisibilityResultMode vm = (o[0] == 1)
                             ? MTLVisibilityResultModeBoolean
                             : MTLVisibilityResultModeCounting;
                         [render setVisibilityResultMode:vm offset:o[2]];
+#if defined(__aarch64__)
+                        vis_mode = (u64)vm; vis_off = o[2];
+#endif
                     }
                 }
                 break;
