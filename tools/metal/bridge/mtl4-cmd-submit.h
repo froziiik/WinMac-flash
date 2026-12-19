@@ -2467,6 +2467,36 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 compute_dirty = 0;
                 break;
             }
+            case K_DETILE_BC: {
+                if (len != 17 || !o[0] || !o[2] || (o[1] & 3) || (o[3] & 3)) { ok = 0; break; }
+                id<MTLComputePipelineState> dp = detile_bc_pipeline();
+                if (!dp) { ok = 0; break; }
+                __unsafe_unretained id<MTLBuffer> sbuf = OBJ(o[0]), dbuf = OBJ(o[2]);
+                if (o[1] >= sbuf.length || o[3] >= dbuf.length) { ok = 0; break; }
+                uint32_t dp_args[24];
+                for (int di = 0; di < 12; di++) {
+                    dp_args[di * 2] = (uint32_t)(o[4 + di] & 0xffffffffu);
+                    dp_args[di * 2 + 1] = (uint32_t)(o[4 + di] >> 32);
+                }
+                uint32_t dw = dp_args[0], dh = dp_args[1];
+                if (!dw || !dh) break;
+                M4_PREP_DISPATCH();
+                if (!ok) break;
+                if (compute_dirty) {
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                [ce4 setComputePipelineState:dp];
+                M4_RESET_C();
+                [at_c setAddress:sbuf.gpuAddress + o[1] atIndex:0];
+                [at_c setAddress:dbuf.gpuAddress + o[3] atIndex:1];
+                [at_c setAddress:M4_TLAB(dp_args, sizeof(dp_args)) atIndex:2];
+                [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)((dw + 63) / 64), (NSUInteger)dh, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                ce4_stages_dirty |= MTLStageDispatch;
+                compute_dirty = 1;
+                break;
+            }
             case K_SPATIAL_UPSCALE: {
                 if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = o[0] ? OBJ(o[0]) : nil;
