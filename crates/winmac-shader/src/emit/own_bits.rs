@@ -20,6 +20,38 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 type Why = &'static str;
 
+/// Instructions that read a lane mask (not EXEC implicitly, not a lane's
+/// bit) as a number.
+pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let ops: Vec<&Operand> = match &i.fields {
+        // A mask operation (its result a mask) is no data use.
+        Fields::Sop { .. }
+            if i.writes
+                .iter()
+                .any(|&(r, w)| matches!(r, Reg::S(_)) && is_mask(w)) =>
+        {
+            return false;
+        }
+        Fields::Sop { src, .. } => src.iter().collect(),
+        Fields::Valu(v)
+            if !matches!(i.name(), "v_cndmask_b32") && !i.name().contains("_co_ci_") =>
+        {
+            v.src.iter().collect()
+        }
+        _ => return false,
+    };
+    ops.into_iter().any(|op| match *op {
+        // A pair may hold a number in its low word and a lane mask in its
+        // high word (the low word of a compare's result overwritten), so
+        // each word it reads is looked at.
+        Operand::Scalar { code, dwords } if code != NULL => (0..dwords)
+            .filter_map(|d| code.checked_add(d))
+            .any(|r| i.read(Reg::S(r)).is_some_and(is_mask)),
+        _ => false,
+    })
+}
+
 const USED: Why = "a wave OR used as data";
 const NO_LOOP: Why = "a wave OR that steers no loop over its bits";
 const SHAPE: Why = "a loop over a wave OR's bits of another shape";
@@ -661,7 +693,7 @@ impl Ctx<'_> {
                     || name.starts_with("v_mbcnt")
                     || name.contains("lane")
                     || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
-                    || super::lower::reads_mask_as_data(st, inst)
+                    || reads_mask_as_data(st, inst)
                     || self.sections[b]
                         .iter()
                         .any(|(&s, sec)| i >= s && i <= sec.end);

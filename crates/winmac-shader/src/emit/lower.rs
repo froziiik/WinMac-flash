@@ -690,37 +690,7 @@ const LANE_MASK: Why = "a lane mask read as data";
 /// closed takes it as clear (`structure`); any other read stops with this.
 const MASK_FLAG: Why = "the flag of a lane-mask operation read as data";
 
-/// Instructions that read a lane mask (not EXEC implicitly, not a lane's
-/// bit) as a number.
-pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let ops: Vec<&Operand> = match &i.fields {
-        // A mask operation (its result a mask) is no data use.
-        Fields::Sop { .. }
-            if i.writes
-                .iter()
-                .any(|&(r, w)| matches!(r, Reg::S(_)) && is_mask(w)) =>
-        {
-            return false;
-        }
-        Fields::Sop { src, .. } => src.iter().collect(),
-        Fields::Valu(v)
-            if !matches!(i.name(), "v_cndmask_b32") && !i.name().contains("_co_ci_") =>
-        {
-            v.src.iter().collect()
-        }
-        _ => return false,
-    };
-    ops.into_iter().any(|op| match *op {
-        // A pair may hold a number in its low word and a lane mask in its
-        // high word (the low word of a compare's result overwritten), so
-        // each word it reads is looked at.
-        Operand::Scalar { code, dwords } if code != NULL => (0..dwords)
-            .filter_map(|d| code.checked_add(d))
-            .any(|r| i.read(Reg::S(r)).is_some_and(is_mask)),
-        _ => false,
-    })
-}
+use super::own_bits::reads_mask_as_data;
 
 /// Where half `h` (dword h / 2, the high half when odd) of the parameter
 /// whose first element is in row `a` comes from, when the console packs
