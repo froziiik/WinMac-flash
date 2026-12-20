@@ -2709,6 +2709,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         r.current.keep.push(target);
         r.note_texback(desc.output);
     });
+    crate::frame_budget::temporal(desc.input_size, desc.output_size);
     true
 }
 
@@ -2904,6 +2905,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         this,
         global_barrier.then_some(WHY[usize::from(global_why.min(8))]),
         need_barrier,
+        None,
         &touched,
         syncs,
         false,
@@ -2919,6 +2921,7 @@ fn barrier_apply(
     this: This,
     global: Option<&'static str>,
     need_barrier: bool,
+    scope: Option<u64>,
     touched: &[This],
     syncs: Vec<(Arc<MetalTexture>, bool)>,
     ends_pass: bool,
@@ -2957,7 +2960,11 @@ fn barrier_apply(
             }
         }
         if need_barrier {
-            r.current.stream.barrier();
+            if let Some(flags) = scope {
+                r.current.stream.barrier_scoped(flags);
+            } else {
+                r.current.stream.barrier();
+            }
         }
         for (t, to_depth) in syncs {
             let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };
@@ -2973,7 +2980,238 @@ fn barrier_groups_read() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("WINMAC_METAL_BARRIER_GROUPS").as_deref() != Some(std::ffi::OsStr::new("0"))
+            || barrier_groups_filter()
     })
+}
+
+/// `WINMAC_METAL_BARRIER_FILTER=1`: skip enhanced barrier groups whose every record is a pure no-op
+/// on Metal (SYNC_NONE layout-only transitions, SYNC_SPLIT begin-half, or strictly read-to-read).
+/// Off unless set; implies reading barrier groups.
+fn barrier_groups_filter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_BARRIER_FILTER") || barrier_groups_scoped();
+        if on {
+            tracing::info!("WINMAC_METAL_BARRIER_FILTER=1: skipping read-to-read and no-sync D3D12 barrier groups");
+        }
+        on
+    })
+}
+
+/// `WINMAC_METAL_SCOPED_BARRIERS=1`: pass stage and visibility scope from D3D12 enhanced barriers
+/// to Metal 4 command encoders so compute dispatches do not stall on render/blit-only transitions
+/// and write-after-read barriers omit device cache flushes. Off unless set.
+fn barrier_groups_scoped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_SCOPED_BARRIERS");
+        if on {
+            tracing::info!("WINMAC_METAL_SCOPED_BARRIERS=1: stage- and visibility-scoped Metal 4 barriers enabled");
+        }
+        on
+    })
+}
+
+/// Pure read-only `D3D12_BARRIER_ACCESS` bits (excluding `COMMON` = 0 and all write/NO_ACCESS bits):
+/// VERTEX_BUFFER (0x1), CONSTANT_BUFFER (0x2), INDEX_BUFFER (0x4), DEPTH_STENCIL_READ (0x40),
+/// SHADER_RESOURCE (0x80), INDIRECT_ARGUMENT/PREDICATION (0x200), COPY_SOURCE (0x800),
+/// RESOLVE_SOURCE (0x2000), RAYTRACING_ACCELERATION_STRUCTURE_READ (0x4000),
+/// SHADING_RATE_SOURCE (0x10000).
+const BARRIER_ACCESS_READ_ONLY: u32 =
+    0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
+const BARRIER_ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+const BARRIER_ACCESS_RENDER_ONLY: u32 = 0x1 | 0x4 | 0x8 | 0x20 | 0x40 | 0x100 | 0x1000 | 0x2000 | 0x1_0000;
+const BARRIER_ACCESS_RENDER_OR_COMPUTE: u32 = 0x2 | 0x10 | 0x80 | 0x200 | 0x4000;
+const BARRIER_ACCESS_BLIT_ONLY: u32 = 0x400 | 0x800;
+const BARRIER_ACCESS_ACCEL_ONLY: u32 = 0x8000;
+const BARRIER_ACCESS_KNOWN: u32 =
+    BARRIER_ACCESS_RENDER_ONLY | BARRIER_ACCESS_RENDER_OR_COMPUTE | BARRIER_ACCESS_BLIT_ONLY | BARRIER_ACCESS_ACCEL_ONLY;
+const BARRIER_SYNC_NONE: u32 = 0;
+const BARRIER_SYNC_ALL: u32 = 0x1;
+const BARRIER_SYNC_RENDER: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400;
+const BARRIER_SYNC_COMPUTE: u32 = 0x80 | 0x100;
+const BARRIER_SYNC_COPY: u32 = 0x200;
+const BARRIER_SYNC_RENDER_OR_COMPUTE: u32 = 0x800 | 0x1000 | 0x2000;
+const BARRIER_SYNC_CLEAR_UAV: u32 = 0x8000;
+const BARRIER_SYNC_ACCEL: u32 = 0x4000 | 0x80_0000 | 0x100_0000;
+const BARRIER_SYNC_SPLIT: u32 = 0x8000_0000;
+const BARRIER_SYNC_KNOWN: u32 =
+    BARRIER_SYNC_RENDER | BARRIER_SYNC_COMPUTE | BARRIER_SYNC_COPY | BARRIER_SYNC_RENDER_OR_COMPUTE | BARRIER_SYNC_CLEAR_UAV | BARRIER_SYNC_ACCEL;
+
+const SCOPE_DISPATCH: u64 = 1;
+const SCOPE_BLIT: u64 = 2;
+const SCOPE_ACCEL: u64 = 4;
+const SCOPE_RENDER: u64 = 8;
+const SCOPE_ALL: u64 = SCOPE_DISPATCH | SCOPE_BLIT | SCOPE_ACCEL | SCOPE_RENDER;
+const SCOPE_VIS_DEVICE: u64 = 1 << 8;
+
+#[cfg(windows)]
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::*;
+    assert!(D3D12_BARRIER_SYNC_NONE.0 as u32 == BARRIER_SYNC_NONE);
+    assert!(D3D12_BARRIER_SYNC_ALL.0 as u32 == BARRIER_SYNC_ALL);
+    assert!(D3D12_BARRIER_SYNC_SPLIT.0 as u32 == BARRIER_SYNC_SPLIT);
+    assert!(
+        (D3D12_BARRIER_SYNC_DRAW.0
+            | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+            | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+            | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+            | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+            | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+            | D3D12_BARRIER_SYNC_RESOLVE.0) as u32
+            == BARRIER_SYNC_RENDER
+    );
+    assert!(
+        (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_RAYTRACING.0) as u32
+            == BARRIER_SYNC_COMPUTE
+    );
+    assert!(D3D12_BARRIER_SYNC_COPY.0 as u32 == BARRIER_SYNC_COPY);
+    assert!(
+        (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+            | D3D12_BARRIER_SYNC_ALL_SHADING.0
+            | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0) as u32
+            == BARRIER_SYNC_RENDER_OR_COMPUTE
+    );
+    assert!(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32 == BARRIER_SYNC_CLEAR_UAV);
+    assert!(
+        (D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0) as u32
+            == BARRIER_SYNC_ACCEL
+    );
+    assert!(
+        (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+            | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+            | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+            | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32
+            == BARRIER_ACCESS_READ_ONLY
+    );
+    assert!(D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 == BARRIER_ACCESS_NO_ACCESS);
+    assert!(
+        (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+            | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+            | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+            | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
+            | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+            | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+            | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32
+            == BARRIER_ACCESS_RENDER_ONLY
+    );
+    assert!(
+        (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0) as u32
+            == BARRIER_ACCESS_RENDER_OR_COMPUTE
+    );
+    assert!((D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0) as u32 == BARRIER_ACCESS_BLIT_ONLY);
+    assert!(D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32 == BARRIER_ACCESS_ACCEL_ONLY);
+};
+
+fn sync_to_scope(sync: u32) -> u64 {
+    if sync == BARRIER_SYNC_NONE {
+        return 0;
+    }
+    if (sync & (BARRIER_SYNC_ALL | BARRIER_SYNC_SPLIT)) != 0 || (sync & !BARRIER_SYNC_KNOWN) != 0 {
+        return SCOPE_ALL;
+    }
+    let mut s = 0u64;
+    if (sync & BARRIER_SYNC_RENDER) != 0 {
+        s |= SCOPE_RENDER;
+    }
+    if (sync & BARRIER_SYNC_COMPUTE) != 0 {
+        s |= SCOPE_DISPATCH;
+    }
+    if (sync & BARRIER_SYNC_COPY) != 0 {
+        s |= SCOPE_BLIT;
+    }
+    if (sync & BARRIER_SYNC_RENDER_OR_COMPUTE) != 0 {
+        s |= SCOPE_RENDER | SCOPE_DISPATCH;
+    }
+    if (sync & BARRIER_SYNC_CLEAR_UAV) != 0 {
+        s |= SCOPE_DISPATCH | SCOPE_BLIT;
+    }
+    if (sync & BARRIER_SYNC_ACCEL) != 0 {
+        s |= SCOPE_ACCEL | SCOPE_BLIT;
+    }
+    s
+}
+
+fn access_to_scope(access: u32) -> u64 {
+    if access == 0 || access == BARRIER_ACCESS_NO_ACCESS || (access & !BARRIER_ACCESS_KNOWN) != 0 {
+        return SCOPE_ALL;
+    }
+    let mut s = 0u64;
+    if (access & BARRIER_ACCESS_RENDER_ONLY) != 0 {
+        s |= SCOPE_RENDER;
+    }
+    if (access & BARRIER_ACCESS_RENDER_OR_COMPUTE) != 0 {
+        s |= SCOPE_RENDER | SCOPE_DISPATCH;
+    }
+    if (access & BARRIER_ACCESS_BLIT_ONLY) != 0 {
+        s |= SCOPE_BLIT;
+    }
+    if (access & BARRIER_ACCESS_ACCEL_ONLY) != 0 {
+        s |= SCOPE_ACCEL;
+    }
+    // D3D12 BUILD_RT_AS / COPY_RT_AS / EMIT_RT_AS_POSTBUILD_INFO legally pair with
+    // SHADER_RESOURCE (0x80), UNORDERED_ACCESS (0x10), and RAYTRACING_ACCELERATION_STRUCTURE_READ (0x4000).
+    if (access & (0x10 | 0x80 | 0x4000)) != 0 {
+        s |= SCOPE_ACCEL;
+    }
+    // CLEAR_UNORDERED_ACCESS_VIEW may execute via dispatch or blit.
+    if (access & 0x10) != 0 {
+        s |= SCOPE_BLIT;
+    }
+    s
+}
+
+fn record_scope(sync: u32, access: u32) -> u64 {
+    let ss = sync_to_scope(sync);
+    if ss == 0 {
+        return 0;
+    }
+    let inter = ss & access_to_scope(access);
+    if inter != 0 { inter } else { ss }
+}
+
+fn access_is_pure_read(a: u32) -> bool {
+    a != 0 && (a & !BARRIER_ACCESS_READ_ONLY) == 0
+}
+
+fn enhanced_record_is_noop(sync_before: u32, sync_after: u32, access_before: u32, access_after: u32) -> bool {
+    if sync_before == BARRIER_SYNC_NONE
+        || sync_after == BARRIER_SYNC_NONE
+        || sync_after == BARRIER_SYNC_SPLIT
+    {
+        return true;
+    }
+    access_is_pure_read(access_before) && access_is_pure_read(access_after)
+}
+
+fn emit_blit_before(s: &mut Stream) {
+    if barrier_groups_scoped() {
+        s.barrier_scoped(SCOPE_ALL | (SCOPE_BLIT << 4) | SCOPE_VIS_DEVICE);
+    } else {
+        s.barrier();
+    }
+}
+
+fn emit_blit_after(s: &mut Stream) {
+    if barrier_groups_scoped() {
+        s.barrier_scoped(SCOPE_BLIT | ((SCOPE_DISPATCH | SCOPE_RENDER | SCOPE_ACCEL) << 4) | SCOPE_VIS_DEVICE);
+    } else {
+        s.barrier();
+    }
 }
 
 /// `D3D12_BARRIER_GROUP` as the title builds it.
@@ -2996,23 +3234,28 @@ const BUFFER_RECORD: (usize, usize) = (40, 16);
 const GROUPS_READ: u32 = 256;
 const RECORDS_READ: u32 = 4096;
 
-/// Barrier group calls, those read as about named resources only, and their texture and buffer records.
-static GROUP_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Barrier group calls, those read as about named resources only, their texture and buffer records,
+/// and calls skipped as pure no-ops under `WINMAC_METAL_BARRIER_FILTER=1`.
+static GROUP_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// Since the last call: barrier group calls, those read, and their texture and buffer records.
-pub(crate) fn barrier_group_counts() -> [u64; 4] {
+/// Since the last call: barrier group calls, those read, their texture and buffer records, and skipped no-ops.
+pub(crate) fn barrier_group_counts() -> [u64; 5] {
     std::array::from_fn(|i| GROUP_COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
-/// The textures `groups` name, each once, and how many texture and buffer records there are. `Err` (why, for
-/// the log) for a call that may be about anything: a global group or a kind unknown here, a record with no
-/// resource, more than is read.
+/// The textures `groups` name, each once, how many texture and buffer records there are, and whether
+/// any record requires GPU synchronization (`need_barrier`). `Err` (why, for the log) for a call that
+/// may be about anything: a global group or a kind unknown here, a record with no resource, more than is read.
 ///
 /// # Safety
 /// Each group's `records` is null or `count` records of its kind.
-unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]), &'static str> {
+unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2], bool, u64), &'static str> {
     let mut textures: Vec<This> = Vec::new();
     let mut records = [0u64; 2];
+    let mut need_barrier = false;
+    let mut before_scope = 0u64;
+    let mut after_scope = 0u64;
+    let mut vis_device = false;
     for g in groups {
         let (len, at, which) = match g.kind {
             GROUP_TEXTURE => (TEXTURE_RECORD.0, TEXTURE_RECORD.1, 0),
@@ -3027,10 +3270,28 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
         }
         records[which] += u64::from(g.count);
         for i in 0..g.count as usize {
-            // SAFETY: `g.count` records of `len` bytes, the resource pointer `at` bytes in.
-            let resource = unsafe { g.records.add(i * len + at).cast::<This>().read_unaligned() };
+            // SAFETY: `g.count` records of `len` bytes; sync/access are the first four u32s
+            // of both `D3D12_TEXTURE_BARRIER` and `D3D12_BUFFER_BARRIER`, and the resource pointer is at `at`.
+            let base = unsafe { g.records.add(i * len) };
+            let resource = unsafe { base.add(at).cast::<This>().read_unaligned() };
             if resource.is_null() {
                 return Err("barrier group: no resource");
+            }
+            let sync_before = unsafe { base.cast::<u32>().read_unaligned() };
+            let sync_after = unsafe { base.add(4).cast::<u32>().read_unaligned() };
+            let access_before = unsafe { base.add(8).cast::<u32>().read_unaligned() };
+            let access_after = unsafe { base.add(12).cast::<u32>().read_unaligned() };
+            if !enhanced_record_is_noop(sync_before, sync_after, access_before, access_after) {
+                let bs = record_scope(sync_before, access_before);
+                let as_ = record_scope(sync_after, access_after);
+                if bs != 0 && as_ != 0 {
+                    need_barrier = true;
+                    before_scope |= bs;
+                    after_scope |= as_;
+                    if !access_is_pure_read(access_before) {
+                        vis_device = true;
+                    }
+                }
             }
             // A buffer is no target and has no clear waiting: only the order matters, which the barrier in
             // the stream keeps.
@@ -3039,7 +3300,8 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
             }
         }
     }
-    Ok((textures, records))
+    let scope = (before_scope & 0xf) | ((after_scope & 0xf) << 4) | if vis_device { SCOPE_VIS_DEVICE } else { 0 };
+    Ok((textures, records, need_barrier, scope))
 }
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
@@ -3056,17 +3318,22 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         ))
     };
     match read {
-        Err(why) => barrier_apply(this, Some(why), true, &[], Vec::new(), false, false),
-        Ok((textures, records)) => {
+        Err(why) => barrier_apply(this, Some(why), true, None, &[], Vec::new(), false, false),
+        Ok((textures, records, need_barrier, scope)) => {
             GROUP_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             GROUP_COUNTS[2].fetch_add(records[0], Ordering::Relaxed);
             GROUP_COUNTS[3].fetch_add(records[1], Ordering::Relaxed);
+            if !need_barrier && barrier_groups_filter() {
+                GROUP_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let scoped = barrier_groups_scoped().then_some(scope);
             // The open pass ends as it did (keeping it open across calls that name none of its targets was
             // measured: no fewer passes a frame). A clear waits for the next pass on its target, and no pass
             // is open while one waits (a clear ends it): whatever reads the target runs the clear first, a
             // pass that opens, a dispatch, a copy, the segment's end. A barrier reads nothing, so a clear of
             // a texture it names goes on waiting.
-            barrier_apply(this, None, true, &textures, Vec::new(), true, true);
+            barrier_apply(this, None, true, scoped, &textures, Vec::new(), true, true);
         }
     }
 }
@@ -3722,11 +3989,11 @@ impl Recording {
                     self.end_pass();
                     self.fresh(&from);
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, src_size, scratch, 0, row, image);
                     s.barrier();
                     s.upload(scratch, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
-                    s.barrier();
+                    emit_blit_after(s);
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(scratch));
@@ -3754,11 +4021,11 @@ impl Recording {
                     self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                     self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, size, scratch, 0, row, image);
                     s.barrier();
                     s.upload(scratch, 0, row, image, to.handle, to_level, to_slice, at, size);
-                    s.barrier();
+                    emit_blit_after(s);
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(scratch));
@@ -3792,11 +4059,11 @@ impl Recording {
                 self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                 let s = &mut self.current.stream;
                 if bracket {
-                    s.barrier();
+                    emit_blit_before(s);
                 }
                 s.copy_texture((source, level, slice), origin, size, (to.handle, to_level, to_slice), at);
                 if bracket {
-                    s.barrier();
+                    emit_blit_after(s);
                 }
                 to.gpu_wrote();
                 self.current.keep.extend([from, to]);
@@ -3821,10 +4088,10 @@ impl Recording {
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.upload(place.handle, place.offset, pitch, image, to.handle, level, slice, at, size);
                     s.fix_place(0, 1, base as u64 + offset, bytes);
-                    s.barrier();
+                    emit_blit_after(s);
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(alloc)) else {
@@ -3832,9 +4099,9 @@ impl Recording {
                     };
                     self.end_pass();
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.upload(buf.handle, 0, pitch, image, to.handle, level, slice, at, size);
-                    s.barrier();
+                    emit_blit_after(s);
                     self.current.buffer_uploads.push(BufferUpload {
                         src_va: base as u64 + offset,
                         dst_ptr: buf.cpu as *mut u8,
@@ -3865,11 +4132,11 @@ impl Recording {
                     self.end_pass();
                     self.fresh(&from);
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, size, place.handle, place.offset, pitch, image);
                     s.fix_place(9, 10, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
-                    s.barrier();
+                    emit_blit_after(s);
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(alloc)) else {
@@ -3878,9 +4145,9 @@ impl Recording {
                     self.end_pass();
                     self.fresh(&from);
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, size, buf.handle, 0, pitch, image);
-                    s.barrier();
+                    emit_blit_after(s);
                     self.current.buffer_downloads.push(BufferDownload {
                         dst_va: base as u64 + offset,
                         src_ptr: buf.cpu as *const u8,
@@ -3941,7 +4208,7 @@ impl Recording {
         self.flush_clears_for(src);
         self.flush_clears_for(dst);
         self.end_pass();
-        self.current.stream.barrier();
+        emit_blit_before(&mut self.current.stream);
         let mut all = true;
         for slice in 0..layers {
             for level in 0..mips {
@@ -3949,7 +4216,7 @@ impl Recording {
                 all &= self.copy_region_inner(&location(dst, d), [0; 3], &location(src, s), None, false);
             }
         }
-        self.current.stream.barrier();
+        emit_blit_after(&mut self.current.stream);
         all
     }
 }
@@ -4520,6 +4787,11 @@ mod tests {
     fn barrier_groups_name_their_textures() {
         fn texture_record(resource: usize) -> [u8; 64] {
             let mut r = [0u8; 64];
+            // Sync RENDER_TARGET -> COMPUTE_SHADING, Access RENDER_TARGET -> SHADER_RESOURCE.
+            r[0..4].copy_from_slice(&0x40u32.to_le_bytes());
+            r[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+            r[8..12].copy_from_slice(&0x8u32.to_le_bytes());
+            r[12..16].copy_from_slice(&0x80u32.to_le_bytes());
             // Layout RENDER_TARGET to SHADER_RESOURCE, every subresource.
             r[16..20].copy_from_slice(&2u32.to_le_bytes());
             r[20..24].copy_from_slice(&6u32.to_le_bytes());
@@ -4529,6 +4801,10 @@ mod tests {
         }
         fn buffer_record(resource: usize) -> [u8; 40] {
             let mut r = [0u8; 40];
+            r[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+            r[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+            r[8..12].copy_from_slice(&0x10u32.to_le_bytes());
+            r[12..16].copy_from_slice(&0x80u32.to_le_bytes());
             r[16..24].copy_from_slice(&resource.to_le_bytes());
             r[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
             r
@@ -4541,9 +4817,88 @@ mod tests {
             BarrierGroup { kind: GROUP_TEXTURE, count: 0, records: std::ptr::null() },
         ];
         // SAFETY: the records above.
-        let (named, records) = unsafe { group_textures(&groups) }.unwrap();
+        let (named, records, need_barrier, scope) = unsafe { group_textures(&groups) }.unwrap();
         assert_eq!(named, [0x1000 as This, 0x2000 as This]);
         assert_eq!(records, [3, 1]);
+        assert!(need_barrier);
+        assert_eq!(scope, (SCOPE_RENDER | SCOPE_DISPATCH) | (SCOPE_DISPATCH << 4) | SCOPE_VIS_DEVICE);
+
+        // Write-after-read (SHADER_RESOURCE -> UNORDERED_ACCESS) in compute needs no device cache flush.
+        let mut war = [0u8; 40];
+        war[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        war[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+        war[8..12].copy_from_slice(&0x80u32.to_le_bytes()); // SHADER_RESOURCE
+        war[12..16].copy_from_slice(&0x10u32.to_le_bytes()); // UNORDERED_ACCESS
+        war[16..24].copy_from_slice(&0x6000usize.to_le_bytes());
+        let war_groups = [BarrierGroup { kind: GROUP_BUFFER, count: 1, records: war.as_ptr() }];
+        // SAFETY: the record above.
+        let (_, _, war_need, war_scope) = unsafe { group_textures(&war_groups) }.unwrap();
+        assert!(war_need);
+        assert_eq!(war_scope, SCOPE_DISPATCH | (SCOPE_DISPATCH << 4));
+
+        // Access intersection: ALL_SHADING + RENDER_TARGET narrows before_scope to SCOPE_RENDER only.
+        let mut rt_to_cs = [0u8; 64];
+        rt_to_cs[0..4].copy_from_slice(&0x1000u32.to_le_bytes()); // ALL_SHADING
+        rt_to_cs[4..8].copy_from_slice(&0x80u32.to_le_bytes()); // COMPUTE_SHADING
+        rt_to_cs[8..12].copy_from_slice(&0x8u32.to_le_bytes()); // RENDER_TARGET
+        rt_to_cs[12..16].copy_from_slice(&0x80u32.to_le_bytes()); // SHADER_RESOURCE
+        rt_to_cs[24..32].copy_from_slice(&0x7000usize.to_le_bytes());
+        let rt_groups = [BarrierGroup { kind: GROUP_TEXTURE, count: 1, records: rt_to_cs.as_ptr() }];
+        // SAFETY: the record above.
+        let (_, _, rt_need, rt_scope) = unsafe { group_textures(&rt_groups) }.unwrap();
+        assert!(rt_need);
+        assert_eq!(rt_scope, SCOPE_RENDER | (SCOPE_DISPATCH << 4) | SCOPE_VIS_DEVICE);
+
+        // NO_ACCESS before with non-zero sync is an aliasing/discard execution barrier, not a no-op.
+        assert!(!enhanced_record_is_noop(0x80, 0x80, BARRIER_ACCESS_NO_ACCESS, 0x10));
+        assert!(enhanced_record_is_noop(BARRIER_SYNC_NONE, 0x80, BARRIER_ACCESS_NO_ACCESS, 0x10));
+        let mut alias = [0u8; 40];
+        alias[0..4].copy_from_slice(&0x80u32.to_le_bytes()); // COMPUTE_SHADING
+        alias[4..8].copy_from_slice(&0x80u32.to_le_bytes()); // COMPUTE_SHADING
+        alias[8..12].copy_from_slice(&BARRIER_ACCESS_NO_ACCESS.to_le_bytes());
+        alias[12..16].copy_from_slice(&0x10u32.to_le_bytes()); // UNORDERED_ACCESS
+        alias[16..24].copy_from_slice(&0x8000usize.to_le_bytes());
+        let alias_groups = [BarrierGroup { kind: GROUP_BUFFER, count: 1, records: alias.as_ptr() }];
+        // SAFETY: the record above.
+        let (_, _, alias_need, alias_scope) = unsafe { group_textures(&alias_groups) }.unwrap();
+        assert!(alias_need);
+        assert_eq!(alias_scope, SCOPE_DISPATCH | (SCOPE_DISPATCH << 4) | SCOPE_VIS_DEVICE);
+
+        // RT acceleration-structure barrier (BUILD_RT_AS with RT_AS_READ / SHADER_RESOURCE / UAV) must not drop.
+        let mut rt_bar = [0u8; 40];
+        rt_bar[0..4].copy_from_slice(&0x80u32.to_le_bytes()); // COMPUTE_SHADING
+        rt_bar[4..8].copy_from_slice(&0x80_0000u32.to_le_bytes()); // BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+        rt_bar[8..12].copy_from_slice(&0x10u32.to_le_bytes()); // UNORDERED_ACCESS
+        rt_bar[12..16].copy_from_slice(&0x80u32.to_le_bytes()); // SHADER_RESOURCE
+        rt_bar[16..24].copy_from_slice(&0x9000usize.to_le_bytes());
+        let rt_bar_groups = [BarrierGroup { kind: GROUP_BUFFER, count: 1, records: rt_bar.as_ptr() }];
+        // SAFETY: the record above.
+        let (_, _, rt_bar_need, rt_bar_scope) = unsafe { group_textures(&rt_bar_groups) }.unwrap();
+        assert!(rt_bar_need);
+        assert_eq!(rt_bar_scope, SCOPE_DISPATCH | (SCOPE_ACCEL << 4) | SCOPE_VIS_DEVICE);
+
+        // Pure read-to-read and SYNC_NONE records need no GPU barrier.
+        let mut rar = [0u8; 64];
+        rar[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        rar[4..8].copy_from_slice(&0x400u32.to_le_bytes());
+        rar[8..12].copy_from_slice(&0x80u32.to_le_bytes()); // SHADER_RESOURCE
+        rar[12..16].copy_from_slice(&0x800u32.to_le_bytes()); // COPY_SOURCE
+        rar[24..32].copy_from_slice(&0x4000usize.to_le_bytes());
+        let mut no_sync = [0u8; 40];
+        no_sync[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+        no_sync[16..24].copy_from_slice(&0x5000usize.to_le_bytes());
+        let noop_groups = [
+            BarrierGroup { kind: GROUP_TEXTURE, count: 1, records: rar.as_ptr() },
+            BarrierGroup { kind: GROUP_BUFFER, count: 1, records: no_sync.as_ptr() },
+        ];
+        // SAFETY: the records above.
+        let (_, _, noop_need, noop_scope) = unsafe { group_textures(&noop_groups) }.unwrap();
+        assert!(!noop_need);
+        assert_eq!(noop_scope, 0);
+        // COMMON access (0) is treated conservatively as needing a barrier when syncs are non-zero.
+        assert!(!enhanced_record_is_noop(0x80, 0x80, 0, 0x80));
+        // SYNC_SPLIT begin half is a no-op until the end half.
+        assert!(enhanced_record_is_noop(0x80, BARRIER_SYNC_SPLIT, 0x10, 0x80));
 
         let globals = [0u8; 16];
         let global = [BarrierGroup { kind: 0, count: 1, records: globals.as_ptr() }];

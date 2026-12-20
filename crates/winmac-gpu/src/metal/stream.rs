@@ -253,7 +253,7 @@ impl Stream {
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
-        self.last_barrier = matches!(kind, Kind::Barrier);
+        self.last_barrier = matches!(kind, Kind::Barrier) && operands.is_empty();
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
         self.words.push(kind as u64 | len << 16);
@@ -440,6 +440,15 @@ impl Stream {
     pub(crate) fn barrier(&mut self) {
         if !self.last_barrier {
             self.push(Kind::Barrier, &[]);
+        }
+    }
+
+    /// Stage- and visibility-scoped barrier (2-word `K_BARRIER`):
+    /// bits 0..3 = before stages (1=dispatch, 2=blit, 4=accel, 8=render),
+    /// bits 4..7 = after stages, bit 8 = device cache visibility (1=Device, 0=None).
+    pub(crate) fn barrier_scoped(&mut self, flags: u64) {
+        if !self.last_barrier {
+            self.push(Kind::Barrier, &[flags]);
         }
     }
 

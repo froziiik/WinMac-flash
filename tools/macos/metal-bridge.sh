@@ -33,21 +33,44 @@ if [ "${3:-}" = --test-dualsense ]; then
     [ "$out" = target/metal-dualsense-test ] || exit 2
     controller="$bridge/test-dualsense-wine.m"
 fi
-mkdir -p "$out/x86_64-unix" "$out/x86_64-windows" "$out/arm64-unix"
+bridge_arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
+case "$bridge_arch" in
+    arm64|aarch64)
+        clang_arch="arm64"
+        unix_dir="aarch64-unix"
+        win_dir="aarch64-windows"
+        ;;
+    x86_64)
+        clang_arch="x86_64"
+        unix_dir="x86_64-unix"
+        win_dir="x86_64-windows"
+        ;;
+    *)
+        echo "unsupported WINMAC_BRIDGE_ARCH: $bridge_arch (expected x86_64 or arm64)" >&2
+        exit 2
+        ;;
+esac
+mkdir -p "$out/$unix_dir" "$out/$win_dir" "$out/arm64-unix"
 # The opt-in volume guard is a separate program. Never leave an old guard
 # beside a new bridge if this SDK cannot build it.
-guard="$out/x86_64-unix/dualsense-volume"
+guard="$out/$unix_dir/dualsense-volume"
 if ! /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wno-unused-function \
     "$bridge/dualsense-volume.m" -framework Foundation -framework CoreAudio -framework QuartzCore \
     -framework IOKit -o "$guard"; then
     rm -f "$guard"
     echo "Temporary DualSense volume is unavailable for $out. Continuing without it." >&2
 fi
-so="$out/x86_64-unix/winmac_metal.so"
+so="$out/$unix_dir/winmac_metal.so"
 dylib="$out/arm64-unix/winmac_metal.dylib"
-dll="$out/x86_64-windows/winmac_metal.dll"
-bridge_src="$out/.winmac_metal_bridge.m"
-trap 'rm -f "$bridge_src"' EXIT
+dll="$out/$win_dir/winmac_metal.dll"
+# Keep final basenames inside a temp directory so PE export tables (emitted
+# on ARM64EC) record `winmac_metal.dll` rather than a temp suffix, which
+# Wine 12's find_builtin_dll matches when binding the Unix library.
+tmp_dir=$(mktemp -d "$out/bridge.tmp.XXXXXX")
+bridge_src="$tmp_dir/winmac_metal_bridge.m"
+so_tmp="$tmp_dir/winmac_metal.so"
+dll_tmp="$tmp_dir/winmac_metal.dll"
+trap 'rm -rf "$tmp_dir"' EXIT
 
 # The optional native FSR 4 adapter (WINMAC_BUILD_FSR4=1, tools/macos/fsr4) targets macOS 26. The standard build
 # does not require that SDK, a model or the C++ runtime.
@@ -59,7 +82,7 @@ if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
     fsr_src="$(cd "$(dirname "$0")" && pwd)/fsr4"
     fsr_dir="$out/fsr4"
     mkdir -p "$fsr_dir"
-    sh "$fsr_src/build.sh" "${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/winmac_fsr4.o"
+    WINMAC_BRIDGE_ARCH="$clang_arch" sh "$fsr_src/build.sh" "${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/winmac_fsr4.o"
     set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/winmac_fsr4.o" -lc++
 fi
 
@@ -83,10 +106,12 @@ int main(void) {
 }
 PROBE
 
-/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g \
-    -Wall -Wno-unused-function -o "$out/x86_64-unix/winmac-msc-worker" \
-    "$bridge/msc-worker.c" -lpthread
-codesign -s - -f "$out/x86_64-unix/winmac-msc-worker" 2>/dev/null
+if [ "$clang_arch" = x86_64 ]; then
+    /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g \
+        -Wall -Wno-unused-function -o "$out/x86_64-unix/winmac-msc-worker" \
+        "$bridge/msc-worker.c" -lpthread
+    codesign -s - -f "$out/x86_64-unix/winmac-msc-worker" 2>/dev/null
+fi
 
 cat > "$bridge_src" <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from
@@ -139,8 +164,10 @@ cat > "$bridge_src" <<'OBJC'
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <errno.h>
 #include <limits.h>
@@ -153,7 +180,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 35
+#define ABI 37
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -595,6 +622,7 @@ static void make_resident(id<MTLAllocation> allocation)
 static int mtl4_cmd_active(void);
 static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
+static void mtl4_fg_project_release(void);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
@@ -606,7 +634,7 @@ static BOOL present_mtl4_body(
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 // `cache`: the folder for the shader cache (a POSIX path; empty: none unless the environment names one).
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, flags; char name[64]; char err[128]; char cache[512]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, flags, host_flags; char name[64]; char err[128]; char cache[512]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -646,6 +674,8 @@ static NTSTATUS init(void *p)
 #if WINMAC_HAVE_MFX_FG
             if (@available(macOS 26.0, *)) {
                 const char *opt = getenv("WINMAC_METALFX_FG_PROJECT");
+                const char *budget = getenv("WINMAC_FRAME_BUDGET");
+                fg_project_adaptive = budget && !strcmp(budget, "adaptive");
                 fg_project_enabled = opt && !strcmp(opt, "1") && gpu_family == 1010;
                 fg_ui_split_enabled = fg_ui_split_env(fg_project_enabled, getenv("WINMAC_METALFX_FG_UI_SPLIT"));
             }
@@ -662,6 +692,15 @@ static NTSTATUS init(void *p)
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
+        u64 hflags = 0;
+#if defined(__aarch64__)
+        hflags |= 1ull;
+#endif
+        int translated = 0;
+        size_t tlen = sizeof(translated);
+        if (sysctlbyname("sysctl.proc_translated", &translated, &tlen, NULL, 0) == 0 && translated == 1)
+            hflags |= 2ull;
+        a->host_flags = hflags;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
     }
@@ -712,29 +751,40 @@ static CGFloat window_scale(void)
 }
 
 static CGSize hud_window_points;
+#if defined(__aarch64__)
+static void sync_arm64_metal_view(void *mv_ptr);
+#endif
 
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
+static CGSize fit_layer_main(void)
+{
+    // Frame interpolation holds two drawables at a time.
+    if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
+        layer.maximumDrawableCount = 3;
+#if defined(__aarch64__)
+    sync_arm64_metal_view(metal_view);
+#endif
+    CGSize points = layer.bounds.size;
+    hud_window_points = points;
+    CGFloat scale = window_scale();
+    if (layer.contentsScale != scale) layer.contentsScale = scale;
+    CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
+    // WINMAC_METAL_DRAWABLE=<W>x<H>: a probe that forces the drawable size (the window system scales it to the window), to
+    // measure the cost of the present filters at the size of a bigger display.
+    static int forced_w = -1, forced_h;
+    if (forced_w < 0) { forced_w = 0; const char *e = getenv("WINMAC_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
+    if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
+    if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
+        layer.drawableSize = pixels;
+    return layer.drawableSize;
+}
+
 static CGSize fit_layer(void)
 {
     __block CGSize size;
     macdrv->on_main_thread(^{
-        // Frame interpolation holds two drawables at a time.
-        if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
-            layer.maximumDrawableCount = 3;
-        CGSize points = layer.bounds.size;
-        hud_window_points = points;
-        CGFloat scale = window_scale();
-        if (layer.contentsScale != scale) layer.contentsScale = scale;
-        CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
-        // WINMAC_METAL_DRAWABLE=<W>x<H>: a probe that forces the drawable size (the window system scales it to the window), to
-        // measure the cost of the present filters at the size of a bigger display.
-        static int forced_w = -1, forced_h;
-        if (forced_w < 0) { forced_w = 0; const char *e = getenv("WINMAC_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
-        if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
-        if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
-            layer.drawableSize = pixels;
-        size = layer.drawableSize;
+        size = fit_layer_main();
     });
     return size;
 }
@@ -1671,7 +1721,10 @@ static NTSTATUS panel(void *p)
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                 fg_need_reset = 1;
                 fg_drop_projection();
-                if (!mfx_fg_enabled) fg_project_release();
+                if (!mfx_fg_enabled) {
+                    mtl4_fg_project_release();
+                    fg_project_release();
+                }
                 fprintf(stderr, "winmac_metal: MetalFX frame interpolation %s (the settings)\n", mfx_fg_enabled ? "on" : "off");
             }
             pthread_mutex_unlock(&submit_lock);
@@ -2350,7 +2403,7 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
-        if (mtl4_cmd_active() && mtl4_fx_enabled() && !fg_project_enabled
+        if (mtl4_cmd_active() && mtl4_fx_enabled()
             && !replay_request(a->frame) && !frame_levels_on()) {
             if (present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
                                   pipeline, start, before_fg, before_real, real_ns)) {
@@ -3201,13 +3254,24 @@ static uint64_t ir_compat_flags(void)
     return flags;
 }
 
+static int ir_yield_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_IR_YIELD");
+        if (e && e[0]) on = strcmp(e, "0") != 0;
+        else on = (gpu_family == 1009 || gpu_family == 1010);
+    }
+    return on;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10).
 static void configure(IRCompiler *compiler)
 {
     int family = gpu_family;
-    int yield = (family == 1009 || family == 1010);
+    int yield = ir_yield_enabled();
     uint64_t flags = ir_compat_flags();
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
@@ -3259,6 +3323,8 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     // The converter's flags too: a library converted with other flags is another library.
     uint64_t flags = ir_compat_flags();
+    int def_yield = (gpu_family == 1009 || gpu_family == 1010);
+    if (ir_yield_enabled() != def_yield) flags ^= (1ull << 63);
     uint32_t hdr[5] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family, (uint32_t)flags, (uint32_t)(flags >> 32)};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
@@ -3383,7 +3449,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
     }
     if (!library) {
         NSMutableData *bytes = nil;
-        int yield_on = (gpu_family == 1009 || gpu_family == 1010);
+        int yield_on = ir_yield_enabled();
         int pool_rc = msc_pool_convert(dxil, len, mode, dual, gpu_family, yield_on, ir_compat_flags(),
                                        &bytes, &entry, &reflected, err, errlen);
         if (pool_rc == 0) {
@@ -4777,21 +4843,15 @@ static int mfx_remembered(struct mfx_temporal_key *key)
 
 // WINMAC_METALFX_PREWARM: a size pair makes that scaler; 0 makes none; unset (or anything else) makes the one
 // remembered from the last start.
-static void mfx_prewarm(void)
+static void mfx_prepare(struct mfx_temporal_key key, int remembered)
 {
-    struct mfx_temporal_key key;
-    const char *mode = getenv("WINMAC_FIDELITYFX_METALFX");
-    const char *hint = getenv("WINMAC_METALFX_PREWARM");
-    if (hint && !strcmp(hint, "0")) return;
-    if (!mode || strcmp(mode, "temporal") || !mfx_temporal_allowed() ||
-        ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;
-    int remembered = 0;
-    if (!mfx_hint(hint, &key)) {
-        if (!mfx_remembered(&key)) return;
-        remembered = 1;
-    }
     id<MTLDevice> selected = device;
     pthread_mutex_lock(&prewarm_lock);
+    if (prewarm_making) {
+        pthread_mutex_unlock(&prewarm_lock);
+        return;
+    }
+    prewarm_consumed = 0;
     prewarm_making = 1;
     prewarm_key = key;
     pthread_mutex_unlock(&prewarm_lock);
@@ -4813,6 +4873,42 @@ static void mfx_prewarm(void)
                     remembered ? " (the last start's)" : "");
         }
     });
+}
+
+static void mfx_prewarm(void)
+{
+    struct mfx_temporal_key key;
+    const char *mode = getenv("WINMAC_FIDELITYFX_METALFX");
+    const char *hint = getenv("WINMAC_METALFX_PREWARM");
+    if (hint && !strcmp(hint, "0")) return;
+    if (!mode || strcmp(mode, "temporal") || !mfx_temporal_allowed() ||
+        ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;
+    int remembered = 0;
+    if (!mfx_hint(hint, &key)) {
+        if (!mfx_remembered(&key)) return;
+        remembered = 1;
+    }
+    mfx_prepare(key, remembered);
+}
+
+// Measured on M5 Pro only. Prepare the other balanced-path tier while
+// gameplay continues.
+static void mfx_next_size(struct mfx_temporal_key key)
+{
+    const char *budget = getenv("WINMAC_FRAME_BUDGET");
+    const char *hint = getenv("WINMAC_METALFX_PREWARM");
+    int adaptive = budget && !strcmp(budget, "adaptive") && key.out_w == 1920 && key.out_h == 1080;
+    // Launch at balanced even if the previous session ended at half size.
+    if (!adaptive || key.in_w != 960 || key.in_h != 544) mfx_remember(key);
+    if (!adaptive || (hint && !strcmp(hint, "0"))) return;
+    if (key.in_w == 1120 && key.in_h == 624) {
+        key.in_w = 960;
+        key.in_h = 544;
+    } else if (key.in_w == 960 && key.in_h == 544) {
+        key.in_w = 1120;
+        key.in_h = 624;
+    } else return;
+    mfx_prepare(key, 0);
 }
 
 static id<MTLFXTemporalScaler> mfx_take_prewarmed(struct mfx_temporal_key want)
@@ -6044,6 +6140,7 @@ static void protect_depth_submission(id<MTLCommandBuffer> commands)
 #include "mtl4-cmd-state.h"
 #include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
+#include "arm64-wine.h"
 
 static NTSTATUS submit(void *p)
 {
@@ -6106,6 +6203,18 @@ static NTSTATUS submit(void *p)
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
+#if defined(__aarch64__)
+        const u64 *cur_pass_o = NULL;
+        MTLViewport cur_vp[16];
+        u64 cur_n_vp = 0;
+        MTLScissorRect cur_sc[16];
+        u64 cur_n_sc = 0;
+        uint8_t cur_rarg_kind[4] = {0, 0, 0, 0};
+        u64 cur_rarg_off[4] = {0, 0, 0, 0}, cur_rarg_len[4] = {0, 0, 0, 0};
+        const void *cur_rarg_ptr[4] = {NULL, NULL, NULL, NULL};
+        struct saved_vb { __unsafe_unretained id<MTLBuffer> buf; u64 off; u64 stride; uint8_t set; uint8_t has_stride; } cur_vb[25];
+        memset(cur_vb, 0, sizeof(cur_vb));
+#endif
         const int profile_cpu = ct_on();
         int compute_dirty = 0, compute_need_barrier = 0, render_dirty = 0, render_need_barrier = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
@@ -6162,14 +6271,21 @@ static NTSTATUS submit(void *p)
         MTLRenderPassDescriptor *fg_pass_desc = nil;
         unsigned fg_pipe_writes = 0, fg_draw_writes = 0;
         int fg_pipe_rev_z = -1, fg_draw_rev_z = -1;
+#if defined(__aarch64__)
+#define RESET_RENDER_SPLIT_STATE() do { cur_n_vp = 0; cur_n_sc = 0; memset(cur_rarg_kind, 0, sizeof(cur_rarg_kind)); memset(cur_vb, 0, sizeof(cur_vb)); } while (0)
+#define CLEAR_PASS_O() do { cur_pass_o = NULL; } while (0)
+#else
+#define RESET_RENDER_SPLIT_STATE() do {} while (0)
+#define CLEAR_PASS_O() do {} while (0)
+#endif
 #define RESET_COMPUTE_CACHE() do { previous_indirect_buffer = 0; cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = object_scratch = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
-    cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; fg_pipe_writes = 0; fg_pipe_rev_z = -1; } while (0)
+    cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; fg_pipe_writes = 0; fg_pipe_rev_z = -1; RESET_RENDER_SPLIT_STATE(); } while (0)
 #define END_COMPUTE if (compute) { if (compute_need_barrier && profile_cpu) atomic_fetch_add(&bar_skipped, 1); [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_need_barrier = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; \
     if (fg_pass_desc) { fg_pass_note_m3_pass(fg_pass_desc, fg_draw_writes, fg_draw_rev_z); fg_pass_desc = nil; fg_draw_writes = 0; fg_draw_rev_z = -1; } \
-    render = nil; render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; pass_vis_buf = 0; RESET_RENDER_CACHE(); }
+    render = nil; render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; pass_vis_buf = 0; CLEAR_PASS_O(); RESET_RENDER_CACHE(); }
 #define FLUSH_COMPUTE_BARRIER() do { if (compute_need_barrier) { [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; if (profile_cpu) atomic_fetch_add(&bar_sent, 1); compute_need_barrier = 0; compute_dirty = 0; } } while (0)
 #define FLUSH_RENDER_BARRIER() do { if (render_need_barrier) { [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures afterStages:ALL_RENDER beforeStages:ALL_RENDER]; render_need_barrier = 0; render_dirty = 0; } } while (0)
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
@@ -6222,6 +6338,11 @@ static NTSTATUS submit(void *p)
             } \
             ENC_NOTED(accel, 'A') \
             [accel waitForFence:fence]; }
+        // WINMAC_METAL_GPU_TIMES at 2 or more: bottom builds, bottom refits and top builds are timed apart
+        // (pipeline numbers GT_ACCEL, +1 and +2), each kind in an encoder of its own.
+#define GT_ACCEL_KIND(tag) if (accel && gt_cur && gt_env_level() >= 2 && gt_cur->pipe != (tag)) { END_ACCEL } \
+            ACCEL \
+            if (gt_cur && gt_env_level() >= 2) { gt_cur->pipe = (tag); gt_cur->last_pipe = (tag); }
         // A build's scratch: `need` bytes of `rt_scratch` at `rt_at`; the encoder ends first where the buffer is used up.
 #define RT_SCRATCH(need) u64 rt_need = ((need) + 255) & ~255ull, rt_at = 0; \
             if (rt_scratch && rt_scratch_used + rt_need > rt_scratch.length) { END_ACCEL rt_scratch_used = 0; } \
@@ -6673,8 +6794,13 @@ static NTSTATUS submit(void *p)
                 }
                 if (compute) ind_c_saw_barrier = 1;
                 if (render && render_dirty) {
+#if !defined(__aarch64__)
                     // Defer until another draw stays in this render pass; END_RENDER supersedes it.
                     render_need_barrier = 1;
+#else
+                    WINMAC_ARM64_SPLIT_RENDER_PASS();
+                    if (!ok) break;
+#endif
                 }
                 END_BLIT
                 break;
@@ -6820,7 +6946,7 @@ static NTSTATUS submit(void *p)
                         if (mfx_temporal) {
                             mfx_temporal_k = want;
                             just_created = 1;
-                            mfx_remember(want);
+                            mfx_next_size(want);
                             fprintf(stderr, "winmac_metal: MetalFX temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu auto_exp=%d dyn=%d)\n",
                                     (unsigned long)want.in_w, (unsigned long)want.in_h, (unsigned long)want.out_w, (unsigned long)want.out_h,
                                     (unsigned long)want.color_fmt, (unsigned long)want.depth_fmt, (unsigned long)want.motion_fmt,
@@ -7269,6 +7395,18 @@ static NTSTATUS submit(void *p)
                                 [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                                 compute_dirty = 1;
+                                if (fg_project_enabled && !fg_project_failed && fg_risk_pso) {
+                                    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                                    id<MTLBuffer> result = fg_motion_risk(compute, snap_m, sa.mv_sx, sa.mv_sy);
+                                    if (result) {
+                                        [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                            fg_motion_result(done.status != MTLCommandBufferStatusCompleted ||
+                                                             *(const uint32_t *)result.contents != 0);
+                                        }];
+                                    } else {
+                                        fg_motion_result(YES);
+                                    }
+                                }
                                 RESET_COMPUTE_CACHE();
                                 [cb_retain addObject:ow_slot->depth];
                                 [cb_retain addObject:ow_slot->motion];
@@ -7420,6 +7558,9 @@ static NTSTATUS submit(void *p)
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
+#if defined(__aarch64__)
+                int split_store = pass_has_inpass_barrier(w, a->words, at + len);
+#endif
                 for (int i = 0; i < 8; i++) {
                     const u64 *c = o + 5 * i;
                     if (!c[0]) continue;
@@ -7431,7 +7572,11 @@ static NTSTATUS submit(void *p)
                     if (ct.textureType == MTLTextureType3D) d.depthPlane = c[1] >> 16 & 0xffff;
                     else d.slice = c[1] >> 16 & 0xffff;
                     d.loadAction = loads[(c[2] & 0xff) % 3];
+#if defined(__aarch64__)
+                    d.storeAction = split_store ? MTLStoreActionStore : stores[(c[2] >> 8 & 0xff) % 2];
+#else
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
+#endif
                     d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
                 }
                 const u64 *dp = o + 40, *st = o + 44;
@@ -7441,7 +7586,11 @@ static NTSTATUS submit(void *p)
                     da.level = dp[1] & 0xffff;
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
+#if defined(__aarch64__)
+                    da.storeAction = split_store ? MTLStoreActionStore : stores[(dp[2] >> 8 & 0xff) % 2];
+#else
                     da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
+#endif
                     double cd = as_float(dp[3]);
                     if (da.loadAction == MTLLoadActionClear
                         && da.texture.pixelFormat == MTLPixelFormatDepth16Unorm
@@ -7457,7 +7606,11 @@ static NTSTATUS submit(void *p)
                     sa.level = st[1] & 0xffff;
                     sa.slice = st[1] >> 16 & 0xffff;
                     sa.loadAction = loads[(st[2] & 0xff) % 3];
+#if defined(__aarch64__)
+                    sa.storeAction = split_store ? MTLStoreActionStore : stores[(st[2] >> 8 & 0xff) % 2];
+#else
                     sa.storeAction = stores[(st[2] >> 8 & 0xff) % 2];
+#endif
                     sa.clearStencil = (uint32_t)st[3];
                 }
                 // A pass with no attachment (rasterizing for its side effects)
@@ -7498,6 +7651,9 @@ static NTSTATUS submit(void *p)
                     fg_draw_writes = 0;
                     fg_draw_rev_z = -1;
                 }
+#if defined(__aarch64__)
+                cur_pass_o = o;
+#endif
                 break;
             }
             case K_END_PASS:
@@ -7550,6 +7706,10 @@ static NTSTATUS submit(void *p)
                                          as_float(x[2]), as_float(x[2] >> 32)};
                 }
                 [render setViewports:v count:o[0]];
+#if defined(__aarch64__)
+                cur_n_vp = o[0];
+                memcpy(cur_vp, v, (size_t)o[0] * sizeof(MTLViewport));
+#endif
                 break;
             }
             case K_SCISSORS: {
@@ -7566,6 +7726,10 @@ static NTSTATUS submit(void *p)
                     r[i] = (MTLScissorRect){sx, sy, sw, sh};
                 }
                 [render setScissorRects:r count:o[0]];
+#if defined(__aarch64__)
+                cur_n_sc = o[0];
+                memcpy(cur_sc, r, (size_t)o[0] * sizeof(MTLScissorRect));
+#endif
                 break;
             }
             case K_BLEND_COLOR:
@@ -7604,7 +7768,15 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[0]) { [render setVertexBuffer:tlab offset:toff atIndex:2]; cur_rtlab[0] = 1; }
                         else [render setVertexBufferOffset:toff atIndex:2];
-                    } else { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; }
+#if defined(__aarch64__)
+                        cur_rarg_kind[0] = 1; cur_rarg_off[0] = toff;
+#endif
+                    } else {
+                        [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0;
+#if defined(__aarch64__)
+                        cur_rarg_kind[0] = 2; cur_rarg_ptr[0] = bytes; cur_rarg_len[0] = o[2];
+#endif
+                    }
                     break;
                 case 1:
                     if (o[3] && cur_rh[1][0] != o[3]) { [render setFragmentBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[1][0] = o[3]; }
@@ -7612,7 +7784,15 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[1]) { [render setFragmentBuffer:tlab offset:toff atIndex:2]; cur_rtlab[1] = 1; }
                         else [render setFragmentBufferOffset:toff atIndex:2];
-                    } else { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; }
+#if defined(__aarch64__)
+                        cur_rarg_kind[1] = 1; cur_rarg_off[1] = toff;
+#endif
+                    } else {
+                        [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0;
+#if defined(__aarch64__)
+                        cur_rarg_kind[1] = 2; cur_rarg_ptr[1] = bytes; cur_rarg_len[1] = o[2];
+#endif
+                    }
                     break;
                 case 2:
                     if (o[3] && cur_rh[2][0] != o[3]) { [render setMeshBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[2][0] = o[3]; }
@@ -7620,7 +7800,15 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[2]) { [render setMeshBuffer:tlab offset:toff atIndex:2]; cur_rtlab[2] = 1; }
                         else [render setMeshBufferOffset:toff atIndex:2];
-                    } else { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; }
+#if defined(__aarch64__)
+                        cur_rarg_kind[2] = 1; cur_rarg_off[2] = toff;
+#endif
+                    } else {
+                        [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0;
+#if defined(__aarch64__)
+                        cur_rarg_kind[2] = 2; cur_rarg_ptr[2] = bytes; cur_rarg_len[2] = o[2];
+#endif
+                    }
                     break;
                 case 3:
                     if (o[3] && cur_rh[3][0] != o[3]) { [render setObjectBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[3][0] = o[3]; }
@@ -7628,7 +7816,15 @@ static NTSTATUS submit(void *p)
                     if (use_tlab) {
                         if (!cur_rtlab[3]) { [render setObjectBuffer:tlab offset:toff atIndex:2]; cur_rtlab[3] = 1; }
                         else [render setObjectBufferOffset:toff atIndex:2];
-                    } else { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; }
+#if defined(__aarch64__)
+                        cur_rarg_kind[3] = 1; cur_rarg_off[3] = toff;
+#endif
+                    } else {
+                        [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0;
+#if defined(__aarch64__)
+                        cur_rarg_kind[3] = 2; cur_rarg_ptr[3] = bytes; cur_rarg_len[3] = o[2];
+#endif
+                    }
                     break;
                 default:
                     ok = 0;
@@ -7761,6 +7957,11 @@ static NTSTATUS submit(void *p)
                 if (len < 2 || !render || len != 2 + 4 * o[0]) { ok = 0; break; }
                 for (u64 i = 0; i < o[0]; i++) {
                     const u64 *b = o + 1 + 4 * i;
+#if defined(__aarch64__)
+                    if (b[0] < 25) {
+                        cur_vb[b[0]] = (struct saved_vb){ OBJ(b[1]), b[2], b[3], 1, 1 };
+                    }
+#endif
                     if (reuse_args && b[0] < 25) {
                         const u64 *previous = vertex_slots[b[0]];
                         vertex_slots[b[0]] = b;
@@ -8007,7 +8208,7 @@ static NTSTATUS submit(void *p)
             case K_BUILD_BOTTOM: {
                 if (len < 6 || len != 6 + o[3] * RT_GEOMETRY_WORDS || !o[0] || !o[3] || !rt_scratch) { ok = 0; break; }
                 RT_SCRATCH(o[2])
-                ACCEL
+                GT_ACCEL_KIND((o[1] & 0x100) ? GT_ACCEL + 1 : GT_ACCEL)
                 if (gt_cur) gt_cur->calls++;
                 if (enc_note) {
                     [enc_note appendFormat:@" [bottom at %llu: %lu bytes, scratch %llu at %llu of %lu, %llu geometries:", at, (unsigned long)((id<MTLAccelerationStructure>)OBJ(o[0])).size, o[2], rt_at, (unsigned long)rt_scratch.length, o[3]];
@@ -8031,7 +8232,7 @@ static NTSTATUS submit(void *p)
             case K_BUILD_TOP: {
                 if (len != 9 || !o[0] || !o[3] || !o[5] || !rt_scratch) { ok = 0; break; }
                 RT_SCRATCH(o[2])
-                ACCEL
+                GT_ACCEL_KIND(GT_ACCEL + 2)
                 if (gt_cur) gt_cur->calls++;
                 if (enc_note) [enc_note appendFormat:@" [top at %llu: %lu bytes, scratch %llu at %llu of %lu, at most %llu instances, records from %llu of %lu]", at, (unsigned long)((id<MTLAccelerationStructure>)OBJ(o[0])).size, o[2], rt_at, (unsigned long)rt_scratch.length, o[7], o[4], (unsigned long)((id<MTLBuffer>)OBJ(o[3])).length];
                 [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
@@ -8195,7 +8396,11 @@ static NTSTATUS submit(void *p)
                 if (rect_scratch && rect_offs && rect_seen < rect_expands) {
                     u64 slot = o[0] & 0xffffffffu;
                     if (reuse_args && slot < 25) vertex_slots[slot] = NULL;
-                    [render setVertexBuffer:rect_scratch offset:rect_offs[rect_seen++] atIndex:6 + slot];
+                    u64 roff = rect_offs[rect_seen++];
+                    [render setVertexBuffer:rect_scratch offset:roff atIndex:6 + slot];
+#if defined(__aarch64__)
+                    if (slot < 25) cur_vb[slot] = (struct saved_vb){ rect_scratch, roff, 0, 1, 0 };
+#endif
                     rect_expanded_next = 1;
                 }
                 break;
@@ -8625,6 +8830,33 @@ static NTSTATUS memory(void *p)
 // 2: a texture of the description placed in `heap` at `offset` (`handle`, `resource_id` out). Metal has two textures
 //    whose ranges overlap share that memory ("implicitly aliased"): what one holds is undefined once the other is
 //    written. The caller keeps the offset on `align` and the range inside the heap.
+static int format_supports_shader_atomic(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatR32Uint:
+    case MTLPixelFormatR32Sint:
+        return 1;
+    case MTLPixelFormatRG32Uint:
+    case MTLPixelFormatRG32Sint:
+        return winmac_family(device) >= 1009;
+    default:
+        return 0;
+    }
+}
+
+static MTLTextureUsage sanitize_texture_usage(MTLTextureUsage u, MTLPixelFormat fmt, NSUInteger samples)
+{
+    const MTLTextureUsage kAtomic = (MTLTextureUsage)0x20;
+    if (u & kAtomic) {
+        int ok_atomic = 0;
+        if (@available(macOS 14.0, *)) {
+            ok_atomic = samples == 1 && format_supports_shader_atomic(fmt);
+        }
+        if (!ok_atomic) u &= ~kAtomic;
+    }
+    return u;
+}
+
 struct placed_args { u64 op, heap, offset, size, align, type, format, width, height, depth, layers, levels, samples, usage, ok, handle, resource_id; };
 static NTSTATUS placed(void *p)
 {
@@ -8658,7 +8890,7 @@ static NTSTATUS placed(void *p)
         d.arrayLength = a->layers ? a->layers : 1;
         d.mipmapLevelCount = a->levels ? a->levels : 1;
         d.sampleCount = a->samples ? a->samples : 1;
-        d.usage = (MTLTextureUsage)a->usage;
+        d.usage = sanitize_texture_usage((MTLTextureUsage)a->usage, d.pixelFormat, d.sampleCount);
         d.storageMode = MTLStorageModePrivate;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
@@ -8682,20 +8914,6 @@ static NTSTATUS placed(void *p)
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
 
-static int format_supports_shader_atomic(MTLPixelFormat fmt)
-{
-    switch (fmt) {
-    case MTLPixelFormatR32Uint:
-    case MTLPixelFormatR32Sint:
-        return 1;
-    case MTLPixelFormatRG32Uint:
-    case MTLPixelFormatRG32Sint:
-        return winmac_family(device) >= 1009;
-    default:
-        return 0;
-    }
-}
-
 static NTSTATUS make_texture(void *p)
 {
     struct texture_args *a = p;
@@ -8709,16 +8927,8 @@ static NTSTATUS make_texture(void *p)
         d.arrayLength = a->layers ? a->layers : 1;
         d.mipmapLevelCount = a->levels ? a->levels : 1;
         d.sampleCount = a->samples ? a->samples : 1;
-        MTLTextureUsage u = (MTLTextureUsage)a->usage;
         const MTLTextureUsage kAtomic = (MTLTextureUsage)0x20;
-        if (u & kAtomic) {
-            int ok_atomic = 0;
-            if (@available(macOS 14.0, *)) {
-                ok_atomic = d.sampleCount == 1 && format_supports_shader_atomic(d.pixelFormat);
-            }
-            if (!ok_atomic) u &= ~kAtomic;
-        }
-        d.usage = u;
+        d.usage = sanitize_texture_usage((MTLTextureUsage)a->usage, d.pixelFormat, d.sampleCount);
         d.storageMode = (MTLStorageMode)a->storage;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
@@ -9211,27 +9421,37 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     flush_archive,
     wm_dualsense_call,
     archive_stats,
+    bridge_vm_remap,
+    vm_detach,
+    host_memory,
     ext_overlay,
 };
 OBJC
-/usr/bin/clang -include "$out/winmac-family.h" -arch x86_64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
+/usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
     -iquote "$(dirname "$0")/../metal/frame-replay" \
     -iquote "$(dirname "$0")/../metal/bridge" \
-    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
+    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so_tmp" \
     -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
     -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
-codesign -s - -f "$so" 2>/dev/null
+codesign -s "${WINE_SIGNING_IDENTITY:--}" -f "$so_tmp" 2>/dev/null || codesign -s - -f "$so_tmp" 2>/dev/null
+nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+mv -f "$so_tmp" "$so"
 
-/usr/bin/clang -include "$out/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
-    -iquote "$(dirname "$0")/../metal/frame-replay" \
-    -iquote "$(dirname "$0")/../metal/bridge" \
-    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.dylib -o "$dylib" \
-    -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
-codesign -s - -f "$dylib" 2>/dev/null
-rm -f "$bridge_src"
+if [ "$clang_arch" = x86_64 ]; then
+    /usr/bin/clang -include "$out/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+        -iquote "$(dirname "$0")/../metal/frame-replay" \
+        -iquote "$(dirname "$0")/../metal/bridge" \
+        -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.dylib -o "$dylib" \
+        -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
+        -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
+    codesign -s - -f "$dylib" 2>/dev/null
+    nm -gU "$dylib" | grep -q ___wine_unix_call_funcs || { echo "$dylib: no __wine_unix_call_funcs" >&2; exit 1; }
+else
+    cp -f "$so" "$dylib"
+fi
+[ "$cc" = none ] && exit 0
 
-"$cc" -O2 -shared -o "$dll" -x c - <<'C'
+"$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
 /* The PE side of the Metal bridge: nothing but a module for Wine to bind
    winmac_metal.so to. WinMac finds the library's calls through ntdll. */
 #include <windows.h>
@@ -9245,8 +9465,7 @@ C
 # offset 0x40 (server/mapping.c). That is in the DOS stub, before the PE
 # header (its offset is the 32-bit word at 0x3c), which must start at 0x60
 # or later for the 32 bytes to fit.
-pe=$(od -An -t u4 -j 60 -N 4 "$dll" | tr -d ' ')
+pe=$(od -An -t u4 -j 60 -N 4 "$dll_tmp" | tr -d ' ')
 [ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
-{ printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll" bs=1 seek=64 conv=notrunc 2>/dev/null
-nm -gU "$so" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
-nm -gU "$dylib" | grep -q ___wine_unix_call_funcs || { echo "$dylib: no __wine_unix_call_funcs" >&2; exit 1; }
+{ printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll_tmp" bs=1 seek=64 conv=notrunc 2>/dev/null
+mv -f "$dll_tmp" "$dll"

@@ -286,6 +286,39 @@ pub(crate) fn fast_minmax() -> bool {
     })
 }
 
+/// Whether `v_mul_legacy_f32`, `v_mad_legacy_f32`, and `v_mac_legacy_f32` lower
+/// directly to plain `fmul`/`FMad` (`winmac_shader::emit::Options::fast_legacy_mul`).
+/// Only with `WINMAC_FAST_LEGACY_MUL=1` (off by default).
+pub(crate) fn fast_legacy_mul() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_FAST_LEGACY_MUL").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_FAST_LEGACY_MUL=1: legacy float mul/mad/mac lower directly to plain fmul/FMad"
+            );
+        }
+        on
+    })
+}
+
+/// Whether floating-point DXIL binary ops carry LLVM 3.7 fast-math flags
+/// (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`,
+/// `winmac_shader::emit::Options::dxil_fast_math`). Only with
+/// `WINMAC_DXIL_FAST_MATH=1` (off by default).
+pub(crate) fn dxil_fast_math() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_DXIL_FAST_MATH").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_DXIL_FAST_MATH=1: emitting LLVM fast-math flags on float DXIL binary ops"
+            );
+        }
+        on
+    })
+}
+
 /// Whether exact shorter f16 roundings apply
 /// (`winmac_shader::emit::Options::f16_lean`, `lower::f16_lean`): only with
 /// `WINMAC_F16_LEAN=1`. Produces the same bits as the default exact forms.

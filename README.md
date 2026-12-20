@@ -25,6 +25,7 @@ Development happens on `fork`, the default branch. We keep [`main`](https://gith
 |---|---|
 | **[Tuning guide](docs/tuning.md)** | Every setting worth changing before and during play: the F10 menu, `settings.ini`, rays, memory presets, the frame-rate counter |
 | **[Mac reference](docs/macos.md)** | Controls, game controllers, Wine patches, Metal and Rosetta problems and the switches that fix them |
+| **[Native ARM64 (optional)](docs/macos-arm64.md)** | Guided setup (`tools/macos/setup-arm64.sh`) for running natively on ARM64 Wine 12 + ARM64EC (CrossArchitecture.framework or FEX) on macOS 27+ |
 | **[Architecture](docs/architecture.md)** | How the loader, runtime, GPU layer and shader translator fit together |
 | **[Asset policy](docs/asset-policy.md)** | What may and may not be committed |
 | **[Developing](DEVELOPING.md) / [Contributing](CONTRIBUTING.md)** | Building, tests, the rules for a change |
@@ -46,9 +47,9 @@ Development happens on `fork`, the default branch. We keep [`main`](https://gith
 
 If your download includes **WinMac.app**, extract the whole folder to a writable location and keep the app beside `setup.sh`. A source checkout can build the app first with **Build Launcher.command** once the Xcode Command Line Tools are installed.
 
-WinMac Flash checks GitHub for stable releases of upstream WinMac. Installing one can replace the fork’s changes. Choose **Update & Restart** to download and verify the release, update the launcher and sources, and rebuild the Metal bridge if installed. Finish setup or stop the game first. **Later** dismisses the offer. To retry, use **WinMac Flash → Check for Updates…**. If the shader translator changed, expect another shader warm-up on the next game start.
+WinMac Flash checks GitHub for stable releases of upstream WinMac. If GitHub doesn’t answer, it checks the Radicle mirror and installs only a release signed by the maintainer, after building the launcher on your Mac (a few minutes). Installing one can replace the fork’s changes. Choose **Update & Restart** to download and verify the release, update the launcher and sources, and rebuild the Metal bridge if installed. Finish setup or stop the game first. **Later** dismisses the offer. To retry, use **WinMac Flash → Check for Updates…**. If the shader translator changed, expect another shader warm-up on the next game start.
 
-Updates keep your settings, Wine prefix, saves and logs. ZIP installations keep replaced files in a hidden `.winmac-backup-*` folder. Git checkouts update only when tracked files are clean and the current branch can fast-forward to the release tag.
+Updates keep your settings, Wine prefix, saves and logs. Saves, F10 settings and controls are in one **saves folder** outside every Wine prefix (`~/Library/Application Support/WinMac/Saves`), shared by Rosetta 2 and Native ARM64 Wine. **System → Saves** shows it and moves it to another folder; the first start brings in the saves already in your Wine prefixes and leaves those copies in place. When two copies differ, the newest saves are used and the other copy is kept in the folder's `Backups`. To keep saves inside the Wine prefix instead, set `WINMAC_SAVES_FOLDER=0`. ZIP installations keep replaced files in a hidden `.winmac-backup-*` folder. Git checkouts update only when tracked files are clean and the current branch can fast-forward to the release tag.
 
 **If macOS cannot verify the developer**, open WinMac.app once and dismiss the warning. This preview is not notarized. Only proceed if you trust the source and are confident the files are intact. Go to **Apple menu → System Settings → Privacy & Security → Security**, find WinMac and click **Open Anyway**. Authenticate if asked and confirm **Open**. This creates an exception for WinMac. If macOS reports malware or damage, stop. See [Apple’s guidance](https://support.apple.com/en-us/102445) and [START HERE.txt](START%20HERE.txt).
 
@@ -222,6 +223,44 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Faster defaults from 20 Dec 2026: what to switch off if something breaks
+
+**Applies to:** every Apple family. Measured on family 10 (M5) and family 9 (M4 Max); families 7 and 8 (M1, M2) are not measured yet.
+
+`main` turns on the faster shader translation, the Metal 4 command queue and pipeline compiler, and the barrier changes of #381 on every Mac (about 4 fps more on an M5 Pro at 1080p). The first start after updating prepares every shader again, which takes several minutes.
+
+If you see new GPU errors, crashes at start, flickering or wrong colours, add these switches one group at a time (**WinMac.app:** under **Advanced**; **command line:** in front of the launcher) and tell us which group fixed it:
+
+- Freezes of about 4 seconds with FSR 4 (#452): fixed on `main` since 20 Dec 2026, where the Metal 4 command queue stays off while FSR 4 is the upscaler (measured on Apple family 10, M5 Pro; reported on a 16 GB Mac). On v0.1.13 set `WINMAC_METAL4_CMD=0`, or choose MetalFX temporal.
+- Far trees and buildings blinking for a frame, which came back with these defaults (v0.1.13): fixed on `main` since 20 Dec 2026, where indirect compute dispatches go through the clamp again (seen and checked on Apple family 10, M5 Pro, only). On v0.1.13 set `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=0`. The **M4 Max Series X RT** preset still sets it to 1.
+- M1 or M2 crashes or GPU faults: `WINMAC_METAL_BOUNDS=1`, then `WINMAC_METAL4_CMD=0 WINMAC_METAL_MTL4_COMPILER=0`.
+- Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
+- Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
+
+### The game closes at the start on M1 and M2 (v0.1.10)
+
+**Applies to:** Apple families 7 and 8 (M1 and M2, every variant), on v0.1.10 only. Families 9 and 10 (M3, M4, M5) are not affected.
+
+After shader preparation the game closes, and the log ends with:
+
+```
+failed assertion `Texture Descriptor Validation
+This device does not support ulong texture atomics, so MTLPixelFormatRG32Uint cannot be used with texture atomics
+```
+
+v0.1.10 asked Metal for a texture feature that M1 and M2 do not have, in the path that lets the title's render targets share GPU memory. It is fixed on `main` (#267; reports #298 and #362) and in every release after v0.1.10. In a source checkout, update with `git pull` and run `./setup.sh` again. The guard was confirmed in the game on M1 Max; no M2 has reported yet.
+
+If you stay on v0.1.10, turn that sharing off. It uses about 1 GiB more GPU memory, so keep `WINMAC_SET=16gb` on a 16 GB Mac:
+
+- **WinMac.app:** under **Advanced**, add the switch `WINMAC_METAL_ALIAS_SHARE` with the value `0`.
+- **Command line:** put `WINMAC_METAL_ALIAS_SHARE=0` in front of the launcher:
+
+  ```bash
+  WINMAC_METAL_ALIAS_SHARE=0 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+  ```
+
+Take the switch out again once you have updated.
+
 ### Distant trees and buildings blink in and out
 
 **Applies to:** Apple family 9 (reported on M3 Max and M4 Max). On family 10 (M5 Pro) the fix lowers the frame rate.
@@ -238,6 +277,12 @@ On some Macs (reported on M3 Max and M4 Max), far trees, forests and buildings v
 - **v0.1.8 and older**, which do not have that switch: use `WINMAC_DRAIN_BEFORE=4fb41636` in the same place. It does the same thing.
 
 What it costs: nothing measurable on an M3 Max (24.1 fps with it, 21 to 26 fps without). On a 24 GB M5 Pro with hardware rays, FSR 4 and frame generation at 1920x1080, it took the game from 25.1 fps to between 20.7 and 22.1 fps. If you do not see the blinking, leave it off.
+
+### Sustained GPU load below 30 rendered fps
+
+**Applies to Apple family 10, measured on M5 Pro only.** Other chips are untested.
+
+For testing at 1920×1080 with balanced scaling, `WINMAC_FRAME_BUDGET=adaptive` lets the title change the internal size after sustained GPU load. Output and lighting stay the same. The smaller image is softer, and each switch stutters for about a quarter of a second while the title rebuilds targets. This experiment is off by default. Remove the variable to return to fixed scaling or use `WINMAC_FRAME_BUDGET=observe` for timing alone. See the [measurements and limitations](docs/metal-frame-budget.md).
 
 ### Black squares on water, or nearby foliage popping in and out
 

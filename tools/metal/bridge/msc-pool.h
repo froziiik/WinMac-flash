@@ -1,5 +1,6 @@
 // Parent-side multi-process MSC worker pool, single-flight IR deduplication,
 // and reusable 16 MiB stack helper for winmac_metal.so.
+#include <sys/sysctl.h>
 extern char **environ;
 
 #define MSC_READY_MAGIC 0x574D5343u /* "WMSC" */
@@ -173,6 +174,35 @@ static dispatch_semaphore_t msc_pool_sem;
 
 static void msc_pool_shutdown(void);
 
+static int msc_pool_compute_workers(long ncpu, u64 mem_bytes, u64 ws_bytes, int prebuild, int is_arm64)
+{
+    if (!is_arm64 && !prebuild) return 0;
+    if (ncpu < 1) ncpu = 1;
+    int low_mem = (mem_bytes > 0) ? (mem_bytes <= (16ull << 30)) : (ws_bytes > 0 && ws_bytes <= (12ull << 30));
+    int mid_mem = (mem_bytes > 0) ? (mem_bytes <= (24ull << 30)) : (ws_bytes > 0 && ws_bytes <= (18ull << 30));
+    long def;
+    if (low_mem) {
+        if (prebuild) {
+            def = (ncpu < 6) ? ncpu : 6;
+            if (def < 4) def = (ncpu < 4) ? ncpu : 4;
+        } else {
+            def = 2;
+        }
+        if (def > ncpu) def = ncpu;
+        if (def < 1) def = 1;
+        return (int)def;
+    }
+    if (mid_mem) {
+        def = (ncpu < 6) ? ncpu : 6;
+        if (def < 4) def = (ncpu < 4) ? ncpu : 4;
+        return (int)def;
+    }
+    def = ncpu;
+    if (def < 4) def = 4;
+    if (def > 12) def = 12;
+    return (int)def;
+}
+
 static int msc_pool_target_workers(void)
 {
     const char *v = getenv("WINMAC_MSC_WORKERS");
@@ -183,16 +213,17 @@ static int msc_pool_target_workers(void)
         if (n > MSC_POOL_MAX) n = MSC_POOL_MAX;
         return (int)n;
     }
-#if !defined(__aarch64__)
-    if (!prebuild_mode()) return 0;
-#endif
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    uint64_t mem_bytes = 0;
+    size_t mem_len = sizeof(mem_bytes);
+    if (sysctlbyname("hw.memsize", &mem_bytes, &mem_len, NULL, 0) != 0) mem_bytes = 0;
     u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
-    int low_mem = (ws > 0 && ws <= (12ull << 30));
-    long def = low_mem ? ((ncpu < 6) ? ncpu : 6) : ncpu;
-    if (def < 4) def = 4;
-    if (def > 12) def = 12;
-    return (int)def;
+#if defined(__aarch64__)
+    int is_arm64 = 1;
+#else
+    int is_arm64 = 0;
+#endif
+    return msc_pool_compute_workers(ncpu, (u64)mem_bytes, ws, prebuild_mode(), is_arm64);
 }
 
 static int msc_pool_ensure_init(void)

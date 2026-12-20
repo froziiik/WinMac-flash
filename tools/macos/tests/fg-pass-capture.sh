@@ -22,7 +22,9 @@ cat > "$TMP/fg_pass_test.m" <<'OBJC'
 #include <string.h>
 
 typedef uint64_t u64;
+#ifndef WINMAC_HAVE_MTL4
 #define WINMAC_HAVE_MTL4 0
+#endif
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLFence> fence;
@@ -46,6 +48,12 @@ static id<MTLTexture> mfx_ensure_private_tex(
 }
 static id g_objs[4];
 #define OBJ(h) g_objs[(h)]
+static BOOL fg_project_enabled, fg_project_failed;
+static id<MTLComputePipelineState> fg_risk_pso;
+static id<MTLBuffer> fg_motion_risk(id<MTLComputeCommandEncoder> e, id<MTLTexture> m, float sx, float sy) {
+    (void)e; (void)m; (void)sx; (void)sy; return nil;
+}
+static void fg_motion_result(BOOL fast) { (void)fast; }
 
 #include "fg-pass-capture.h"
 
@@ -100,6 +108,35 @@ int main(void) {
             fprintf(stderr, "fg_pass_reset_frame did not clear state\n");
             return 6;
         }
+#if WINMAC_HAVE_MTL4
+        if (@available(macOS 26.0, *)) {
+            MTL4RenderPassDescriptor *p4 = [MTL4RenderPassDescriptor new];
+            p4.colorAttachments[0].texture = mtex;
+            p4.colorAttachments[0].loadAction = MTLLoadActionClear;
+            p4.colorAttachments[0].storeAction = MTLStoreActionStore;
+            p4.depthAttachment.texture = dtex;
+            p4.depthAttachment.loadAction = MTLLoadActionClear;
+            p4.depthAttachment.storeAction = MTLStoreActionStore;
+            p4.depthAttachment.clearDepth = 0.0;
+            fg_pass_note_m4_pass(p4, 640, 360, 1, (1u << 0) | FG_DEPTH_WRITE, fg_pass_reverse_for_compare(MTLCompareFunctionGreaterEqual));
+            struct fg_pass_targets *found4 = fg_pass_find_targets(nil);
+            if (!found4 || found4->depth != dtex || found4->motion != mtex || found4->depth_reversed != 1
+                || !atomic_load(&fg_pass_ready)) {
+                fprintf(stderr, "Metal 4 pass capture failed to record (depth, motion)\n");
+                return 7;
+            }
+            struct fg_pass_targets *ow4 = NULL;
+            if (!fg_pass_will_overwrite(kp, &ow4) || ow4 != found4) {
+                fprintf(stderr, "Metal 4 fg_pass_will_overwrite missed motion clear\n");
+                return 8;
+            }
+            fg_pass_reset_frame();
+            if (atomic_load(&fg_pass_ready) || fg_pass_find_targets(nil) != NULL) {
+                fprintf(stderr, "Metal 4 fg_pass_reset_frame did not clear state\n");
+                return 9;
+            }
+        }
+#endif
         return 0;
     }
 }
@@ -110,4 +147,9 @@ OBJC
     -framework Foundation -framework Metal -x objective-c "$TMP/fg_pass_test.m" -o "$TMP/fg_pass_test"
 
 WINMAC_METALFX_FG_PASS_CAPTURE=1 "$TMP/fg_pass_test"
+
+/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -DWINMAC_HAVE_MTL4=1 -O2 -fobjc-arc -Wall -Wno-unused-function \
+    -Werror=unguarded-availability-new -iquote "$ROOT/tools/metal/bridge" \
+    -framework Foundation -framework Metal -x objective-c "$TMP/fg_pass_test.m" -o "$TMP/fg_pass_test_m4"
+WINMAC_METALFX_FG_PASS_CAPTURE=1 "$TMP/fg_pass_test_m4"
 echo "FG render-pass capture checks passed"

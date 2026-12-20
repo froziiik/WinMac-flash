@@ -40,6 +40,46 @@ static u64 mtl4_pres_idx = 0;
 
 static __strong id mtl4_at_pres_v;
 static __strong id mtl4_at_pres_f;
+static __strong id mtl4_at_pres_c;
+
+static id<MTLBuffer> mtl4_proj_res_map, mtl4_proj_res_cam;
+static id<MTLTexture> mtl4_proj_res_d, mtl4_proj_res_m;
+
+static void mtl4_fg_project_release(void)
+{
+    if (mtl4_proj_res_map) { unresident(mtl4_proj_res_map); mtl4_proj_res_map = nil; }
+    if (mtl4_proj_res_cam) { unresident(mtl4_proj_res_cam); mtl4_proj_res_cam = nil; }
+    if (mtl4_proj_res_d) { unresident(mtl4_proj_res_d); mtl4_proj_res_d = nil; }
+    if (mtl4_proj_res_m) { unresident(mtl4_proj_res_m); mtl4_proj_res_m = nil; }
+}
+
+static void mtl4_fg_project_sync_residency(void)
+{
+    if (mtl4_proj_res_map != fg_project_map) {
+        if (mtl4_proj_res_map) unresident(mtl4_proj_res_map);
+        mtl4_proj_res_map = fg_project_map;
+        if (mtl4_proj_res_map) make_resident(mtl4_proj_res_map);
+    }
+    if (mtl4_proj_res_cam != fg_project_camera) {
+        if (mtl4_proj_res_cam) unresident(mtl4_proj_res_cam);
+        mtl4_proj_res_cam = fg_project_camera;
+        if (mtl4_proj_res_cam) make_resident(mtl4_proj_res_cam);
+    }
+    if (mtl4_proj_res_d != fg_project_depth) {
+        if (mtl4_proj_res_d) unresident(mtl4_proj_res_d);
+        mtl4_proj_res_d = fg_project_depth;
+        if (mtl4_proj_res_d) make_resident(mtl4_proj_res_d);
+    }
+    if (mtl4_proj_res_m != fg_project_motion) {
+        if (mtl4_proj_res_m) unresident(mtl4_proj_res_m);
+        mtl4_proj_res_m = fg_project_motion;
+        if (mtl4_proj_res_m) make_resident(mtl4_proj_res_m);
+    }
+    os_unfair_lock_lock(&residency_lock);
+    drain_pending_residency();
+    if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
+    os_unfair_lock_unlock(&residency_lock);
+}
 
 static __strong id mfx4_temporal;
 static struct mfx_temporal_key mfx4_temporal_k;
@@ -94,7 +134,8 @@ static void mtl4_fx_init(void)
         }
         mtl4_at_pres_v = mtl4_make_arg_table(2, 0, 0, NO);
         mtl4_at_pres_f = mtl4_make_arg_table(4, 8, 0, NO);
-        if (!mtl4_at_pres_v || !mtl4_at_pres_f) return;
+        mtl4_at_pres_c = mtl4_make_arg_table(4, 8, 0, NO);
+        if (!mtl4_at_pres_v || !mtl4_at_pres_f || !mtl4_at_pres_c) return;
 
         id<MTL4CommandQueue> dq4 = [device newMTL4CommandQueue];
         id<MTLFence> df4 = [device newFence];
@@ -314,6 +355,216 @@ static void mtl4_draw_panels(
     }
 }
 
+static int fg_pass_capture_mtl4(
+    id<MTLTexture> color, id<MTL4CommandQueue> q4, u64 frame_id) API_AVAILABLE(macos(26.0))
+{
+    struct fg_pass_targets *t = fg_temporal_seen ? NULL : fg_pass_find_targets(color);
+    if (!t || !t->depth || !t->motion) return 0;
+    id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(0);
+    if (!spso) return 0;
+
+    NSUInteger w = t->width, h = t->height;
+    NSMutableArray *cap_retain = [NSMutableArray new];
+    id<MTLTexture> snap_d = mfx_ensure_private_tex(
+        &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
+        w, h, MTLPixelFormatR32Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cap_retain);
+    id<MTLTexture> snap_m = mfx_ensure_private_tex(
+        &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
+        w, h, t->motion.pixelFormat, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cap_retain);
+    if (!snap_d || !snap_m) return 0;
+
+    int cap_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
+    if (!mtl4_wait_sem(mtl4_pres_sem[cap_slot], "present_fg_pass_cap")) return 0;
+
+    os_unfair_lock_lock(&residency_lock);
+    drain_pending_residency();
+    if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
+    os_unfair_lock_unlock(&residency_lock);
+
+    int ov = fg_pass_reverse_z_override();
+    int rev = (ov >= 0) ? ov : (t->depth_reversed == 1 ? 1 : 0);
+    float smv_sx = fg_mv_scale_custom ? fg_mv_sx : 1.0f;
+    float smv_sy = fg_mv_scale_custom ? fg_mv_sy : 1.0f;
+    struct fg_snap_args sa = {
+        (uint32_t)w, (uint32_t)h, smv_sx, smv_sy, (uint32_t)(rev ? 1u : 0u),
+        fg_clean() ? 1u : 0u,
+    };
+
+    id<MTL4CommandAllocator> calloc4 = (id<MTL4CommandAllocator>)mtl4_pres_alloc[cap_slot];
+    id<MTL4CommandBuffer> cb_cap4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[cap_slot];
+    id<MTLBuffer> cubuf = mtl4_pres_ubuf[cap_slot];
+    id<MTL4ArgumentTable> at_c = (id<MTL4ArgumentTable>)mtl4_at_pres_c;
+    size_t cuused = 0;
+
+    [calloc4 reset];
+    [cb_cap4 beginCommandBufferWithAllocator:calloc4];
+    if (residency && detach_on()) [cb_cap4 useResidencySet:residency];
+
+    id<MTL4ComputeCommandEncoder> ce = [cb_cap4 computeCommandEncoder];
+    if (!ce) {
+        [cb_cap4 endCommandBuffer];
+        dispatch_semaphore_signal(mtl4_pres_sem[cap_slot]);
+        return 0;
+    }
+    [ce waitForFence:mtl4_fence beforeEncoderStages:MTLStageDispatch];
+    if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:MTLStageDispatch];
+    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch
+                  visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+        mtl4_need_queue_bar = 0;
+    }
+    [ce setArgumentTable:at_c];
+    [ce setComputePipelineState:spso];
+    [at_c setTexture:t->depth.gpuResourceID atIndex:0];
+    [at_c setTexture:t->motion.gpuResourceID atIndex:1];
+    [at_c setTexture:snap_d.gpuResourceID atIndex:2];
+    [at_c setTexture:snap_m.gpuResourceID atIndex:3];
+    [at_c setAddress:mtl4_pres_push(cubuf, &cuused, &sa, sizeof(sa)) atIndex:0];
+    [ce dispatchThreadgroups:MTLSizeMake((w + 15) / 16, (h + 15) / 16, 1)
+       threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    int has_risk = 0;
+    size_t risk_off = 0;
+    if (fg_project_enabled && !fg_project_failed && fg_risk_pso) {
+        [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+        uint32_t zero_risk = 0;
+        float rscale[2] = { sa.mv_sx, sa.mv_sy };
+        risk_off = cuused;
+        uint64_t rbuf_addr = mtl4_pres_push(cubuf, &cuused, &zero_risk, sizeof(zero_risk));
+        uint64_t rscale_addr = mtl4_pres_push(cubuf, &cuused, rscale, sizeof(rscale));
+        [ce setComputePipelineState:fg_risk_pso];
+        [at_c setTexture:snap_m.gpuResourceID atIndex:0];
+        [at_c setAddress:rscale_addr atIndex:0];
+        [at_c setAddress:rbuf_addr atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        has_risk = 1;
+    }
+    [ce updateFence:mtl4_fence afterEncoderStages:MTLStageDispatch];
+    [ce endEncoding];
+    [cb_cap4 endCommandBuffer];
+    mtl4_rfence_armed = 0;
+    mtl4_last_was_render = 0;
+
+    [cap_retain addObject:t->depth];
+    [cap_retain addObject:t->motion];
+    [cap_retain addObject:snap_d];
+    [cap_retain addObject:snap_m];
+    dispatch_semaphore_t csem = mtl4_pres_sem[cap_slot];
+    MTL4CommitOptions *copts = [MTL4CommitOptions new];
+    uint32_t cap_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+    [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        (void)cap_retain;
+        if (fb.error) {
+            if (error_word) atomic_fetch_add(error_word, 1);
+            mtl4_note_fault_gen("present_fg_pass_cap", frame_id, cap_qgen, fb.error);
+        }
+        if (has_risk) {
+            fg_motion_result(fb.error != nil || *(const uint32_t *)((const uint8_t *)cubuf.contents + risk_off) != 0);
+        }
+        dispatch_semaphore_signal(csem);
+    }];
+    [q4 commit:&cb_cap4 count:1 options:copts];
+    mtl4_last_on_m3 = 0;
+
+    fg_pass_populate_snap_meta(t, rev);
+    fg_pass_log_once("m4-present", t->depth, t->motion, rev, smv_sx, smv_sy);
+    return 1;
+}
+
+static BOOL fg_project_encode_mtl4(
+    id<MTL4CommandBuffer> cb_fg4, id<MTL4ArgumentTable> at_c, id<MTLBuffer> ubuf, size_t *uused,
+    id<MTLTexture> current, id<MTLTexture> previous, id<MTLTexture> ui, id<MTLTexture> dst,
+    id<MTLTexture> depth, id<MTLTexture> mv, float sx, float sy, float fov, BOOL reverse,
+    BOOL reset, NSMutableArray *fg_retain) API_AVAILABLE(macos(26.0))
+{
+    BOOL valid = fg_project_ready && !reset;
+    fg_project_ready = NO;
+    NSUInteger w = depth.width, h = depth.height, outW = dst.width, outH = dst.height;
+    MTLPixelFormat fmt = MTLPixelFormatRGBA8Unorm;
+    MTLTextureUsage read = MTLTextureUsageShaderRead;
+    if (!cb_fg4 || !at_c || !ubuf || !isfinite(fov) || fov < 5.0f || fov > 150.0f
+        || !fg_project_size(w, h, outW, outH)
+        || !isfinite(sx) || !isfinite(sy) || fabsf(sx) > w || fabsf(sy) > h || !sx || !sy
+        || previous == current || previous == dst || dst == current || dst == ui || ui == current
+        || previous == ui || !fg_project_match(current, fmt, outW, outH, read)
+        || !fg_project_match(previous, fmt, outW, outH, read)
+        || !fg_project_match(ui, fmt, outW, outH, read)
+        || !fg_project_match(dst, fmt, outW, outH, read | MTLTextureUsageShaderWrite)
+        || !fg_project_match(depth, MTLPixelFormatR32Float, w, h, read)
+        || (mv.pixelFormat != MTLPixelFormatRG16Float && mv.pixelFormat != MTLPixelFormatRG32Float)
+        || !fg_project_match(mv, mv.pixelFormat, w, h, read))
+        return NO;
+    if (!fg_project_init(device, depth, mv)) return NO;
+    mtl4_fg_project_sync_residency();
+
+    valid = valid && fg_project_previous.w == w && fg_project_previous.h == h
+        && fg_project_previous.outW == outW && fg_project_previous.outH == outH
+        && fg_project_previous.reverse == (uint32_t)reverse && fg_project_previous.sx == sx
+        && fg_project_previous.sy == sy;
+    float focal = 0.5f * h / tanf(fov * (float)(M_PI / 360.0));
+    if (fabsf(focal - fg_project_previous.f) > 0.05f * focal) valid = NO;
+    FGProjectParams args = {
+        (uint32_t)w, (uint32_t)h, (uint32_t)outW, (uint32_t)outH,
+        sx, sy, (uint32_t)reverse, valid ? 1u : 0u,
+        focal, 1.0f / focal, (float)(outW * h) / (float)(outH * w), 0
+    };
+
+    id<MTL4ComputeCommandEncoder> ce = [cb_fg4 computeCommandEncoder];
+    if (!ce) return NO;
+    [ce waitForFence:mtl4_fence beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+    if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:(MTLStageBlit | MTLStageDispatch)
+                  visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+        mtl4_need_queue_bar = 0;
+    }
+    [ce fillBuffer:fg_project_map range:NSMakeRange(0, w * h * 8) value:0];
+    [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
+                visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce setArgumentTable:at_c];
+    [ce setComputePipelineState:fg_camera_pso];
+    [at_c setTexture:depth.gpuResourceID atIndex:0];
+    [at_c setTexture:mv.gpuResourceID atIndex:1];
+    [at_c setTexture:(valid ? fg_project_depth : depth).gpuResourceID atIndex:6];
+    [at_c setTexture:(valid ? fg_project_motion : mv).gpuResourceID atIndex:7];
+    [at_c setAddress:fg_project_map.gpuAddress atIndex:0];
+    [at_c setAddress:mtl4_pres_push(ubuf, uused, &args, sizeof(args)) atIndex:1];
+    [at_c setAddress:fg_project_camera.gpuAddress atIndex:2];
+    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce setComputePipelineState:fg_project_pso];
+    MTLSize shape = MTLSizeMake(16, 8, 1);
+    [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:shape];
+    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce setComputePipelineState:fg_synthesize_pso];
+    [at_c setTexture:current.gpuResourceID atIndex:2];
+    [at_c setTexture:previous.gpuResourceID atIndex:3];
+    [at_c setTexture:ui.gpuResourceID atIndex:4];
+    [at_c setTexture:dst.gpuResourceID atIndex:5];
+    [ce dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:shape];
+    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit
+                visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce copyFromTexture:depth toTexture:fg_project_depth];
+    [ce copyFromTexture:mv toTexture:fg_project_motion];
+    [ce updateFence:mtl4_fence afterEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+    [ce endEncoding];
+
+    if (fg_retain) {
+        [fg_retain addObject:fg_project_map];
+        [fg_retain addObject:fg_project_camera];
+        [fg_retain addObject:fg_project_depth];
+        [fg_retain addObject:fg_project_motion];
+    }
+    mtl4_rfence_armed = 0;
+    mtl4_last_was_render = 0;
+    mtl4_need_queue_bar = 0;
+    fg_project_previous = args;
+    fg_project_ready = YES;
+    return YES;
+}
+
 static BOOL present_mtl4_body_impl(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
@@ -340,7 +591,14 @@ static BOOL present_mtl4_body_impl(
     id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
     int filter = pipeline ? present_filter() : 0;
     id<MTLTexture> present_src = src;
-    BOOL split = fg_composite_target && fg_composite_target == src && fg_curr_color;
+    BOOL split = fg_composite_target && src && fg_curr_color
+        && (fg_composite_target == src
+            || ((fg_composite_target.parentTexture ?: fg_composite_target) == (src.parentTexture ?: src)
+                && fg_composite_target.width == src.width && fg_composite_target.height == src.height
+                && fg_composite_target.pixelFormat == src.pixelFormat));
+    if (before_fg && mfx_fg_enabled && mfx_fg_ok && !(a->frame % 120))
+        fprintf(stderr, "pace32 projection frame=%llu enabled=%d failed=%d captured=%d split=%d overlay=%d\n",
+                a->frame, (int)fg_project_enabled, (int)fg_project_failed, fg_composite_target != nil, (int)split, !!a->overlay);
     fg_composite_target = nil;
 
     int fg_seeded_this_frame = 0;
@@ -353,13 +611,27 @@ static BOOL present_mtl4_body_impl(
     id<MTLTexture> disp_cur_c = nil;
     id<MTLTexture> disp_out_c = nil;
     id<MTLTexture> disp_prev_c = nil;
+    id<MTLTexture> disp_depth_tex = nil;
+    id<MTLTexture> disp_motion_tex = nil;
     BOOL disp_reset_fg = NO;
+    BOOL disp_risky = NO;
+    BOOL disp_projected = NO;
+    float disp_mv_sx = 1.0f, disp_mv_sy = 1.0f;
+    int disp_depth_rev = 0;
     double disp_half_dt = 0.0;
     int disp_bail_hold = 0;
 
     // Stage 1: offscreen FG interpolation / seeding on q4 (never blocks q4 on drawables).
     if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok, 0)) {
         int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
+        if (fg_pass_capture_enabled()) {
+            if (!has_snap && src && pipeline) has_snap = fg_pass_capture_mtl4(src, q4, frame_id);
+            fg_pass_reset_frame();
+        }
+        if (fg_history_from_pass != fg_snap_from_pass) {
+            fg_need_reset = 1;
+            fg_history_from_pass = fg_snap_from_pass;
+        }
         NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
         fg_snap_w = 0;
         fg_snap_h = 0;
@@ -370,28 +642,47 @@ static BOOL present_mtl4_body_impl(
                 src.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
                 split ? src.pixelFormat : MTLPixelFormatInvalid, src.pixelFormat,
                 in_w, in_h, out_w, out_h);
+            if (fg4) fg_ui_color_extra_usage |= fg4.colorTextureUsage;
             if (split && (!fg4 || (src.usage & fg4.uiTextureUsage) != fg4.uiTextureUsage
                           || (fg_curr_color.usage & fg4.colorTextureUsage) != fg4.colorTextureUsage
                           || (fg_depth_r32f.usage & fg4.depthTextureUsage) != fg4.depthTextureUsage
                           || (fg_motion_snap.usage & fg4.motionTextureUsage) != fg4.motionTextureUsage)) {
+                static dispatch_once_t m4_split_fb_once;
+                dispatch_once(&m4_split_fb_once, ^{
+                    fprintf(stderr, "winmac_metal: FG UI split fallback (mtl4): fg4=%d src_u=0x%lx/0x%lx cur_u=0x%lx/0x%lx\n",
+                            fg4 != nil, (unsigned long)src.usage, (unsigned long)(fg4 ? fg4.uiTextureUsage : 0),
+                            (unsigned long)fg_curr_color.usage, (unsigned long)(fg4 ? fg4.colorTextureUsage : 0));
+                });
                 split = NO;
                 fg4 = (id<MTL4FXFrameInterpolator>)mtl4_get_frame_interpolator(
                     src.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
                     MTLPixelFormatInvalid, src.pixelFormat, in_w, in_h, out_w, out_h);
+                if (fg4) fg_ui_color_extra_usage |= fg4.colorTextureUsage;
             }
             if (fg4
                 && (fg_depth_r32f.usage & fg4.depthTextureUsage) == fg4.depthTextureUsage
                 && (fg_motion_snap.usage & fg4.motionTextureUsage) == fg4.motionTextureUsage) {
                 MTLTextureUsage col_u = MTLTextureUsageShaderRead | fg4.colorTextureUsage;
                 MTLTextureUsage out_u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg4.outputTextureUsage;
+                BOOL separate = fg_project_enabled && !fg_project_failed && a->overlay && overlay_pipeline
+                    && fg_project_size(in_w, in_h, out_w, out_h)
+                    && fg_project_match(src, MTLPixelFormatRGBA8Unorm, out_w, out_h, MTLTextureUsageShaderRead);
+                BOOL project = fg_project_enabled && !fg_project_failed
+                    && ((split && fg_project_size(in_w, in_h, out_w, out_h)
+                         && fg_project_match(src, MTLPixelFormatRGBA8Unorm, out_w, out_h, MTLTextureUsageShaderRead))
+                        || separate);
+                if (project) out_u |= MTLTextureUsageShaderWrite;
+                BOOL cut = project && (fg_snap_reset || fg_snap_dt > 0.180f
+                    || (fg_prev_time_ns && now_ns() - fg_prev_time_ns > 180000000ull));
                 int prev_matches = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                    && fg_prev_split == split
+                    && fg_prev_split == split && !cut
                     && fg_prev_color != nil
                     && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
                     && fg_prev_fmt == (u64)src.pixelFormat
                     && (fg_prev_usage & (u64)col_u) == (u64)col_u;
                 fg_prev_split = split;
                 if (!prev_matches || !drawable_interp) {
+                    fg_project_ready = fg_was_projected = NO;
                     id<MTLTexture> seed = mfx_ensure_private_tex(
                         &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
                         out_w, out_h, src.pixelFormat, col_u, nil);
@@ -498,44 +789,72 @@ static BOOL present_mtl4_body_impl(
                             }
 
                             BOOL reset_fg = fg_need_reset || fg_snap_reset;
+                            BOOL risky = project && (reset_fg || atomic_load(&fg_motion_hold));
+                            if (project) {
+                                static int last_risk = -1;
+                                static unsigned notices;
+                                if (risky != last_risk && notices < 24) {
+                                    fprintf(stderr, "winmac_metal: motion guard frame=%llu %s\n", frame_id,
+                                            risky ? "MetalFX (motion or reset)" : "projection eligible");
+                                    ++notices;
+                                }
+                                last_risk = risky;
+                            }
                             id<MTLTexture> prev_c = fg_prev_color;
-                            fg4.colorTexture = cur_c;
-                            fg4.prevColorTexture = prev_c;
-                            fg4.depthTexture = fg_depth_r32f;
-                            fg4.motionTexture = fg_motion_snap;
-                            fg4.uiTexture = split ? src : nil;
-                            fg4.uiTextureComposited = split;
-                            fg4.outputTexture = out_c;
-                            fg4.motionVectorScaleX = mv_sx;
-                            fg4.motionVectorScaleY = mv_sy;
-                            fg4.jitterOffsetX = 0.0f;
-                            fg4.jitterOffsetY = 0.0f;
-                            fg4.deltaTime = dt;
-                            fg4.nearPlane = near_p;
-                            fg4.farPlane = far_p;
-                            fg4.fieldOfView = fov_d;
-                            fg4.aspectRatio = (float)out_w / (float)out_h;
-                            fg4.shouldResetHistory = reset_fg;
-                            fg4.depthReversed = fg_snap_depth_rev ? YES : NO;
-                            fg4.fence = mtl4_rfence_armed ? mtl4_rfence : mtl4_fence;
+                            id<MTLBuffer> fgubuf = mtl4_pres_ubuf[fg_slot];
+                            size_t fguused = 0;
                             if (fg_gth) {
                                 [cb_fg4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)fg_gth atIndex:0];
                                 memset(&fg_gtr[0], 0, sizeof(fg_gtr[0]));
                                 fg_gtr[0].kind = 0; fg_gtr[0].calls = 1;
                                 fg_gtr[0].pipe = GT_MFX_FG; fg_gtr[0].pipes = 1; fg_gtr[0].last_pipe = GT_MFX_FG;
                             }
-                            [fg4 encodeToCommandBuffer:cb_fg4];
+                            BOOL projected = project && !risky && fg_project_encode_mtl4(
+                                cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fgubuf, &fguused,
+                                cur_c, prev_c, src, out_c, fg_depth_r32f, fg_motion_snap,
+                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain);
+                            if (!projected) {
+                                fg_project_ready = NO;
+                                fg4.colorTexture = cur_c;
+                                fg4.prevColorTexture = prev_c;
+                                fg4.depthTexture = fg_depth_r32f;
+                                fg4.motionTexture = fg_motion_snap;
+                                fg4.uiTexture = split ? src : nil;
+                                fg4.uiTextureComposited = split;
+                                fg4.outputTexture = out_c;
+                                fg4.motionVectorScaleX = mv_sx;
+                                fg4.motionVectorScaleY = mv_sy;
+                                fg4.jitterOffsetX = 0.0f;
+                                fg4.jitterOffsetY = 0.0f;
+                                fg4.deltaTime = dt;
+                                fg4.nearPlane = near_p;
+                                fg4.farPlane = far_p;
+                                fg4.fieldOfView = fov_d;
+                                fg4.aspectRatio = (float)out_w / (float)out_h;
+                                fg4.shouldResetHistory = reset_fg || fg_was_projected;
+                                fg4.depthReversed = fg_snap_depth_rev ? YES : NO;
+                                fg4.fence = mtl4_rfence_armed ? mtl4_rfence : mtl4_fence;
+                                [fg4 encodeToCommandBuffer:cb_fg4];
+                                fg4.colorTexture = nil; fg4.prevColorTexture = nil;
+                                fg4.depthTexture = nil; fg4.motionTexture = nil;
+                                fg4.uiTexture = nil; fg4.outputTexture = nil;
+                                mtl4_need_queue_bar = 1;
+                                mtl4_rfence_armed = 0;
+                                mtl4_last_was_render = 0;
+                            } else if (!fg_was_projected) {
+                                static dispatch_once_t m4_proj_notice;
+                                dispatch_once(&m4_proj_notice, ^{
+                                    fprintf(stderr, "winmac_metal: projected interpolation active (mtl4, %lux%lu to %lux%lu)\n",
+                                            (unsigned long)in_w, (unsigned long)in_h,
+                                            (unsigned long)out_w, (unsigned long)out_h);
+                                });
+                            }
                             if (fg_gth) {
                                 [cb_fg4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)fg_gth atIndex:1];
                                 fg_gtn = 1;
                             }
-                            fg4.colorTexture = nil; fg4.prevColorTexture = nil;
-                            fg4.depthTexture = nil; fg4.motionTexture = nil;
-                            fg4.uiTexture = nil; fg4.outputTexture = nil;
+                            fg_was_projected = projected;
                             fg_need_reset = 0;
-                            mtl4_need_queue_bar = 1;
-                            mtl4_rfence_armed = 0;
-                            mtl4_last_was_render = 0;
 
                             [cb_fg4 endCommandBuffer];
                             [fg_retain addObject:fg4];
@@ -545,21 +864,23 @@ static BOOL present_mtl4_body_impl(
                             if (src) [fg_retain addObject:src];
 
                             u64 pace_id = before_fg ? frame_id : 0;
+                            int pace_projected = projected ? 1 : 0;
                             dispatch_semaphore_t fgsem = mtl4_pres_sem[fg_slot];
                             struct gt_rec *fg_gtr_copy = NULL;
                             if (fg_gth && fg_gtn > 0) {
                                 fg_gtr_copy = malloc(sizeof(fg_gtr[0]));
                                 if (fg_gtr_copy) memcpy(fg_gtr_copy, &fg_gtr[0], sizeof(fg_gtr[0]));
                             }
+                            uint32_t fg_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
                             MTL4CommitOptions *fgopts = [MTL4CommitOptions new];
                             [fgopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                                 (void)fg_retain;
                                 if (fb.error) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
-                                    mtl4_note_fault("present_fg", frame_id, fb.error);
+                                    mtl4_note_fault_gen("present_fg", frame_id, fg_qgen, fb.error);
                                 } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) {
                                     u64 cb_ns = (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9);
-                                    if (pace_id) fprintf(stderr, "pace32 interp frame=%llu projected=0 gpu_ns=%llu\n", pace_id, cb_ns);
+                                    if (pace_id) fprintf(stderr, "pace32 interp frame=%llu projected=%d gpu_ns=%llu\n", pace_id, pace_projected, cb_ns);
                                     atomic_fetch_add(gpu_word, cb_ns);
                                 }
                                 if (fg_gth) mtl4_gt_account_and_release(fg_gth, fg_gtr_copy, fg_gtr_copy ? fg_gtn : 0);
@@ -571,10 +892,18 @@ static BOOL present_mtl4_body_impl(
 
                             u64 fg_seq = ++fg_interp_count;
                             if (fg_seq == 1) {
-                                fprintf(stderr, "winmac_metal: MetalFX 4 Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, drawable=%lux%lu)\n",
+                                fprintf(stderr, "winmac_metal: %s 4 Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, ui_split=%d, drawable=%lux%lu)\n",
+                                        projected ? "Projected" : "MetalFX",
                                         (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
-                                        (unsigned long)in_w, (unsigned long)in_h,
+                                        (unsigned long)in_w, (unsigned long)in_h, (int)split,
                                         (unsigned long)drawable_interp.texture.width, (unsigned long)drawable_interp.texture.height);
+                            }
+                            if (split && !projected) {
+                                static dispatch_once_t m4_ui_split_once;
+                                dispatch_once(&m4_ui_split_once, ^{
+                                    fprintf(stderr, "winmac_metal: FG single-plane UI split active (mtl4, %lux%lu fmt=%lu)\n",
+                                            (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat);
+                                });
                             }
 
                             fg_disp_ready = 1;
@@ -582,7 +911,14 @@ static BOOL present_mtl4_body_impl(
                             disp_cur_c = cur_c;
                             disp_out_c = out_c;
                             disp_prev_c = prev_c;
+                            disp_depth_tex = fg_depth_r32f;
+                            disp_motion_tex = fg_motion_snap;
                             disp_reset_fg = reset_fg;
+                            disp_risky = risky;
+                            disp_projected = projected;
+                            disp_mv_sx = mv_sx;
+                            disp_mv_sy = mv_sy;
+                            disp_depth_rev = fg_snap_depth_rev;
                             disp_half_dt = half_dt;
                             disp_bail_hold = bail_hold;
 
@@ -608,6 +944,11 @@ static BOOL present_mtl4_body_impl(
             fg_need_reset = 1;
             drawable_interp = nil;
         }
+    }
+    if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real) {
+        fg_drop_projection();
+        atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
+        fg_need_reset = 1;
     }
 
     if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
@@ -651,12 +992,13 @@ static BOOL present_mtl4_body_impl(
             if (seed_src) [seed_retain addObject:seed_src];
             [seed_retain addObject:fg_seed_dst];
             dispatch_semaphore_t ssem = mtl4_pres_sem[seed_slot];
+            uint32_t seed_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
             MTL4CommitOptions *sopts = [MTL4CommitOptions new];
             [sopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                 (void)seed_retain;
                 if (fb.error) {
                     if (error_word) atomic_fetch_add(error_word, 1);
-                    mtl4_note_fault("present_fg_seed", frame_id, fb.error);
+                    mtl4_note_fault_gen("present_fg_seed", frame_id, seed_qgen, fb.error);
                 }
                 dispatch_semaphore_signal(ssem);
             }];
@@ -723,8 +1065,21 @@ static BOOL present_mtl4_body_impl(
         [ienc setArgumentTable:at_v atStages:MTLRenderStageVertex];
         [ienc setArgumentTable:at_f atStages:MTLRenderStageFragment];
         if (fg_guard_pipeline && !disp_reset_fg && !split) {
+            BOOL edge = fg_edge_pipeline && disp_risky && !disp_projected && disp_depth_tex && disp_motion_tex;
             uint32_t linear = (filter == 1);
-            [ienc setRenderPipelineState:fg_guard_pipeline];
+            [ienc setRenderPipelineState:edge ? fg_edge_pipeline : fg_guard_pipeline];
+            if (edge) {
+                float params[4] = { disp_mv_sx, disp_mv_sy, (float)disp_depth_rev, 0.0f };
+                [at_f setTexture:disp_motion_tex.gpuResourceID atIndex:3];
+                [at_f setTexture:disp_depth_tex.gpuResourceID atIndex:4];
+                [at_f setAddress:mtl4_pres_push(iubuf, &iuused, params, sizeof(params)) atIndex:1];
+                [disp_i_retain addObject:disp_depth_tex];
+                [disp_i_retain addObject:disp_motion_tex];
+                static dispatch_once_t m4_edge_notice;
+                dispatch_once(&m4_edge_notice, ^{
+                    fprintf(stderr, "winmac_metal: FG motion edge guard active (mtl4)\n");
+                });
+            }
             [at_f setTexture:disp_prev_c.gpuResourceID atIndex:1];
             [at_f setTexture:disp_cur_c.gpuResourceID atIndex:2];
             [at_f setAddress:mtl4_pres_push(iubuf, &iuused, &linear, sizeof(linear)) atIndex:0];
@@ -739,6 +1094,7 @@ static BOOL present_mtl4_body_impl(
             [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved) {
+            fit_fps_hud(&fg_hud_last, itarget.width, itarget.height, iviewport.width, iviewport.height);
             uint64_t ha = mtl4_pres_push(iubuf, &iuused, &fg_hud_last, sizeof(fg_hud_last));
             [ienc setRenderPipelineState:fps_hud_pipeline];
             [at_v setAddress:ha atIndex:0];
@@ -754,12 +1110,13 @@ static BOOL present_mtl4_body_impl(
         [cb_i4 endCommandBuffer];
 
         dispatch_semaphore_t isem = mtl4_pres_sem[disp_ip_slot];
+        uint32_t idisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
         MTL4CommitOptions *iopts = [MTL4CommitOptions new];
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
             if (fb.error) {
                 if (error_word) atomic_fetch_add(error_word, 1);
-                mtl4_note_fault("present_fg_disp", frame_id, fb.error);
+                mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, fb.error);
             }
             dispatch_semaphore_signal(isem);
         }];
@@ -863,6 +1220,7 @@ static BOOL present_mtl4_body_impl(
     if (fps_overlay_enabled() && fps_hud_pipeline) {
         struct fps_hud_uniform hud;
         fill_fps_hud(&hud, mfx_fg_enabled && mfx_fg_ok);
+        fit_fps_hud(&hud, target.width, target.height, viewport.width, viewport.height);
         fg_hud_last = hud;
         fg_hud_saved = 1;
         uint64_t ha = mtl4_pres_push(rubuf, &ruused, &hud, sizeof(hud));
@@ -885,12 +1243,13 @@ static BOOL present_mtl4_body_impl(
 
     [cb_r4 endCommandBuffer];
     dispatch_semaphore_t rsem = mtl4_pres_sem[rp_slot];
+    uint32_t rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
         if (fb.error) {
             if (error_word) atomic_fetch_add(error_word, 1);
-            mtl4_note_fault("present_real", frame_id, fb.error);
+            mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, fb.error);
         }
         dispatch_semaphore_signal(rsem);
     }];
@@ -936,6 +1295,7 @@ static BOOL present_mtl4_body(
 
 static int mtl4_fx_enabled(void) { return 0; }
 static void mtl4_fx_init(void) {}
+static void mtl4_fg_project_release(void) {}
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,

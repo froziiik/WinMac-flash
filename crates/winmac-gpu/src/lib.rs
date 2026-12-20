@@ -56,8 +56,36 @@ mod capture;
 #[cfg(any(windows, test))]
 mod caption;
 
-/// The game window's base caption, including the Git revision when available.
-pub const WINDOW_TITLE: &str = env!("WINMAC_WINDOW_TITLE");
+/// The game window's base caption: the version, and the Git revision that `tools/macos/winmac.sh` passes in
+/// `WINMAC_REVISION`. Read at run time, not built in: a built-in revision made every commit rebuild and relink
+/// the whole game (a single-threaded fat-LTO link of several minutes).
+pub fn window_title() -> &'static str {
+    static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TITLE.get_or_init(|| title_with(std::env::var("WINMAC_REVISION").ok().as_deref()))
+}
+
+fn title_with(revision: Option<&str>) -> String {
+    let name = concat!("WinMac Flash v", env!("CARGO_PKG_VERSION"));
+    match revision.map(str::trim) {
+        Some(r) if !r.is_empty() && r.len() <= 64 && r.chars().all(|c| c.is_ascii_graphic() || c == ' ') => {
+            format!("{name} | {r}")
+        }
+        _ => name.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod window_title_tests {
+    #[test]
+    fn revision_is_appended_only_when_sensible() {
+        let name = concat!("WinMac Flash v", env!("CARGO_PKG_VERSION"));
+        assert_eq!(super::title_with(Some("d37a664 (main)")), format!("{name} | d37a664 (main)"));
+        assert_eq!(super::title_with(None), name);
+        assert_eq!(super::title_with(Some("  ")), name);
+        assert_eq!(super::title_with(Some("bad\nline")), name);
+        assert_eq!(super::title_with(Some(&"x".repeat(65))), name);
+    }
+}
 #[cfg(any(windows, test))]
 mod census_fast;
 #[cfg(any(windows, test))]
@@ -87,6 +115,7 @@ mod mask_count;
 // mac: `WINMAC_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
 // everywhere.
 mod render_size;
+pub mod frame_budget;
 // mac (`WINMAC_METAL_RT`): the title's descriptions of its ray-tracing structures, read at its calls.
 #[cfg(windows)]
 mod rt;
@@ -488,7 +517,8 @@ pub use native_metal::{
 };
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
+    Writing as KernelWrite, crossarch, fault_tracking, native_arm64_wine, rosetta,
+    stores_need_patching, title_memory_aliased, wine_darwin,
     title_memory_aliased_many, title_memory_remapped, title_memory_written_pages, writing as kernel_will_write,
 };
 

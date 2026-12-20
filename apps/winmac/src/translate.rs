@@ -559,7 +559,9 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(threads.max(1) * 4);
             let rx = Mutex::new(rx);
             let taken = AtomicUsize::new(0);
-            let mut discovered = 0usize;
+            let total = AtomicUsize::new(0);
+            let discovered = AtomicUsize::new(0);
+            let path = entry.path();
             std::thread::scope(|s| {
                 let workers: Vec<_> = (0..threads.max(1))
                     .map(|_| {
@@ -637,39 +639,45 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                         })
                     })
                     .collect();
-                let _ = crate::discovery::visit(entry.path(), |bytes| {
-                    discovered += 1;
-                    tx.send(bytes.into_owned()).is_ok()
-                });
-                drop(tx);
-                if discovered > 0 {
-                    let [c, t, r] = &counts;
-                    report(
-                        entry.path(),
-                        discovered,
-                        "containers",
-                        &taken,
-                        started,
-                        &workers,
-                        || {
-                            let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
-                            let mut text = format!(
-                                "; all files so far: {} cached, {} translated, {} refused",
-                                n(c),
-                                n(t),
-                                n(r)
-                            );
-                            if warm_metal {
-                                text.push_str(&format!(
-                                    "; metal: {} IR, {} compute",
-                                    n(&metal_counts[0]),
-                                    n(&metal_counts[1])
-                                ));
-                            }
-                            text
+                let producer = s.spawn(|| {
+                    let _ = crate::discovery::visit_with_total(
+                        path,
+                        |est| total.store(est, Ordering::Release),
+                        |bytes| {
+                            discovered.fetch_add(1, Ordering::Relaxed);
+                            tx.send(bytes.into_owned()).is_ok()
                         },
                     );
-                }
+                    drop(tx);
+                });
+                let [c, t, r] = &counts;
+                report_streaming(
+                    path,
+                    &total,
+                    &discovered,
+                    "containers",
+                    &taken,
+                    started,
+                    &producer,
+                    &workers,
+                    || {
+                        let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
+                        let mut text = format!(
+                            "; all files so far: {} cached, {} translated, {} refused",
+                            n(c),
+                            n(t),
+                            n(r)
+                        );
+                        if warm_metal {
+                            text.push_str(&format!(
+                                "; metal: {} IR, {} compute",
+                                n(&metal_counts[0]),
+                                n(&metal_counts[1])
+                            ));
+                        }
+                        text
+                    },
+                );
             });
         }
     }
@@ -759,6 +767,80 @@ pub(crate) fn report<T>(
         }
     }
     eprintln!("{}{}", if terminal { "\r" } else { "" }, line());
+}
+
+/// Like [`report`], but runs concurrently with a streaming discovery producer
+/// so progress lines (and the macOS prewarm progress window) update while the
+/// bounded channel is still being fed.
+fn report_streaming<P, T>(
+    file: &Path,
+    total: &AtomicUsize,
+    discovered: &AtomicUsize,
+    what: &str,
+    next: &AtomicUsize,
+    started: std::time::Instant,
+    producer: &std::thread::ScopedJoinHandle<'_, P>,
+    workers: &[std::thread::ScopedJoinHandle<'_, T>],
+    extra: impl Fn() -> String,
+) {
+    use std::io::IsTerminal;
+    if workers.is_empty() {
+        return;
+    }
+    let terminal = std::io::stderr().is_terminal();
+    let live = terminal || std::env::var_os("WINMAC_PREWARM").is_some();
+    let every = std::time::Duration::from_secs(if live { 1 } else { 10 });
+    let format_line = |final_line: bool| -> Option<String> {
+        let jobs = if final_line {
+            discovered.load(Ordering::Acquire)
+        } else {
+            total
+                .load(Ordering::Acquire)
+                .max(discovered.load(Ordering::Acquire))
+        };
+        if jobs == 0 {
+            return None;
+        }
+        let busy = if final_line {
+            0
+        } else {
+            workers.iter().filter(|w| !w.is_finished()).count()
+        };
+        let taken = next.load(Ordering::Relaxed).min(jobs);
+        let done = if final_line {
+            jobs
+        } else {
+            taken.saturating_sub(busy)
+        };
+        let pct = if final_line {
+            100
+        } else {
+            (done * 100 / jobs.max(1)).min(99)
+        };
+        Some(format!(
+            "{}: {done} of {jobs} {what} ({pct}%), {:.0} s{}",
+            file.display(),
+            started.elapsed().as_secs_f64(),
+            extra()
+        ))
+    };
+    let mut shown = std::time::Instant::now();
+    while !producer.is_finished() || !workers.iter().all(|w| w.is_finished()) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if shown.elapsed() >= every {
+            shown = std::time::Instant::now();
+            if let Some(line) = format_line(false) {
+                if terminal {
+                    eprint!("\r{line}");
+                } else {
+                    eprintln!("{line}");
+                }
+            }
+        }
+    }
+    if let Some(line) = format_line(true) {
+        eprintln!("{}{line}", if terminal { "\r" } else { "" });
+    }
 }
 
 #[cfg(windows)]

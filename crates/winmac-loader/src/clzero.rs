@@ -135,8 +135,7 @@ mod tests {
                         let end = start + count * 64;
                         let mut flags = 0;
                         assert_eq!(execute(start, limit, &mut flags), end);
-                        let expected_flags: usize;
-                        std::arch::asm!("cmp {a}, {b}", "pushfq", "pop {f}", a=in(reg) end, b=in(reg) limit, f=lateout(reg) expected_flags);
+                        let expected_flags = expected_cmp_flags(end, limit);
                         assert_eq!(flags & 0x8d5, expected_flags & 0x8d5);
                         for (i, &byte) in lines.0.iter().enumerate() {
                             assert_eq!(byte, if (64..64+count*64).contains(&i) { 0 } else { 0xa5 });
@@ -149,6 +148,28 @@ mod tests {
                 assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
                 assert_ne!(VirtualFree(code.cast(), 0, MEM_RELEASE), 0);
             }
+        }
+    }
+
+    fn expected_cmp_flags(a: usize, b: usize) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: compares two registers and reads flags.
+        unsafe {
+            let f: usize;
+            std::arch::asm!("cmp {a}, {b}", "pushfq", "pop {f}", a = in(reg) a, b = in(reg) b, f = lateout(reg) f);
+            f
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let res = a.wrapping_sub(b);
+            let mut f = 0usize;
+            if a < b { f |= 0x001; } // CF
+            if (res as u8).count_ones() % 2 == 0 { f |= 0x004; } // PF
+            if ((a ^ b ^ res) & 0x10) != 0 { f |= 0x010; } // AF
+            if res == 0 { f |= 0x040; } // ZF
+            if (res as isize) < 0 { f |= 0x080; } // SF
+            if (((a ^ b) & (a ^ res)) as isize) < 0 { f |= 0x800; } // OF
+            f
         }
     }
 }

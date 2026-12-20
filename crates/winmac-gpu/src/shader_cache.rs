@@ -699,6 +699,22 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    let key = if options.fast_legacy_mul {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"fast legacy mul");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.dxil_fast_math {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"dxil fast math");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if let Some(limit) = options.reflection_limit {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&key);
@@ -865,6 +881,8 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_exec_ballot: crate::mac_switches::exec_ballot(),
         fast_flush: crate::mac_switches::fast_flush(),
         fast_minmax: crate::mac_switches::fast_minmax(),
+        fast_legacy_mul: crate::mac_switches::fast_legacy_mul(),
+        dxil_fast_math: crate::mac_switches::dxil_fast_math(),
         reflection_limit: None,
         // mac (prep115): `WINMAC_READ_MARKS`, `WINMAC_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,

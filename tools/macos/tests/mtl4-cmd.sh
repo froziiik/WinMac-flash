@@ -276,9 +276,80 @@ WINMAC_METAL4_CMD=1 WINMAC_MTL4_TEST_QUEUE_REPLACE=1 WINMAC_METAL_NO_CACHE=1 \
 }
 
 grep -q 'mtl4 replaced command queue #1 (reason=test-replace, at_serial=1, probe=ran)' "$TMP/recover.log"
+grep -qE 'gen=2 probe_ms=[0-9]+ ev=[0-9]+->[0-9]+/[0-9]+ xev=[0-9]+->[0-9]+/[0-9]+' "$TMP/recover.log"
 if grep -qE 'mtl4 .* failed|MTL4CommandQueueError' "$TMP/recover.log"; then
     cat "$TMP/recover.log"
     exit 1
 fi
+
+# 5. Deterministic stale-generation fault filtering test (retired-queue callbacks must not cascade).
+{
+cat <<'OBJC'
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <assert.h>
+#include <os/lock.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint64_t u64;
+#define WINMAC_HAVE_MTL4 1
+static id<MTLDevice> device;
+static id<MTLSharedEvent> event;
+static id<MTLResidencySet> residency;
+static u64 last_serial = 100;
+static _Atomic u64 *completion_word = NULL;
+static u64 now_ns(void) { return 1000000000ull; }
+static int detach_on(void) { return 0; }
+static void make_resident(id<MTLAllocation> a) { (void)a; }
+static void unresident(id<MTLAllocation> a) { (void)a; }
+static void say_memory(const char *w) { (void)w; }
+static id<MTLCommandQueue> queue;
+static id<MTLFence> fence;
+OBJC
+sed -n '1,/^static int mtl4_wait_sem(/ { /^static int mtl4_wait_sem(/!p; }' "$ROOT/tools/metal/bridge/mtl4-cmd-state.h"
+cat <<'OBJC'
+#endif
+int main(void) {
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            NSError *revoked = [NSError errorWithDomain:@"MTL4CommandQueueErrorDomain"
+                                                   code:(NSInteger)MTL4CommandQueueErrorAccessRevoked
+                                               userInfo:@{NSLocalizedDescriptionKey: @"revoked"}];
+            // Retired compute queue gen=1 callback after replacement to gen=2 must be ignored.
+            atomic_store(&mtl4_queue_gen, 2);
+            atomic_store(&mtl4_recover_pending, 0);
+            assert(mtl4_note_fault_gen("submit", 99, 1, revoked) == 0);
+            assert(mtl4_take_recover(&mtl4_recover_pending, 2) == 0);
+            // Preempted gen=1 token written after replacement to gen=2 must be discarded.
+            mtl4_arm_recover(&mtl4_recover_pending, 1, 2);
+            assert(mtl4_take_recover(&mtl4_recover_pending, 2) == 0);
+            // Stale gen=1 token must not block current gen=2 callback from arming recovery.
+            mtl4_arm_recover(&mtl4_recover_pending, 1, 2);
+            assert(mtl4_note_fault_gen("submit", 101, 2, revoked) == 0);
+            assert(mtl4_take_recover(&mtl4_recover_pending, 2) == 2);
+
+            // Same isolation for display queue callbacks and pending tokens.
+            atomic_store(&mtl4_disp_gen, 2);
+            atomic_store(&mtl4_disp_recover_pending, 0);
+            assert(mtl4_note_fault_gen("present_real", 10, 1, revoked) == 0);
+            assert(mtl4_take_recover(&mtl4_disp_recover_pending, 2) == 0);
+            mtl4_arm_recover(&mtl4_disp_recover_pending, 1, 2);
+            assert(mtl4_take_recover(&mtl4_disp_recover_pending, 2) == 0);
+            mtl4_arm_recover(&mtl4_disp_recover_pending, 1, 2);
+            assert(mtl4_note_fault_gen("present_real", 11, 2, revoked) == 0);
+            assert(mtl4_take_recover(&mtl4_disp_recover_pending, 2) == 2);
+        }
+    }
+    return 0;
+}
+OBJC
+} > "$TMP/gen_test.m"
+/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Werror=unguarded-availability-new \
+    -iquote "$ROOT/tools/metal/bridge" -framework Foundation -framework Metal \
+    -x objective-c "$TMP/gen_test.m" -o "$TMP/gen_test"
+"$TMP/gen_test"
 
 echo "mtl4-cmd.sh: dual-arch build, WINMAC_HAVE_MTL4=0 check, live Metal 4 GPU smoke, and queue-recovery test passed"

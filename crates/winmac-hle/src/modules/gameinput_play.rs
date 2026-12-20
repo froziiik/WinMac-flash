@@ -146,7 +146,11 @@ pub(super) struct Play {
     map_pan: (f32, f32),
     /// Where the mouse has put the flying stick, and when.
     fly: ((f32, f32), u64),
+    /// Where the mouse has turned the sticks while `spin` is held; `None` until it moves in this hold.
+    spin: Option<(f32, f32)>,
 }
+
+
 
 /// A stick from a place in the unit square: its direction, past the title's dead zone.
 fn past_dead_zone((x, y): (f32, f32)) -> (f32, f32) {
@@ -488,7 +492,7 @@ impl Play {
             }
         }
 
-        // Shift + N is a prompt of its own (both sticks pressed), also where Shift leans or does nothing.
+        // Shift + C is a prompt of its own (both sticks pressed), also where Shift leans or does nothing.
         if held("crouch") && held("look_behind") {
             out.buttons |= LEFT_STICK | RIGHT_STICK;
         }
@@ -556,19 +560,30 @@ impl Play {
         // `spin` held (V): the sticks pushed towards each other (left right, right left), whatever seat the player is in,
         // for the hotwire prompt's two gauges, which the keys cannot do at the wheel
         // (W / S are the triggers there) and the mouse cannot do while it turns the camera.
+        // A break-in's single gauge fills as the right stick is turned. With the mouse moving while `spin` is held,
+        // `spin` is the right stick's drag (as `right_stick_drag`): the stick follows the mouse and stays where it is
+        // left, and the left stick stays the movement keys' (moving it walks away from the door).
         if held("spin") {
-            // The hotwire's two gauges fill with the sticks pushed towards each other and held: the left one
-            // right, the right one left (`spin_flip` swaps them).
-            let x = if map.option("spin_flip") != 0.0 { -1.0 } else { 1.0 };
-            (out.left_x, out.left_y) = (x, 0.0);
-            (out.right_x, out.right_y) = (-x, 0.0);
+            if motion != (0.0, 0.0) || self.spin.is_some() {
+                let range = map.option("stick_drag_range").clamp(50.0, 5000.0);
+                let place = Self::travel(self.spin.unwrap_or_default(), motion, range);
+                self.spin = Some(place);
+                (out.right_x, out.right_y) = past_dead_zone(place);
+            } else {
+                // The hotwire's two gauges fill with the sticks pushed towards each other and held: the left one
+                // right, the right one left (`spin_flip` swaps them).
+                let x = if map.option("spin_flip") != 0.0 { -1.0 } else { 1.0 };
+                (out.left_x, out.left_y) = (x, 0.0);
+                (out.right_x, out.right_y) = (-x, 0.0);
+            }
             look.paused = true;
+        } else {
+            self.spin = None;
         }
         (out, look)
     }
 }
 
-/// One turn of the sticks while `spin` is held, in microseconds.
 
 #[cfg(test)]
 mod tests {
@@ -613,11 +628,32 @@ mod tests {
     }
 
     #[test]
+    fn v_with_the_mouse_moving_drags_the_right_stick_as_r_does() {
+        let mut play = Play::default();
+        // Held still, V pushes the sticks together (the hotwire).
+        let (pad, _) = play.apply(PadState::default(), b"V", FOOT, (0.0, 0.0), 0);
+        assert_eq!((pad.left_x, pad.right_x), (1.0, -1.0));
+        // With the mouse moving, V is R's drag: the right stick follows, the left one is left alone.
+        let (pad, look) = play.apply(PadState::default(), b"V", FOOT, (0.0, -1000.0), 8_000);
+        let (r, _) = Play::default().apply(PadState::default(), b"R", FOOT, (0.0, -1000.0), 8_000);
+        assert!(look.paused);
+        assert_eq!((pad.left_x, pad.left_y), (0.0, 0.0));
+        assert_eq!((pad.right_x, pad.right_y), (r.right_x, r.right_y));
+        assert!(pad.right_y > 0.9);
+        // Still, it stays where it was left; let go, and the next hold starts as the hotwire's again.
+        let (still, _) = play.apply(PadState::default(), b"V", FOOT, (0.0, 0.0), 24_000);
+        assert_eq!((still.right_x, still.right_y), (pad.right_x, pad.right_y));
+        play.apply(PadState::default(), &[], FOOT, (0.0, 0.0), 32_000);
+        let (pad, _) = play.apply(PadState::default(), b"V", FOOT, (0.0, 0.0), 40_000);
+        assert_eq!((pad.left_x, pad.right_x), (1.0, -1.0));
+    }
+
+    #[test]
     fn backspace_matches_the_b_prompt_even_during_gameplay() {
         let menu = Title { playing: false, ..FOOT };
         for title in [menu, MAP, FOOT, WHEEL, PILOT] {
             assert_eq!(poll(&[0x08], title).0.buttons, B);
-            assert_eq!(poll(&[b'C'], title).0.buttons, 0);
+            assert_eq!(poll(&[b'Y'], title).0.buttons, 0);
         }
         assert_eq!(poll(&[0xA2], menu).0.buttons, 0);
         assert_eq!(poll(&[0xA2], MAP).0.buttons, 0);
@@ -658,7 +694,7 @@ mod tests {
             (1.0, 0.0, -1.0, 1.0)
         );
         assert_eq!(pad.buttons, A | RIGHT_SHOULDER);
-        let (pad, _) = poll(&[b'S', b'G'], WHEEL);
+        let (pad, _) = poll(&[b'S', b'N'], WHEEL);
         assert_eq!(
             (pad.right_trigger, pad.left_trigger, pad.left_y, pad.buttons),
             (0.0, 1.0, 0.0, LEFT_STICK)
@@ -832,11 +868,11 @@ mod tests {
     }
 
     #[test]
-    fn at_the_wheel_the_d_pad_has_letters_and_shift_n_is_still_both_sticks() {
+    fn at_the_wheel_the_arrows_are_the_d_pad_and_shift_c_is_still_both_sticks() {
         let driver = Title { driving: true, ..FOOT };
-        assert_eq!(poll(&[b'U'], driver).0.buttons, DOWN);
+        assert_eq!(poll(&[0x28], driver).0.buttons, DOWN);
         let sticks = LEFT_STICK | RIGHT_STICK;
-        assert_eq!(poll(&[0xA0, b'N'], driver).0.buttons & sticks, sticks);
+        assert_eq!(poll(&[0xA0, b'C'], driver).0.buttons & sticks, sticks);
     }
 
     #[test]

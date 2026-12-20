@@ -266,6 +266,7 @@ impl Lower<'_> {
         use crate::emit::queries::{SLOT_STRUCTURE, USER_STRUCTURE};
         use crate::ir::sites::{Cull, Opaque, Role, TMin};
         const FORCE_OPAQUE: u32 = 0x01;
+        const ACCEPT_FIRST_HIT: u32 = 0x04;
         const CULL_BACK: u32 = 0x10;
         const CULL_FRONT: u32 = 0x20;
         const CULL_NON_OPAQUE: u32 = 0x80;
@@ -302,12 +303,22 @@ impl Lower<'_> {
         );
         self.s.user_data = self.s.user_data.max(index + 1);
         let structure = self.s.structure_handle(SLOT_STRUCTURE + q.k);
+        // Occlusion-only walks that read no distance, barycentrics, facing, or
+        // committed hit fields can end BVH traversal on the first opaque hit.
+        let accept_first = q.query.fields.is_empty()
+            && q.query.results.iter().all(|o| {
+                matches!(
+                    o.role,
+                    Role::Pointer(_) | Role::Count | Role::Exec | Role::Kept | Role::Fixed(_)
+                )
+            });
         let flags = match q.query.opaque {
             Opaque::Force => FORCE_OPAQUE,
             Opaque::Only => CULL_NON_OPAQUE,
             Opaque::Found => 0,
             Opaque::ForceNon => 0x02,
         } | SKIP_PROCEDURAL
+            | if accept_first { ACCEPT_FIRST_HIT } else { 0 }
             | match q.query.cull {
                 Cull::None => 0,
                 Cull::Back => CULL_BACK,
@@ -344,12 +355,13 @@ impl Lower<'_> {
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         let committed = self.s.m.i32(TRIANGLE_HIT);
         let hit = self.s.m.cmp(done, pred::EQ, status, committed);
-        let t = self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let t = self.as_int(t);
-        let one = self.s.m.i32(1);
+        let roles: Vec<Role> = q.query.results.iter().map(|o| o.role).collect();
+        let t = (roles.contains(&Role::Extent) || roles.contains(&Role::T)).then(|| {
+            let f = self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            self.as_int(f)
+        });
         // The committed triangle's barycentrics and facing, read where a
         // result asks for them.
-        let roles: Vec<Role> = q.query.results.iter().map(|o| o.role).collect();
         let mut bary = [None, None];
         for (k, role) in [Role::BaryI, Role::BaryJ].into_iter().enumerate() {
             if roles.contains(&role) {
@@ -366,7 +378,7 @@ impl Lower<'_> {
         let mut values = Vec::new();
         for (out, &entry) in q.query.results.iter().zip(&entry) {
             let x = match out.role {
-                Role::Extent | Role::T => self.s.m.select(done, hit, t, entry),
+                Role::Extent | Role::T => self.s.m.select(done, hit, t.unwrap(), entry),
                 Role::BaryI => self.s.m.select(done, hit, bary[0].unwrap(), entry),
                 Role::BaryJ => self.s.m.select(done, hit, bary[1].unwrap(), entry),
                 Role::HitKind => self.s.m.select(done, hit, kind.unwrap(), entry),
@@ -654,7 +666,7 @@ impl Lower<'_> {
         let pass = inst.read(SCRATCH).ok_or("a query's pass that is not read")?;
         let pass = self.i32_of(pass)?;
         let (f32t, void) = (self.s.t.f32, self.s.t.void);
-        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let one = self.s.m.i32(1);
         let candidate = self.s.m.cmp(self.cur, pred::EQ, pass, one);
         let ran = match guard {
             Some(g) => self.s.m.bin(self.cur, Bin::And, g, candidate),

@@ -1685,6 +1685,12 @@ pub fn metal_archive_summary() -> Option<String> {
     crate::metal::made().map(|m| m.archive_summary())
 }
 
+/// Number of existing Metal binary archive shards loaded from the cache directory.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn metal_archive_shards_loaded() -> u64 {
+    crate::metal::made().map_or(0, |m| m.archive_stats(false).shards_loaded)
+}
+
 /// Cross-platform `WINMAC_MSC_LIB` metadata lookup for prebuild/warmup tags.
 #[cfg(any(windows, target_os = "macos"))]
 pub fn msc_lib_metadata() -> Option<std::fs::Metadata> {

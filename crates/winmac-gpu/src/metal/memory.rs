@@ -2073,6 +2073,9 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     if (frame.is_multiple_of(15) || for_target) && frame > 0 {
         super::texture::evict_unused(frame);
     }
+    if (frame.is_multiple_of(30) || for_target) && frame > 0 {
+        crate::descriptor::metal::evict_unused_typed(frame);
+    }
     let Some(m) = super::metal() else { return };
     let done = m.completed();
     drain_deferred_ids();
@@ -2293,7 +2296,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     finish_deferred(removed)
 }
 
-/// `WINMAC_METAL_UNMAP_BATCH=1` (off unless set). An
+/// `WINMAC_METAL_UNMAP_BATCH=1` (off unless set, or `WINMAC_FRAME_BUDGET=adaptive` is). An
 /// `XMemUnmap` over many physical-page views (the title's GPU heaps are mapped
 /// one 64 KiB view at a time) released each view by itself, taking
 /// [`BUILDING`], the wraps and the spans for writing once a view; every heap
@@ -2303,7 +2306,13 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
 pub(crate) fn unmap_batch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("WINMAC_METAL_UNMAP_BATCH");
+        // Adaptive sizing (`crate::frame_budget`) gives the render targets back at every size change, a
+        // thousand views at once: joined there unless the switch says 0 (810 -> 270 ms a change on M5 Pro,
+        // with the overlap index).
+        let on = match std::env::var_os("WINMAC_METAL_UNMAP_BATCH") {
+            None => crate::frame_budget::adaptive(),
+            set => crate::switch::value_is_on(set.as_deref()),
+        };
         if on {
             tracing::info!("WINMAC_METAL_UNMAP_BATCH=1: the views of one unmap are released in one hold of the slot builders' lock");
         }

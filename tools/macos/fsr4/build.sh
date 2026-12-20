@@ -207,7 +207,13 @@ void winmac_fsr4_invalidate(void);
 #endif
 HEADER
 
-/usr/bin/clang++ -arch x86_64 -std=c++17 -fobjc-arc -mmacosx-version-min=26.0 \
+arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
+case "$arch" in
+    arm64|aarch64) arch=arm64 ;;
+    x86_64) ;;
+    *) echo "unsupported WINMAC_BRIDGE_ARCH: $arch" >&2; exit 2 ;;
+esac
+/usr/bin/clang++ -arch "$arch" -std=c++17 -fobjc-arc -mmacosx-version-min=26.0 \
     -O2 -fvisibility=hidden -I"$tmp" -c -x objective-c++ - -o "$tmp/adapter.o" <<'SOURCE'
 #include "winmac_fsr4.h"
 #include "winmac_version.h"

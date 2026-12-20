@@ -13,7 +13,9 @@
 #include "projected.h"
 
 // Fixed sizes keep the reference calculation cheap under validation.
-#if defined(BALANCED)
+#if defined(ADAPTIVE)
+enum { W = 1920, H = 1080, IW = 960, IH = 544 };
+#elif defined(BALANCED)
 enum { W = 1920, H = 1080, IW = 1120, IH = 624 };
 #elif defined(QUALITY)
 enum { W = 1920, H = 1080, IW = 1280, IH = 720 };
@@ -129,6 +131,10 @@ static void init(void)
     tex[5] = make(
         W, H, MTLPixelFormatRGBA8Unorm,
         fx.outputTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite);
+    check(!fg_project_size(960, 544, 1920, 1080), "adaptive grid off by default");
+#if defined(ADAPTIVE)
+    fg_project_adaptive = YES;
+#endif
     check(fg_project_init(gpu, tex[0], tex[1]), "MSL compilation");
     printf("GPU=%s validation=%d image=%ux%u motion=%ux%u\n", gpu.name.UTF8String, validation, W, H, IW, IH);
 }

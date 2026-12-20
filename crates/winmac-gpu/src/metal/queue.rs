@@ -253,7 +253,11 @@ fn note_present_on_submit(frame: u64) {
         return;
     }
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
+    let t = stats_timing_on().then(std::time::Instant::now);
     super::memory::reap(frame, last);
+    if let Some(t) = t {
+        REAP_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Enqueues a present onto the async Metal submit worker so `PresentX` never
@@ -286,8 +290,12 @@ pub(crate) fn present(
     {
         let depth = present_depth();
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let wait_start = (*pending >= depth && stats_timing_on()).then(std::time::Instant::now);
         while *pending >= depth {
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(t) = wait_start {
+            PRESENT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         *pending += 1;
     }
@@ -421,6 +429,7 @@ pub(crate) fn flush_submits() {
 /// anything was finished.
 fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
+    let started = stats_timing_on().then(std::time::Instant::now);
     advance_finished_tokens();
     let done = m.completed();
     let finished: Vec<Owed> = {
@@ -432,10 +441,16 @@ fn complete() -> bool {
         out
     };
     if finished.is_empty() {
+        if let Some(t) = started {
+            COMPLETE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         return false;
     }
     for owed in finished {
         pay(owed);
+    }
+    if let Some(t) = started {
+        COMPLETE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     true
 }
@@ -513,11 +528,16 @@ fn pump(s: &mut State) -> u32 {
                 {
                     None
                 } else {
+                    let t = stats_timing_on().then(std::time::Instant::now);
                     let (res, resolved_pins) = super::memory::collecting(|| {
                         segment.stream.resolved(|va, len, root_view| {
                             if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
                         })
                     });
+                    if let Some(t) = t {
+                        RESOLVE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        RESOLVE_SEGS.fetch_add(1, Ordering::Relaxed);
+                    }
                     o.pins.extend_from(resolved_pins);
                     res
                 };
@@ -649,17 +669,46 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
+    let timed = stats_timing_on();
+    if timed {
+        EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
+    let t_bm = timed.then(std::time::Instant::now);
     super::pages::drain_bitmap();
+    if let Some(t) = t_bm {
+        BITMAP_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
+    let t_sub = timed.then(std::time::Instant::now);
     let _ = super::memory::drain_subsumed_wraps();
-    crate::descriptor::sync_heaps();
-    if super::memory::drain_subsumed_wraps() {
-        crate::descriptor::sync_heaps();
+    if let Some(t) = t_sub {
+        SUB_DRAIN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+    let t_sync = timed.then(std::time::Instant::now);
+    crate::descriptor::sync_heaps();
+    if let Some(t) = t_sync {
+        SYNC_HEAPS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let t_sub2 = timed.then(std::time::Instant::now);
+    let need_resync = super::memory::drain_subsumed_wraps();
+    if let Some(t) = t_sub2 {
+        SUB_DRAIN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if need_resync {
+        let t_sync2 = timed.then(std::time::Instant::now);
+        crate::descriptor::sync_heaps();
+        if let Some(t) = t_sync2 {
+            SYNC_HEAPS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+    let t_shadow = timed.then(std::time::Instant::now);
     crate::descriptor::metal::refresh_shadow_typed();
+    if let Some(t) = t_shadow {
+        SHADOW_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     upload_viewed();
     complete();
     let mut s = state();
@@ -677,6 +726,64 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
 pub(crate) fn stats_timing_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("WINMAC_METAL_STATS").is_some_and(|v| v != "0"))
+}
+
+/// Per-phase CPU time and count accumulators gated behind [`stats_timing_on`].
+static EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
+static BITMAP_NS: AtomicU64 = AtomicU64::new(0);
+static SYNC_HEAPS_NS: AtomicU64 = AtomicU64::new(0);
+static SUB_DRAIN_NS: AtomicU64 = AtomicU64::new(0);
+static SHADOW_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_FULL_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_UNTRIED_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_UNTRIED_CALLS: AtomicU64 = AtomicU64::new(0);
+static RESOLVE_NS: AtomicU64 = AtomicU64::new(0);
+static RESOLVE_SEGS: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_NS: AtomicU64 = AtomicU64::new(0);
+static REAP_NS: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Per-frame Rust-side Metal queue phase breakdown reported every 5 s when
+/// `WINMAC_METAL_STATS=1` is set.
+pub(crate) struct PhaseStats {
+    pub(crate) exec: f64,
+    pub(crate) bitmap_ms: f64,
+    pub(crate) sync_ms: f64,
+    pub(crate) sub_ms: f64,
+    pub(crate) shadow_ms: f64,
+    pub(crate) up_full_ms: f64,
+    pub(crate) up_un_ms: f64,
+    pub(crate) up_un_calls: f64,
+    pub(crate) resolve_ms: f64,
+    pub(crate) resolve_segs: f64,
+    pub(crate) comp_ms: f64,
+    pub(crate) reap_ms: f64,
+    pub(crate) sub_wait_ms: f64,
+    pub(crate) present_wait_ms: f64,
+}
+
+/// Drains the phase accumulators and returns per-frame averages over `frames`.
+pub(crate) fn take_phase_stats(frames: f64) -> PhaseStats {
+    let f = frames.max(1.0);
+    let ms = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let cnt = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / f;
+    PhaseStats {
+        exec: cnt(&EXEC_CALLS),
+        bitmap_ms: ms(&BITMAP_NS),
+        sync_ms: ms(&SYNC_HEAPS_NS),
+        sub_ms: ms(&SUB_DRAIN_NS),
+        shadow_ms: ms(&SHADOW_NS),
+        up_full_ms: ms(&UPLOAD_FULL_NS),
+        up_un_ms: ms(&UPLOAD_UNTRIED_NS),
+        up_un_calls: cnt(&UPLOAD_UNTRIED_CALLS),
+        resolve_ms: ms(&RESOLVE_NS),
+        resolve_segs: cnt(&RESOLVE_SEGS),
+        comp_ms: ms(&COMPLETE_NS),
+        reap_ms: ms(&REAP_NS),
+        sub_wait_ms: ms(&SUBMIT_WAIT_NS),
+        present_wait_ms: ms(&PRESENT_WAIT_NS),
+    }
 }
 
 /// CPU time in [`upload_viewed`] (ns).
@@ -740,8 +847,17 @@ fn upload_viewed() {
     let coalesce_hint = late_staging.is_some() || page_staging.is_some() || crate::descriptor::metal::late_entries();
     staging.extend(late_staging);
     staging.extend(page_staging);
-    UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    UPLOAD_ALL_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let elapsed = started.elapsed().as_nanos() as u64;
+    UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
+    UPLOAD_ALL_NS.fetch_add(elapsed, Ordering::Relaxed);
+    if stats_timing_on() {
+        if full {
+            UPLOAD_FULL_NS.fetch_add(elapsed, Ordering::Relaxed);
+        } else {
+            UPLOAD_UNTRIED_NS.fetch_add(elapsed, Ordering::Relaxed);
+            UPLOAD_UNTRIED_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if uploads.is_empty() {
         return;
     }
@@ -828,8 +944,12 @@ fn workers() {
             loop {
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+                    let wait_start = (q.is_empty() && stats_timing_on()).then(std::time::Instant::now);
                     while q.is_empty() {
                         q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if let Some(t) = wait_start {
+                        SUBMIT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     let first = q.pop_front().unwrap();
                     // When uploads carry GPU-ordered patches (or `WINMAC_METAL_LATE_ENTRIES`),

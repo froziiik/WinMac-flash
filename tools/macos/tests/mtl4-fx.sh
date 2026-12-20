@@ -36,12 +36,43 @@ for arch in x86_64 arm64; do
         -I"$ROOT" -c -x objective-c "$TMP/bridge.m" -o "$TMP/bridge-$arch.o"
 done
 
+# Fit a saved counter again when the interpolated drawable changes size.
+# Exercise the two call sites without opening a display or sampling FPS.
+{
+    printf '%s\n' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>'
+    sed -n '/^static CGSize hud_window_points;/p; /^struct fps_hud_uniform {/,/^};/p; /^static void fit_fps_hud(/,/^}/p' "$TMP/bridge.m" "$ROOT/tools/metal/bridge/layer-hud.h"
+    cat <<'OBJC'
+int main(void) {
+    struct fps_hud_uniform hud = {0};
+    hud.inv_target[2] = 2;
+    hud_window_points = (CGSize){1280, 800};
+    CGSize target = {2560, 1600}, viewport = {2560, 1440};
+OBJC
+    sed -n '/^[[:space:]]*fit_fps_hud(&hud,/p' "$ROOT/tools/metal/bridge/mtl4-fx.h"
+    cat <<'OBJC'
+    assert(fabsf(hud.inv_target[0] * 2560 - 1) < 1e-6f);
+    assert(fabsf(hud.inv_target[1] * 1440 - 1) < 1e-6f);
+    struct fps_hud_uniform fg_hud_last = hud;
+    hud_window_points = (CGSize){960, 540};
+    CGSize itarget = {960, 540}, iviewport = itarget;
+OBJC
+    sed -n '/^[[:space:]]*fit_fps_hud(&fg_hud_last,/p' "$ROOT/tools/metal/bridge/mtl4-fx.h"
+    cat <<'OBJC'
+    assert(fabsf(fg_hud_last.inv_target[0] * 960 - 0.5f) < 1e-6f);
+    assert(fabsf(fg_hud_last.inv_target[1] * 540 - 0.5f) < 1e-6f);
+}
+OBJC
+} > "$TMP/hud.m"
+/usr/bin/clang -Wall -Wextra -Werror "$TMP/hud.m" -o "$TMP/hud"
+"$TMP/hud"
+
 # 3. Live MetalFX 4 GPU test.
 {
     cat <<'HDR'
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#include "tools/metal/fg-projection/projected.h"
 #include <dlfcn.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -135,6 +166,115 @@ static int test_fg4_direct(void) {
         [q4 commit:&cb4 count:1 options:opts];
         if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) return 34;
         if (cb_err) { fprintf(stderr, "direct MTL4FXFrameInterpolator GPU error: %s\n", cb_err.localizedDescription.UTF8String ?: "?"); return 35; }
+
+        // Direct Metal 4 projected FG smoke test (1280x720 -> 2560x1440).
+        if (!fg_project_compile(dev)) return 36;
+        NSUInteger pw = 1280, ph = 720, outW = 2560, outH = 1440;
+        MTLTextureDescriptor *pcd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:outW height:outH mipmapped:NO];
+        pcd.storageMode = MTLStorageModePrivate;
+        pcd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        id<MTLTexture> pcur = [dev newTextureWithDescriptor:pcd];
+        id<MTLTexture> pprev = [dev newTextureWithDescriptor:pcd];
+        id<MTLTexture> pui = [dev newTextureWithDescriptor:pcd];
+        id<MTLTexture> pdst = [dev newTextureWithDescriptor:pcd];
+        MTLTextureDescriptor *pdd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:pw height:ph mipmapped:NO];
+        pdd.storageMode = MTLStorageModePrivate; pdd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> pdep = [dev newTextureWithDescriptor:pdd];
+        MTLTextureDescriptor *pmd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:pw height:ph mipmapped:NO];
+        pmd.storageMode = MTLStorageModePrivate; pmd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> pmv = [dev newTextureWithDescriptor:pmd];
+        if (!pcur || !pprev || !pui || !pdst || !pdep || !pmv) return 37;
+        if (!fg_project_init(dev, pdep, pmv)) return 38;
+
+        id<MTLBuffer> psrcbuf = [dev newBufferWithLength:outW * outH * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> pdstbuf = [dev newBufferWithLength:outW * outH * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> pargbuf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        if (!psrcbuf || !pdstbuf || !pargbuf) return 39;
+        uint8_t *sp = (uint8_t *)psrcbuf.contents;
+        for (NSUInteger i = 0; i < outW * outH; i++) { sp[4*i] = 180; sp[4*i+1] = 90; sp[4*i+2] = 60; sp[4*i+3] = 255; }
+        memset(pdstbuf.contents, 0, outW * outH * 4);
+
+        MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+        atd.maxBufferBindCount = 4; atd.maxTextureBindCount = 8;
+        id<MTL4ArgumentTable> pat = [dev newArgumentTableWithDescriptor:atd error:&err];
+        if (!pat) return 40;
+
+        MTLResidencySetDescriptor *prsd = [MTLResidencySetDescriptor new];
+        prsd.initialCapacity = 16;
+        id<MTLResidencySet> prs = [dev newResidencySetWithDescriptor:prsd error:&err];
+        if (!prs) return 41;
+        [prs addAllocation:pcur]; [prs addAllocation:pprev]; [prs addAllocation:pui]; [prs addAllocation:pdst];
+        [prs addAllocation:pdep]; [prs addAllocation:pmv];
+        [prs addAllocation:fg_project_map]; [prs addAllocation:fg_project_camera];
+        [prs addAllocation:fg_project_depth]; [prs addAllocation:fg_project_motion];
+        [prs addAllocation:psrcbuf]; [prs addAllocation:pdstbuf]; [prs addAllocation:pargbuf];
+        [prs commit]; [prs requestResidency];
+        [q4 addResidencySet:prs];
+
+        float focal = 0.5f * ph / tanf(60.0f * (float)(M_PI / 360.0));
+        FGProjectParams pargs = { (uint32_t)pw, (uint32_t)ph, (uint32_t)outW, (uint32_t)outH,
+            1.0f, 1.0f, 1u, 0u, focal, 1.0f / focal, (float)(outW * ph) / (float)(outH * pw), 0 };
+        memcpy(pargbuf.contents, &pargs, sizeof(pargs));
+
+        [alloc reset];
+        [cb4 beginCommandBufferWithAllocator:alloc];
+        id<MTL4ComputeCommandEncoder> pce = [cb4 computeCommandEncoder];
+        if (!pce) return 42;
+        [pce copyFromBuffer:psrcbuf sourceOffset:0 sourceBytesPerRow:outW * 4 sourceBytesPerImage:outW * outH * 4
+                 sourceSize:MTLSizeMake(outW, outH, 1) toTexture:pcur destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [pce copyFromBuffer:psrcbuf sourceOffset:0 sourceBytesPerRow:outW * 4 sourceBytesPerImage:outW * outH * 4
+                 sourceSize:MTLSizeMake(outW, outH, 1) toTexture:pprev destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [pce copyFromBuffer:psrcbuf sourceOffset:0 sourceBytesPerRow:outW * 4 sourceBytesPerImage:outW * outH * 4
+                 sourceSize:MTLSizeMake(outW, outH, 1) toTexture:pui destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [pce fillBuffer:fg_project_map range:NSMakeRange(0, pw * ph * 8) value:0];
+        [pce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        [pce setArgumentTable:pat];
+        [pce setComputePipelineState:fg_camera_pso];
+        [pat setTexture:pdep.gpuResourceID atIndex:0];
+        [pat setTexture:pmv.gpuResourceID atIndex:1];
+        [pat setTexture:pdep.gpuResourceID atIndex:6];
+        [pat setTexture:pmv.gpuResourceID atIndex:7];
+        [pat setAddress:fg_project_map.gpuAddress atIndex:0];
+        [pat setAddress:pargbuf.gpuAddress atIndex:1];
+        [pat setAddress:fg_project_camera.gpuAddress atIndex:2];
+        [pce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [pce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        [pce setComputePipelineState:fg_project_pso];
+        MTLSize pshape = MTLSizeMake(16, 8, 1);
+        [pce dispatchThreads:MTLSizeMake(pw, ph, 1) threadsPerThreadgroup:pshape];
+        [pce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        [pce setComputePipelineState:fg_synthesize_pso];
+        [pat setTexture:pcur.gpuResourceID atIndex:2];
+        [pat setTexture:pprev.gpuResourceID atIndex:3];
+        [pat setTexture:pui.gpuResourceID atIndex:4];
+        [pat setTexture:pdst.gpuResourceID atIndex:5];
+        [pce dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:pshape];
+        [pce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        [pce copyFromTexture:pdep toTexture:fg_project_depth];
+        [pce copyFromTexture:pmv toTexture:fg_project_motion];
+        [pce copyFromTexture:pdst sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(outW, outH, 1) toBuffer:pdstbuf destinationOffset:0
+        destinationBytesPerRow:outW * 4 destinationBytesPerImage:outW * outH * 4];
+        [pce endEncoding];
+        [cb4 endCommandBuffer];
+
+        dispatch_semaphore_t psem = dispatch_semaphore_create(0);
+        __block NSError *pcb_err = nil;
+        MTL4CommitOptions *popts = [MTL4CommitOptions new];
+        [popts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+            pcb_err = fb.error;
+            dispatch_semaphore_signal(psem);
+        }];
+        [q4 commit:&cb4 count:1 options:popts];
+        if (dispatch_semaphore_wait(psem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) return 43;
+        if (pcb_err) { fprintf(stderr, "direct Metal 4 projected FG GPU error: %s\n", pcb_err.localizedDescription.UTF8String ?: "?"); return 44; }
+        const uint8_t *dp = (const uint8_t *)pdstbuf.contents;
+        NSUInteger pmid = ((outH / 2) * outW + (outW / 2)) * 4;
+        if (dp[pmid] < 150 || dp[pmid + 1] < 70 || dp[pmid + 2] < 40) {
+            fprintf(stderr, "direct Metal 4 projected FG pixel mismatch: (%u, %u, %u)\n", dp[pmid], dp[pmid+1], dp[pmid+2]);
+            return 45;
+        }
+        fg_project_release();
     }
     return 0;
 }
@@ -262,7 +402,7 @@ int main(int argc, char **argv) {
 OBJC
 } > "$TMP/fx_smoke.m"
 
-/usr/bin/clang -arch arm64 -O2 -fobjc-arc -framework Foundation -framework Metal -framework MetalFX \
+/usr/bin/clang -arch arm64 -O2 -fobjc-arc -I"$ROOT" -framework Foundation -framework Metal -framework MetalFX \
     -x objective-c "$TMP/fx_smoke.m" -o "$TMP/fx_smoke"
 
 WINMAC_METAL4_CMD=1 WINMAC_METAL_GPU_TIMES=1 WINMAC_METALFX_FG=1 WINMAC_METAL_NO_CACHE=1 \

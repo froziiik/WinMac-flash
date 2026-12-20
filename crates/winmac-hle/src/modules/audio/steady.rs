@@ -6,19 +6,23 @@
 mod queued;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::E_POINTER;
+use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, E_POINTER, HANDLE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_BUFFER_TOO_LARGE, AudioObjectType, DEVICE_STATE, EDataFlow, ERole,
     IAudioFormatEnumerator, IMMDevice, IMMDevice_Impl, IMMDeviceCollection, IMMDeviceEnumerator,
     IMMDeviceEnumerator_Impl, IMMNotificationClient, ISpatialAudioClient, ISpatialAudioClient_Impl,
     ISpatialAudioObject, ISpatialAudioObjectRenderStream, ISpatialAudioObjectRenderStream_Impl,
-    ISpatialAudioObjectRenderStreamBase_Impl, WAVEFORMATEX,
+    ISpatialAudioObjectRenderStreamBase_Impl, SpatialAudioObjectRenderStreamActivationParams,
+    WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX, STGM};
+use windows::Win32::System::Threading::{GetCurrentProcess, ResetEvent};
+use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::{GUID, Interface, PCWSTR, PWSTR, Ref, Result, implement};
 
@@ -235,16 +239,66 @@ impl ISpatialAudioClient_Impl for SteadyClient_Impl {
             if super::super::apu::audio_diag_on() && streams.is_power_of_two() {
                 tracing::info!(streams, retry = retry(), "spatial audio stream opened");
             }
-            let wrapped: ISpatialAudioObjectRenderStream = SteadyStream { host: stream }.into();
+            let wrapped: ISpatialAudioObjectRenderStream = SteadyStream {
+                host: stream,
+                event: dup_stream_event(params),
+                retried: AtomicBool::new(false),
+            }
+            .into();
             *out = wrapped.into_raw();
             Ok(())
         }
     }
 }
 
+/// Duplicate the caller's spatial-audio event handle from `ActivateSpatialAudioStream`'s
+/// `PROPVARIANT` blob so `SteadyStream` can clear a stale timer wake after a full-buffer retry.
+// SAFETY: `params` is the caller's activation parameter pointer for the duration of this call.
+unsafe fn dup_stream_event(params: *const PROPVARIANT) -> Option<OwnedHandle> {
+    if params.is_null() {
+        return None;
+    }
+    // SAFETY: inspect the variant tag and blob size before reading the packed struct.
+    let raw = unsafe {
+        let v = &(*params).Anonymous.Anonymous;
+        if v.vt != VT_BLOB {
+            return None;
+        }
+        let b = v.Anonymous.blob;
+        if b.pBlobData.is_null()
+            || (b.cbSize as usize) < size_of::<SpatialAudioObjectRenderStreamActivationParams>()
+        {
+            return None;
+        }
+        b.pBlobData
+            .cast::<SpatialAudioObjectRenderStreamActivationParams>()
+            .read_unaligned()
+            .EventHandle
+    };
+    if raw.is_invalid() {
+        return None;
+    }
+    let mut dup = HANDLE::default();
+    // SAFETY: `raw` is a live event handle passed by the caller; DuplicateHandle creates an
+    // independent reference to the same kernel event object owned by `SteadyStream`.
+    unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(me, raw, me, &mut dup, 0, false, DUPLICATE_SAME_ACCESS).ok()?;
+        Some(OwnedHandle::from_raw_handle(dup.0))
+    }
+}
+
+fn reset_stale_event(event: Option<&OwnedHandle>) {
+    let Some(h) = event else { return };
+    // SAFETY: `h` is an OwnedHandle duplicated from the stream's live EventHandle.
+    let _ = unsafe { ResetEvent(HANDLE(h.as_raw_handle())) };
+}
+
 #[implement(ISpatialAudioObjectRenderStream)]
 struct SteadyStream {
     host: ISpatialAudioObjectRenderStream,
+    event: Option<OwnedHandle>,
+    retried: AtomicBool,
 }
 
 impl ISpatialAudioObjectRenderStreamBase_Impl for SteadyStream_Impl {
@@ -279,14 +333,24 @@ impl ISpatialAudioObjectRenderStreamBase_Impl for SteadyStream_Impl {
         if output_marked() {
             super::super::apu::promote_audio_thread("audio-output");
         }
-        retry_full(retry(), RETRY_FOR, || {
+        let (result, retried) = retry_full(retry(), RETRY_FOR, || {
             // SAFETY: the title's output pointers remain live for the synchronous call.
             unsafe { self.host.BeginUpdatingAudioObjects(available, frames) }
-        })
+        });
+        self.retried.store(retried && result.is_ok(), Ordering::Relaxed);
+        result
     }
     fn EndUpdatingAudioObjects(&self) -> Result<()> {
         // SAFETY: a plain call on the host's live stream.
-        unsafe { self.host.EndUpdatingAudioObjects() }
+        let result = unsafe { self.host.EndUpdatingAudioObjects() };
+        if self.retried.swap(false, Ordering::Relaxed) {
+            // Wine 12's wall-clock audio timer can signal the stream's event while
+            // `retry_full` waits for CoreAudio to drain a full buffer. Clear that
+            // stale wake so the next WaitForSingleObject waits for the following
+            // period instead of looping immediately back into a 100%-full buffer.
+            reset_stale_event(self.event.as_ref());
+        }
+        result
     }
 }
 
@@ -297,24 +361,27 @@ impl ISpatialAudioObjectRenderStream_Impl for SteadyStream_Impl {
     }
 }
 
-fn retry_full(enabled: bool, budget: Duration, mut begin: impl FnMut() -> Result<()>) -> Result<()> {
+fn retry_full(enabled: bool, budget: Duration, mut begin: impl FnMut() -> Result<()>) -> (Result<()>, bool) {
     let mut result = begin();
     if !matches!(&result, Err(e) if e.code() == AUDCLNT_E_BUFFER_TOO_LARGE) {
-        return result;
+        return (result, false);
     }
     WAITED.fetch_add(1, Ordering::Relaxed);
     let start = Instant::now();
     while enabled && start.elapsed() < budget {
-        std::thread::sleep(Duration::from_millis(1));
+        // Use `sleep_direct::sleep` when enabled so Wine's `Sleep(1)` yield does not
+        // stretch the 1 ms retry to a full scheduler quantum on macOS.
+        super::super::sleep_direct::sleep(1);
         result = begin();
         if !matches!(&result, Err(e) if e.code() == AUDCLNT_E_BUFFER_TOO_LARGE) {
             MAX_WAIT_US.fetch_max(start.elapsed().as_micros() as u64, Ordering::Relaxed);
-            return result;
+            let ok = result.is_ok();
+            return (result, ok);
         }
     }
     GAVE_UP.fetch_add(1, Ordering::Relaxed);
     MAX_WAIT_US.fetch_max(start.elapsed().as_micros() as u64, Ordering::Relaxed);
-    result
+    (result, false)
 }
 
 #[cfg(test)]
@@ -322,12 +389,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_try_success_does_not_mark_retried() {
+        let mut calls = 0;
+        let (res, retried) = retry_full(true, RETRY_FOR, || {
+            calls += 1;
+            Ok(())
+        });
+        res.unwrap();
+        assert!(!retried);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn transient_full_buffer_recovers() {
         let mut calls = 0;
-        retry_full(true, RETRY_FOR, || {
+        let (res, retried) = retry_full(true, RETRY_FOR, || {
             calls += 1;
             if calls == 1 { Err(AUDCLNT_E_BUFFER_TOO_LARGE.into()) } else { Ok(()) }
-        }).unwrap();
+        });
+        res.unwrap();
+        assert!(retried);
         assert_eq!(calls, 2);
     }
 
@@ -335,11 +416,13 @@ mod tests {
     fn full_buffer_respects_disabled_and_expired_limits() {
         for (enabled, budget) in [(false, RETRY_FOR), (true, Duration::ZERO)] {
             let mut calls = 0;
-            let error = retry_full(enabled, budget, || {
+            let (res, retried) = retry_full(enabled, budget, || {
                 calls += 1;
                 Err(AUDCLNT_E_BUFFER_TOO_LARGE.into())
-            }).unwrap_err();
+            });
+            let error = res.unwrap_err();
             assert_eq!(error.code(), AUDCLNT_E_BUFFER_TOO_LARGE);
+            assert!(!retried);
             assert_eq!(calls, 1);
         }
     }
@@ -347,11 +430,55 @@ mod tests {
     #[test]
     fn other_errors_are_returned_immediately() {
         let mut calls = 0;
-        let error = retry_full(true, RETRY_FOR, || {
+        let (res, retried) = retry_full(true, RETRY_FOR, || {
             calls += 1;
             Err(E_POINTER.into())
-        }).unwrap_err();
+        });
+        let error = res.unwrap_err();
         assert_eq!(error.code(), E_POINTER);
+        assert!(!retried);
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn retried_full_buffer_clears_stale_auto_reset_event() {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+
+        // SAFETY: create a local auto-reset event and wrap it in an OwnedHandle for cleanup.
+        let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!raw.is_null());
+        // SAFETY: `raw` is a newly created valid handle owned exclusively by this test.
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw) };
+
+        // Simulate Wine 12's timer firing SetEvent while retry_full sleeps on a full buffer.
+        let mut calls = 0;
+        let (res, retried) = retry_full(true, RETRY_FOR, || {
+            calls += 1;
+            if calls == 1 {
+                Err(AUDCLNT_E_BUFFER_TOO_LARGE.into())
+            } else {
+                // SAFETY: `owned` is live for the duration of this test.
+                unsafe { SetEvent(owned.as_raw_handle()) };
+                Ok(())
+            }
+        });
+        res.unwrap();
+        assert!(retried);
+        reset_stale_event(Some(&owned));
+        // SAFETY: poll the live event with zero timeout.
+        assert_eq!(unsafe { WaitForSingleObject(owned.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+
+        // When no retry occurred, the event is not cleared.
+        // SAFETY: signal and poll our live event.
+        unsafe { SetEvent(owned.as_raw_handle()) };
+        let (res2, retried2) = retry_full(true, RETRY_FOR, || Ok(()));
+        res2.unwrap();
+        assert!(!retried2);
+        if retried2 {
+            reset_stale_event(Some(&owned));
+        }
+        // SAFETY: poll the live event with zero timeout.
+        assert_eq!(unsafe { WaitForSingleObject(owned.as_raw_handle(), 0) }, WAIT_OBJECT_0);
     }
 }

@@ -59,8 +59,15 @@ fn visit_slice(data: &[u8], packed: bool, emit: &mut impl FnMut(Cow<'_, [u8]>) -
 }
 
 /// Streams shader containers from `path` without reading multi-gigabyte
-/// archives whole into memory. Stops as soon as `emit` returns `false`.
-pub(crate) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) -> io::Result<()> {
+/// archives whole into memory. Calls `on_total` with the estimated container
+/// count before emitting the first container so streaming progress reporters
+/// can display determinate progress while workers run. Stops as soon as `emit`
+/// returns `false`.
+pub(crate) fn visit_with_total(
+    path: &Path,
+    mut on_total: impl FnMut(usize),
+    mut emit: impl FnMut(Cow<'_, [u8]>) -> bool,
+) -> io::Result<()> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len > MAX_FILE {
@@ -71,13 +78,30 @@ pub(crate) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) ->
         let mut data = Vec::new();
         reserve(&mut data, len)?;
         file.take(len as u64).read_to_end(&mut data)?;
-        if sgd5::is_sgd5(&data) && !visit_slice(&data, true, &mut emit) {
+        let is_sgd5 = sgd5::is_sgd5(&data);
+        let packed_count = if is_sgd5 {
+            sgd5::records(&data).len()
+        } else {
+            0
+        };
+        let raw_count = memmem::find_iter(&data, b"DXBC")
+            .filter(|&at| Container::parse(&data[at..]).is_ok())
+            .count();
+        on_total(packed_count + raw_count);
+        if is_sgd5 && !visit_slice(&data, true, &mut emit) {
             return Ok(());
         }
         visit_slice(&data, false, &mut emit);
         return Ok(());
     }
-    scan(&mut file, len, emit)
+    scan(&mut file, len, on_total, emit)
+}
+
+/// Streams shader containers from `path` without reading multi-gigabyte
+/// archives whole into memory. Stops as soon as `emit` returns `false`.
+#[cfg(test)]
+pub(crate) fn visit(path: &Path, emit: impl FnMut(Cow<'_, [u8]>) -> bool) -> io::Result<()> {
+    visit_with_total(path, |_| {}, emit)
 }
 
 /// Windowed check for whether `path` starts with a shader pack or contains any
@@ -137,10 +161,13 @@ pub(crate) fn has_shader_or_pack(path: &Path) -> io::Result<bool> {
 fn scan(
     input: &mut (impl Read + Seek),
     mut len: usize,
+    mut on_total: impl FnMut(usize),
     mut emit: impl FnMut(Cow<'_, [u8]>) -> bool,
 ) -> io::Result<()> {
     let mut raw = Vec::new();
     let mut packed = Vec::new();
+    let mut raw_est = 0usize;
+    let mut packed_est = 0usize;
     let mut archive = false;
     let mut buf = Vec::new();
     reserve(&mut buf, len.min(BLOCK + BEFORE + AFTER))?;
@@ -173,6 +200,7 @@ fn scan(
                         && parts <= MAX_DXBC_PARTS
                         && parts <= (size - 32) / 4
                     {
+                        raw_est += 1;
                         cover(&mut raw, at..at + size);
                     }
                 }
@@ -181,11 +209,14 @@ fn scan(
         for (offset, size) in sgd5::record_headers(data) {
             let at = left + offset;
             if (start..until).contains(&at) && size <= len - at {
+                packed_est += 1;
                 cover(&mut packed, at - BEFORE..at + size);
             }
         }
         start = until;
     }
+
+    on_total(raw_est + if archive { packed_est } else { 0 });
 
     for (spans, is_packed) in [(&packed, true), (&raw, false)] {
         if is_packed && !archive {
@@ -218,10 +249,15 @@ mod tests {
 
     fn scan_all(input: &mut (impl Read + Seek), len: usize) -> Vec<Vec<u8>> {
         let mut got = Vec::new();
-        scan(input, len, |bytes| {
-            got.push(bytes.into_owned());
-            true
-        })
+        scan(
+            input,
+            len,
+            |_| {},
+            |bytes| {
+                got.push(bytes.into_owned());
+                true
+            },
+        )
         .unwrap();
         got
     }
@@ -305,5 +341,40 @@ mod tests {
             data[3 * BLOCK - 2] = 0;
             assert_eq!(compare(&data).len(), 2);
         }
+    }
+
+    #[test]
+    fn visit_with_total_reports_before_emit() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "winmac-discovery-total-{}-{nonce}",
+            std::process::id()
+        ));
+        for padding in [0, BLOCK] {
+            let mut data = raw(1, 32);
+            data.extend_from_slice(PACKED);
+            data.extend_from_slice(PACKED);
+            data.resize(data.len() + padding, 0);
+            data.extend_from_slice(b"SGD5");
+            std::fs::write(&path, &data)?;
+            let reported = std::cell::Cell::new(None);
+            let emitted = std::cell::Cell::new(0usize);
+            visit_with_total(
+                &path,
+                |est| {
+                    assert_eq!(emitted.get(), 0, "on_total must fire before first emit");
+                    reported.set(Some(est));
+                },
+                |_| {
+                    assert!(reported.get().is_some(), "on_total must fire before emit");
+                    emitted.set(emitted.get() + 1);
+                    true
+                },
+            )?;
+            std::fs::remove_file(&path)?;
+            assert_eq!(reported.get(), Some(3));
+            assert_eq!(emitted.get(), 3);
+        }
+        Ok(())
     }
 }

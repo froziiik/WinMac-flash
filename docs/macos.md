@@ -78,25 +78,27 @@ After the "Classic PC" profile of earlier GPL-3.0-or-later projects (see [NOTICE
 |---|---|
 | W A S D, G (held) | Move, walk |
 | Mouse | Camera (direct on supported builds) |
-| Left / right button, or Z for aim | Shoot / aim (RT / LT) |
+| Left / right button | Shoot / aim (RT / LT) |
 | 1 to 8 (top row or keypad) | Weapon wheel slot |
-| Tab (held) + mouse | Weapon wheel; middle click or Q turns its page |
+| Tab (held) + mouse | Weapon wheel; Q or Mouse5 turns its page |
 | Scroll wheel | Cycle weapons (d-pad left / right); while aiming, zoom the camera (up in, down out; letting go of aim ends it) |
 | Shift / Space / Ctrl | Sprint (L3) / jump (A) / crouch (B) |
-| F or E | Interact, enter or leave a vehicle (Y) |
-| Q or middle click | Cover (RB) |
+| F | Enter or leave a vehicle (Y) |
+| E | Interact (d-pad right) |
+| Q or Mouse5 | Cover (RB) |
 | B | Melee (X) |
-| R or Mouse5, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
+| R, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
+| O (held) | Half pressure on the triggers, for minigames that ask for a light trigger |
 | Alt (held) + mouse | Mouse as the right stick, for minigames |
-| N / X or Caps Lock | Look behind (R3) / focus (L3+R3) |
-| V, M, Esc or P | Hotwire, view, menu |
-| Arrows or T / U / O / Y | D-pad (up / down / left / right), including while driving |
+| C or middle click / X or Caps Lock | Look behind (R3) / focus (L3+R3) |
+| V (held), M, Esc or P | Hotwire: the sticks pushed together; move the mouse while holding V to turn the right stick, as R does (break-ins). View, menu |
+| Arrows | D-pad (up / down / left / right), including while driving |
 | Backspace | B in play, including phone and menu prompts |
 | `[` / `]` | Mouse look slower / faster (the F10 Controls page's speed; aim speed, zoom and more are there too) |
 
 With no weapon out, the left button also presses X to fight (F10's "Left click fights").
 
-**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
+**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), N horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
 
 Use **WASD** to drive while the arrows navigate the phone. Up opens the phone and Backspace goes back. The optional `drive_gas`, `drive_brake`, `drive_left` and `drive_right` bindings add extra driving keys and default to `none`.
 
@@ -104,9 +106,9 @@ Use **WASD** to drive while the arrows navigate the phone. Up opens the phone an
 
 **Map:** drag with the left button to pan, scroll to zoom, left click to select and right click to place a waypoint.
 
-In **WinMac.app → Controls → View and edit…**, filter by action or button. Enter comma-separated keys such as `F, E`, use `NONE` to unbind, or click the reset arrow for one row. The PC layout uses these bindings. Save and restart the game. F10’s Keys page lists the defaults.
+In **WinMac.app → Controls → View and edit…**, filter by action or button. Enter comma-separated keys such as `F, E`, use `NONE` to unbind, or click the reset arrow for one row. The PC layout uses these bindings. Save and restart the game. In the game, F10’s Keys page changes them too: pick an action, press Enter, then the new key or mouse button (Esc cancels, Backspace restores the default, Delete unbinds). A change works as soon as the menu closes; the on-screen button prompts show it from the next start. Keys set this way show as "yours", and later default changes leave them alone.
 
-The editor uses `target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/data/controls.ini` by default. Set `WINMAC_CONTROLS_FILE` to override the file. The editor labels actions for the Default scheme. In the file, `sprint` sends A (jump), `jump` sends X (melee), `crouch` sends L3 (sprint) and `reload` sends B (crouch).
+The editor uses `controls.ini` in the saves folder (`~/Library/Application Support/WinMac/Saves` unless moved under **System → Saves**), which Rosetta 2 and Native ARM64 Wine share. Set `WINMAC_CONTROLS_FILE` to override the file. The editor labels actions for the Default scheme. In the file, `sprint` sends A (jump), `jump` sends X (melee), `crouch` sends L3 (sprint) and `reload` sends B (crouch).
 
 The bindings and options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`, `scroll_zoom`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map require a supported game build.
 

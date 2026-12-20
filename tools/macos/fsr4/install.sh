@@ -35,9 +35,21 @@ else
     root=$own
 fi
 cc="${WINDOWS_CC:-$(brew --prefix 2>/dev/null)/bin/x86_64-w64-mingw32-gcc}"
+arm64_cc="${WINMAC_METAL_CC:-}"
+if [ -z "$arm64_cc" ]; then
+    for cand in \
+        "${WINMAC_LLVM_MINGW:-}/bin/arm64ec-w64-mingw32-clang" \
+        "$repo/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" \
+        "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"; do
+        [ -x "$cand" ] && { arm64_cc="$cand"; break; }
+    done
+fi
 
 xcrun -f metal >/dev/null 2>&1 || { echo "fsr4: Xcode's Metal toolchain is missing: xcodebuild -downloadComponent MetalToolchain" >&2; exit 1; }
-[ -x "$cc" ] || { echo "fsr4: no Windows compiler at $cc: run ./setup.sh first (or set WINDOWS_CC)" >&2; exit 1; }
+if [ ! -x "$cc" ] && [ ! -x "$arm64_cc" ]; then
+    echo "fsr4: no Windows compiler at $cc: run ./setup.sh or tools/macos/setup-arm64.sh first (or set WINDOWS_CC)" >&2
+    exit 1
+fi
 if pgrep -f 'winmac[.]exe run' >/dev/null; then echo "fsr4: quit the game first" >&2; exit 1; fi
 
 case "$root" in /*) ;; *) echo "fsr4: WINMAC_FSR4_ROOT must be an absolute path" >&2; exit 1;; esac
@@ -101,8 +113,10 @@ fi
 
 cd "$repo"
 passed=0
+smoke_arch=x86_64
+if [ ! -x "$cc" ] && [ -x "$arm64_cc" ]; then smoke_arch=arm64; fi
 for mode in $modes; do
-    if WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$repo/target/fsr4-smoke.log"; then
+    if WINMAC_BRIDGE_ARCH="$smoke_arch" WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$repo/target/fsr4-smoke.log"; then
         echo "fsr4: $mode runs on this GPU"
         passed=$((passed + 1))
     else
@@ -115,9 +129,15 @@ if [ "$passed" = 0 ]; then
     echo "fsr4: no model passed its check on this Mac, so FSR 4 is not set up; MetalFX temporal upscales as before" >&2
     exit 1
 fi
-WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-fsr4" "$cc"
-# The bridge reads this folder at run time: the launchers and the updater take it from here.
-printf '%s\n' "$root" > "$repo/target/metal-fsr4/fsr4-root"
+if [ -x "$cc" ]; then
+    WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-fsr4" "$cc"
+    # The bridge reads this folder at run time: the launchers and the updater take it from here.
+    printf '%s\n' "$root" > "$repo/target/metal-fsr4/fsr4-root"
+fi
+if [ -x "$arm64_cc" ] && { [ -d "$repo/target/metal-arm64" ] || [ -x "$repo/target/wine-arm64/bin/wine" ] || [ -x "$HOME/Library/Caches/winmac-macos-arm64/target/wine-arm64/bin/wine" ]; }; then
+    WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-arm64-fsr4" "$arm64_cc"
+    printf '%s\n' "$root" > "$repo/target/metal-arm64-fsr4/fsr4-root"
+fi
 case " $modes " in *" lite-rg "*) ;; *) echo "fsr4: this is the port's v3.2 release, without the reduced-grid modes (lite-rg, full-rg) of v4.7" ;; esac
 # A copy from before stays where it is: the other folder may be the port's own app's.
 old="$HOME/Library/Application Support/WinMac/fsr4-native-macos-v3.2"

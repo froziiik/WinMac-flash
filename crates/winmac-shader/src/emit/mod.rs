@@ -1058,6 +1058,14 @@ pub struct Options {
     /// denormal flushes or `-0`/`+0` sign ordering (`WINMAC_FAST_MINMAX=1`).
     /// Off by default; the shader cache keys on it. Mac.
     pub fast_minmax: bool,
+    /// Lower `v_mul_legacy_f32`, `v_mad_legacy_f32`, and `v_mac_legacy_f32`
+    /// directly to plain `fmul`/`FMad` without the D3D9 zero-exponent guard
+    /// (`WINMAC_FAST_LEGACY_MUL=1`). Off by default; the shader cache keys on it. Mac.
+    pub fast_legacy_mul: bool,
+    /// Emit LLVM 3.7 fast-math flags (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`)
+    /// on floating-point DXIL binary ops (`WINMAC_DXIL_FAST_MATH=1`). Off by default;
+    /// the shader cache keys on it. Mac.
+    pub dxil_fast_math: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1760,6 +1768,8 @@ fn emit_form_with(
             exec_half_ballot: options.halves_exec_ballot,
             fast_flush: options.fast_flush,
             fast_minmax: options.fast_minmax,
+            fast_legacy_mul: options.fast_legacy_mul,
+            dxil_fast_math: options.dxil_fast_math,
             reflection_limit: options.reflection_limit,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,

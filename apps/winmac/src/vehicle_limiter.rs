@@ -4,6 +4,8 @@
 //! road target, pedal calculation and re-arm timer. WinMac additionally
 //! requires a foreground DualSense accelerating in the same vehicle.
 
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Gate {
@@ -44,10 +46,15 @@ fn gas(accel: f32, requested: f32, bounded: bool) -> f32 {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) use title::install;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+pub(super) unsafe fn install(_image: &winmac_loader::LoadedImage, _trace: bool) -> anyhow::Result<()> {
+    anyhow::bail!("vehicle speed limiter requires x86_64 guest thunks")
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod title {
     use super::{Gate, decide, gas};
     use std::sync::{

@@ -2,6 +2,8 @@
 // out of tools/macos/metal-bridge.sh to keep that file under the repository's 512 KiB limit.
 // Included once, at the same place, inside the bridge source.
 
+#include <notify.h>
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -48,6 +50,9 @@ static NTSTATUS make_layer(void *p)
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
                 NSView *metal = (__bridge NSView *)metal_view;
                 if ([metal isKindOfClass:[NSView class]]) install_left_title(metal.window);
+#if defined(__aarch64__)
+                sync_arm64_metal_view(metal_view);
+#endif
                 install_mouse_monitor_main();
             });
         }
@@ -64,7 +69,8 @@ static NTSTATUS make_layer(void *p)
 // an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline, imgui_pipeline;
 // The counter's rows: 0 the frame rate and time,
-// 1 the Mac's CPU and the program's memory, 2 and 3 the pipeline queue while pipelines are being made, with a bar under
+// 1 the Mac's CPU, the program's memory, and thermal pressure (HEAT 0-4, adapted from earlier GPL-3.0-or-later
+// projects, see NOTICE), 2 and 3 the pipeline queue while pipelines are being made, with a bar under
 // them. 32 glyphs a row; a glyph's top bit marks it dim (labels, units), the next one marks it on a chip of its own
 // (WinMac's: frame generation making frames).
 struct fps_hud_uniform {
@@ -174,7 +180,7 @@ static NSString *const PRESENT_SOURCE = @
     "    float bar_frac, bar_w;\n"
     "    uchar chars[128];\n"
     "};\n"
-    "constant uchar kHudGlyphs[44][7] = {\n"
+    "constant uchar kHudGlyphs[45][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -219,6 +225,7 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x06,0x09,0x08,0x1C,0x08,0x08,0x08},\n" // 41: f
     "    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00},\n" // 42: :
     "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 43: E
+    "    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 44: H
     "};\n"
     // The glyph cell at `gp` (glyph pixels from the text's corner): its row (10 glyph pixels apart), its index in the
     // row and its raw code, with `ry` the cell's line (-1 to 8: a chip reaches a pixel above and below the glyph).
@@ -238,7 +245,7 @@ static NSString *const PRESENT_SOURCE = @
     "static inline bool hud_lit(int2 gp, int ry, uchar raw) {\n"
     "    uint gx = uint(gp.x) % 6u;\n"
     "    uchar g = raw & 0x3Fu;\n"
-    "    if (ry < 0 || ry >= 7 || gx >= 5u || g >= 44u) return false;\n"
+    "    if (ry < 0 || ry >= 7 || gx >= 5u || g >= 45u) return false;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
     "}\n"
     "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
@@ -359,6 +366,7 @@ static uint8_t hud_char_code(char ch)
     case 'f': return 41;
     case ':': return 42;
     case 'E': return 43;
+    case 'H': return 44;
     default:  return 11;
     }
 }
@@ -386,6 +394,33 @@ static void fit_fps_hud(struct fps_hud_uniform *hud, float width, float height, 
     hud->inv_target[1] = fmaxf(minimum, 0.5f * sy) / view_h;
 }
 
+// macOS thermal pressure level (0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping;
+// from heavy on macOS lowers GPU clocks). Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+static const char *hud_thermal_name(int level)
+{
+    switch (level) {
+    case 0: return "nominal";
+    case 1: return "moderate";
+    case 2: return "heavy";
+    case 3: return "trapping";
+    case 4: return "sleeping";
+    default: return "unknown";
+    }
+}
+
+static int hud_read_thermal_level(void)
+{
+    static int thermal_token = -1;
+    if (thermal_token == -1) {
+        if (notify_register_check("com.apple.system.thermalpressurelevel", &thermal_token) != NOTIFY_STATUS_OK)
+            thermal_token = -2;
+    }
+    uint64_t level = 0;
+    if (thermal_token >= 0 && notify_get_state(thermal_token, &level) == NOTIFY_STATUS_OK)
+        return (int)level;
+    return (int)[NSProcessInfo processInfo].thermalState;
+}
+
 // The counter of a real frame. `fg_armed`: frame generation is on and this Mac has it (whether or not it made frames).
 static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
 {
@@ -394,6 +429,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     static double disp_fps = -1.0, disp_ms = -1.0, disp_shown = -1.0;
     static u64 last_update = 0;
     static double disp_cpu = -1.0, disp_ram_gb = -1.0;
+    static int disp_thermal = -1;
     static u64 last_sys_update = 0;
     static int have_cpu = 0;
     static u64 prev_active = 0, prev_total = 0;
@@ -452,6 +488,11 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
             u64 bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
             disp_ram_gb = (double)bytes / 1073741824.0;
         }
+        int thermal = hud_read_thermal_level();
+        if (thermal >= 0 && thermal != disp_thermal) {
+            fprintf(stderr, "winmac_metal: thermal pressure level %d (%s)\n", thermal, hud_thermal_name(thermal));
+        }
+        disp_thermal = thermal;
     }
 
     // Rows are text with '\x01' switching dim (labels, units) on and off and '\x02' frame generation's chip.
@@ -481,7 +522,12 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     if (disp_cpu >= 0.0) snprintf(cpu, sizeof(cpu), "%3.0f%%", disp_cpu); else snprintf(cpu, sizeof(cpu), " --%%");
     if (disp_ram_gb >= 0.0) snprintf(ram, sizeof(ram), "%4.1fG", disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb);
     else snprintf(ram, sizeof(ram), "--.-G");
-    snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s", cpu, ram);
+    if (disp_thermal >= 0) {
+        int t = disp_thermal > 9 ? 9 : disp_thermal;
+        snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s\x01 | HEAT\x01 %d", cpu, ram, t);
+    } else {
+        snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s", cpu, ram);
+    }
 
     // The pipeline queue: a session runs from the first queued pipeline until the queue has been empty for 3 s. Its rows
     // are shown while pipelines are queued and 0.75 s after (so a queue emptied and filled again does not blink). ETA

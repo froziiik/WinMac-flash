@@ -130,9 +130,15 @@ fn report(seconds: f64) {
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack only
 /// here, before any frame of ours.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "system" fn Sleep(_ms: u32) {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "system" fn Sleep(ms: u32) {
+    sleep_from(ms, 0);
 }
 
 extern "system" fn sleep_from(ms: u32, caller: usize) {
@@ -140,9 +146,15 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     counted(0, caller, ms, || super::sleep_direct::sleep(ms));
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "system" fn WaitForSingleObject(_handle: isize, _ms: u32) -> u32 {
     core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym wait_one_from)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "system" fn WaitForSingleObject(handle: isize, ms: u32) -> u32 {
+    wait_one_from(handle, ms, 0)
 }
 
 extern "system" fn wait_one_from(handle: isize, ms: u32, caller: usize) -> u32 {
@@ -150,9 +162,15 @@ extern "system" fn wait_one_from(handle: isize, ms: u32, caller: usize) -> u32 {
     counted(1, caller, ms, || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(handle as _, ms) })
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "system" fn WaitForSingleObjectEx(_handle: isize, _ms: u32, _alertable: i32) -> u32 {
     core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym wait_one_ex_from)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "system" fn WaitForSingleObjectEx(handle: isize, ms: u32, alertable: i32) -> u32 {
+    wait_one_ex_from(handle, ms, alertable, 0)
 }
 
 extern "system" fn wait_one_ex_from(handle: isize, ms: u32, alertable: i32, caller: usize) -> u32 {
@@ -163,6 +181,7 @@ extern "system" fn wait_one_ex_from(handle: isize, ms: u32, alertable: i32, call
 /// Four arguments in registers: the place goes on the stack as a fifth, in a
 /// frame of this function's own (no unwind data: a stack walk from inside the
 /// wait ends here).
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "system" fn WaitForMultipleObjects(_count: u32, _handles: *const isize, _all: i32, _ms: u32) -> u32 {
     core::arch::naked_asm!(
@@ -176,14 +195,25 @@ extern "system" fn WaitForMultipleObjects(_count: u32, _handles: *const isize, _
     )
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+extern "system" fn WaitForMultipleObjects(count: u32, handles: *const isize, all: i32, ms: u32) -> u32 {
+    wait_many_from(count, handles, all, ms, 0)
+}
+
 extern "system" fn wait_many_from(count: u32, handles: *const isize, all: i32, ms: u32, caller: usize) -> u32 {
     // SAFETY: the title's call, passed on.
     counted(3, caller, ms, || unsafe { windows_sys::Win32::System::Threading::WaitForMultipleObjects(count, handles.cast(), all, ms) })
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "system" fn SleepConditionVariableCS(_variable: *mut core::ffi::c_void, _section: *mut core::ffi::c_void, _ms: u32) -> i32 {
     core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym sleep_condition_from)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "system" fn SleepConditionVariableCS(variable: *mut core::ffi::c_void, section: *mut core::ffi::c_void, ms: u32) -> i32 {
+    sleep_condition_from(variable, section, ms, 0)
 }
 
 extern "system" fn sleep_condition_from(variable: *mut core::ffi::c_void, section: *mut core::ffi::c_void, ms: u32, caller: usize) -> i32 {

@@ -373,6 +373,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         pipeline::save_pipeline_cache();
         let [hits, added, failed, saved] = pipeline::finish_metal_prebuild()
             .ok_or_else(|| anyhow::anyhow!("Metal prebuild did not create a device"))?;
+        let shards_loaded = pipeline::metal_archive_shards_loaded();
         let done = resolved.into_inner() + listed;
         let total = if recent { todo.len() + listed } else { jobs.len() };
         let skipped_n = total.saturating_sub(done);
@@ -391,7 +392,10 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         for (why, n) in lock(&skipped).iter() {
             println!("  {n:>7}  skipped: {why}");
         }
-        anyhow::ensure!(saved == 1 && (hits + added > 0 || listed > 0), "no usable Metal archive persisted");
+        anyhow::ensure!(
+            metal_archive_usable(saved, hits, added, failed, listed, shards_loaded),
+            "no usable Metal archive persisted"
+        );
         return Ok(());
     }
     pipeline::save_pipeline_cache();
@@ -464,6 +468,25 @@ fn program_ids(bytes: &[u8]) -> Vec<(ProgramId, HwStage)> {
         .unwrap_or_default()
 }
 
+/// Whether the Metal pipeline archive is usable after a prebuild pass.
+///
+/// Succeeds when this pass persisted or hit an archive (`saved == 1` with at
+/// least one resolved or pre-listed pipeline), or when pre-cached pipelines
+/// already exist in loaded archive shards (`listed > 0 && shards_loaded > 0`)
+/// with zero archive write failures even if the few remaining uncached jobs
+/// produced no new shard writes.
+fn metal_archive_usable(
+    saved: u64,
+    hits: u64,
+    added: u64,
+    failed: u64,
+    listed: usize,
+    shards_loaded: u64,
+) -> bool {
+    (saved == 1 && (hits + added > 0 || listed > 0))
+        || (listed > 0 && shards_loaded > 0 && failed == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +507,22 @@ mod tests {
             assert_eq!(index.get(program, None, &[HwStage::Ps]), Some(pixel));
             assert_eq!(index.get(program, Some(9), &[HwStage::Cs]), None);
         }
+    }
+
+    #[test]
+    fn metal_archive_usability_accepts_loaded_warm_cache_without_new_writes() {
+        // Cold first build and incremental archive reuse.
+        assert!(metal_archive_usable(1, 0, 10, 0, 0, 0));
+        assert!(metal_archive_usable(1, 5, 0, 0, 0, 2));
+        // Warm cache already loaded with zero write failures, only failing XPC leftovers remained.
+        assert!(metal_archive_usable(0, 0, 0, 0, 28126, 175));
+        // Real write failures still fail.
+        assert!(!metal_archive_usable(0, 0, 0, 1, 28126, 175));
+        // Missing/unloaded archive shards still fail even if a stale prebuilt list exists.
+        assert!(!metal_archive_usable(0, 0, 0, 0, 28126, 0));
+        // Cold run with nothing resolved or cached still fails.
+        assert!(!metal_archive_usable(0, 0, 0, 0, 0, 0));
+        // Loaded shards alone without any resolved or listed pipelines still fails.
+        assert!(!metal_archive_usable(0, 0, 0, 0, 0, 175));
     }
 }

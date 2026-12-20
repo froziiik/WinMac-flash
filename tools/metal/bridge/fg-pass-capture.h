@@ -322,6 +322,18 @@ static int fg_pass_capture_m3(id<MTLTexture> color)
     [ce setBytes:&sa length:sizeof(sa) atIndex:0];
     [ce dispatchThreadgroups:MTLSizeMake((w + 15) / 16, (h + 15) / 16, 1)
        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    if (fg_project_enabled && !fg_project_failed && fg_risk_pso) {
+        [ce memoryBarrierWithScope:MTLBarrierScopeTextures];
+        id<MTLBuffer> result = fg_motion_risk(ce, snap_m, sa.mv_sx, sa.mv_sy);
+        if (result) {
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                fg_motion_result(done.status != MTLCommandBufferStatusCompleted ||
+                                 *(const uint32_t *)result.contents != 0);
+            }];
+        } else {
+            fg_motion_result(YES);
+        }
+    }
     [ce updateFence:fence];
     [ce endEncoding];
     [cb commit];

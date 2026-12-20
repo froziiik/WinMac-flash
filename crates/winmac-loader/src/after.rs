@@ -11,15 +11,21 @@
 //! of the thread's stack is wrong above it: the address it returns to is
 //! no function's.
 
+#[cfg(target_arch = "x86_64")]
 use std::cell::RefCell;
+#[cfg(target_arch = "x86_64")]
 use std::sync::Mutex;
 
+#[cfg(target_arch = "x86_64")]
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
 
-use crate::detour::{DetourError, call_site};
+#[cfg(target_arch = "x86_64")]
+use crate::detour::call_site;
+use crate::detour::DetourError;
 
 /// A site: the function its call named, and what runs after it (with the
 /// call's rcx and the site's cookie).
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 struct Site {
     callee: usize,
@@ -27,18 +33,22 @@ struct Site {
     cookie: usize,
 }
 
+#[cfg(target_arch = "x86_64")]
 static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
 
+#[cfg(target_arch = "x86_64")]
 thread_local! {
     /// The calls under way on this thread: site, return address, rcx.
     static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
     SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" fn leave() -> usize {
     let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
     let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
@@ -46,10 +56,12 @@ extern "C" fn leave() -> usize {
     back
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn winmac_after_thunk();
 }
 
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     "
     .globl winmac_after_thunk
@@ -105,6 +117,7 @@ winmac_after_thunk:
 /// `target` is a call instruction of mapped title code with the bytes
 /// `old`; the function it names returns to its caller (no jump out past
 /// it, no exception through it); no title code runs yet.
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
@@ -132,4 +145,9 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
         call_site(target, old, stub)
     }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn call_after(target: usize, _old: &[u8; 5], _after: fn(usize, usize), _cookie: usize) -> Result<(), DetourError> {
+    Err(DetourError::NoRoom(target))
 }

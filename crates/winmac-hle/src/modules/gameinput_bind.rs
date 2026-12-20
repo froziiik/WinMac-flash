@@ -209,6 +209,138 @@ impl Bindings {
     }
 }
 
+/// Set when the settings menu rewrote the file: the input poll reloads it at its next gameplay poll, without
+/// waiting for the watcher.
+pub(super) static REWRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The keyboard and mouse actions (not the pad mapping), in the defaults' order, with their default keys.
+pub(super) fn actions() -> impl Iterator<Item = (&'static str, &'static str)> {
+    DEFAULTS
+        .lines()
+        .filter_map(|line| line.split_once(" = "))
+        .filter(|(name, _)| !name.starts_with("pad_"))
+}
+
+/// A virtual key's name in the file; either side's Shift, Ctrl and Alt are the plain name.
+pub(super) fn key_name(vk: u8) -> Option<&'static str> {
+    const LETTERS: [&str; 36] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L",
+        "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ];
+    const NUMS: [&str; 10] = ["NUM0", "NUM1", "NUM2", "NUM3", "NUM4", "NUM5", "NUM6", "NUM7", "NUM8", "NUM9"];
+    const FS: [&str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
+    Some(match vk {
+        b'0'..=b'9' => LETTERS[usize::from(vk - b'0')],
+        b'A'..=b'Z' => LETTERS[usize::from(vk - b'A') + 10],
+        0x60..=0x69 => NUMS[usize::from(vk - 0x60)],
+        0x70..=0x7B => FS[usize::from(vk - 0x70)],
+        0x01 => "MOUSE1",
+        0x02 => "MOUSE2",
+        0x04 => "MOUSE3",
+        0x05 => "MOUSE4",
+        0x06 => "MOUSE5",
+        0x08 => "BACKSPACE",
+        0x09 => "TAB",
+        0x0D => "ENTER",
+        0x10 | 0xA0 | 0xA1 => "SHIFT",
+        0x11 | 0xA2 | 0xA3 => "CTRL",
+        0x12 | 0xA4 | 0xA5 => "ALT",
+        0x14 => "CAPSLOCK",
+        0x1B => "ESC",
+        0x20 => "SPACE",
+        0x21 => "PAGEUP",
+        0x22 => "PAGEDOWN",
+        0x23 => "END",
+        0x24 => "HOME",
+        0x25 => "LEFT",
+        0x26 => "UP",
+        0x27 => "RIGHT",
+        0x28 => "DOWN",
+        0x2D => "INSERT",
+        0x2E => "DELETE",
+        0x6A => "NUMMULTIPLY",
+        0x6B => "NUMADD",
+        0x6D => "NUMSUBTRACT",
+        0x6E => "NUMDECIMAL",
+        0x6F => "NUMDIVIDE",
+        _ => return None,
+    })
+}
+
+/// The name of the action an uncommented line binds, lower case.
+fn line_action(line: &str) -> Option<String> {
+    let line = line.split(';').next().unwrap_or_default();
+    let (name, _) = line.split_once('=')?;
+    Some(name.trim().to_ascii_lowercase())
+}
+
+/// Each action's keys as the file has them over the defaults (as written, upper case), and whether the file's
+/// own line sets them.
+pub(super) fn key_texts(text: &str) -> Vec<(&'static str, String, bool)> {
+    actions()
+        .map(|(action, default)| {
+            let own = text
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .filter(|line| line_action(line).as_deref() == Some(action))
+                .filter_map(|line| line.split(';').next()?.split_once('=').map(|(_, v)| v.trim().to_ascii_uppercase()))
+                .filter(|v| !codes(v).is_empty() || v.eq_ignore_ascii_case("none"))
+                .last();
+            match own {
+                Some(keys) if !same(&keys, default) => (action, keys, true),
+                _ => (action, default.to_ascii_uppercase(), false),
+            }
+        })
+        .collect()
+}
+
+/// Two key lists that bind the same keys, in the same order.
+fn same(a: &str, b: &str) -> bool {
+    let list = |s: &str| s.split(',').map(|k| k.trim().to_ascii_uppercase()).collect::<Vec<_>>();
+    list(a) == list(b)
+}
+
+/// `text` with `action` bound to `keys`: its last line replaced (earlier ones commented out), or a line added. With
+/// `None` or the default's keys, every line of it is commented out, so the default (now and in later releases) holds.
+pub(super) fn rewrite(text: &str, action: &str, keys: Option<&str>) -> String {
+    let default = actions().find(|(name, _)| *name == action).map(|(_, keys)| keys);
+    let keys = keys.filter(|k| default.is_none_or(|d| !same(k, d)));
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.split(newline).map(str::to_owned).collect();
+    let own: Vec<usize> = (0..lines.len()).filter(|&i| line_action(&lines[i]).as_deref() == Some(action)).collect();
+    for &i in &own {
+        lines[i] = format!("; {}", lines[i]);
+    }
+    if let Some(keys) = keys {
+        let line = format!("{action} = {}", keys.trim().to_ascii_uppercase());
+        match own.last() {
+            Some(&i) => lines[i] = line,
+            None => {
+                let at = if lines.last().is_some_and(String::is_empty) { lines.len() - 1 } else { lines.len() };
+                lines.insert(at, line);
+            }
+        }
+    }
+    lines.join(newline)
+}
+
+/// Binds `action` to `keys` in the file (`None`: back to the default) and has the input poll reload it.
+pub(super) fn set_keys(action: &str, keys: Option<&str>) -> std::io::Result<()> {
+    let path = path().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Bindings::template(),
+        Err(e) => return Err(e),
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, rewrite(&text, action, keys))?;
+    REWRITTEN.store(true, std::sync::atomic::Ordering::Release);
+    tracing::info!(action, ?keys, path = %path.display(), "controls: set from the settings menu");
+    Ok(())
+}
+
 /// Resolves the `controls.ini` path, if available.
 pub(super) fn path() -> Option<std::path::PathBuf> {
     std::env::var_os("WINMAC_CONTROLS_FILE")
@@ -296,4 +428,24 @@ fn controller_mapping_is_simultaneous_and_independent_of_keys() {
     assert_eq!(map.remap(B | RIGHT_STICK), A | RIGHT_STICK);
     assert!(map.held("move_up", b"I"));
     assert_eq!(Bindings::default().remap(0x3fff), 0x3fff);
+}
+
+#[test]
+fn the_menu_rewrites_one_action_and_keeps_the_rest() {
+    let file = "; WinMac controls\r\nsensitivity = 2\r\njump = X ; mine\r\n; cover = Q, MOUSE5\r\n";
+    let set = rewrite(file, "cover", Some("mouse5"));
+    assert_eq!(set, "; WinMac controls\r\nsensitivity = 2\r\njump = X ; mine\r\n; cover = Q, MOUSE5\r\ncover = MOUSE5\r\n");
+    let reset = rewrite(&set, "jump", None);
+    assert!(reset.contains("; jump = X ; mine") && reset.contains("sensitivity = 2"));
+    // The default's own keys are a default, not a binding of the player's.
+    assert_eq!(rewrite(&reset, "cover", Some("Q, MOUSE5")), reset.replace("\r\ncover = MOUSE5", "\r\n; cover = MOUSE5"));
+    let texts = key_texts(&set);
+    assert!(texts.contains(&("jump", "X".into(), true)) && texts.contains(&("cover", "MOUSE5".into(), true)));
+    assert!(key_texts("").iter().all(|(_, _, own)| !own));
+    let parsed = Bindings::parse(&set);
+    assert_eq!(parsed.keys("cover"), [0x06]);
+    for vk in [b'A', b'7', 0x20, 0x06, 0xA0, 0x61, 0x70] {
+        let name = key_name(vk).unwrap();
+        assert!(codes(name).contains(&vk) || (vk == 0xA0 && codes(name).contains(&0xA1)), "{name}");
+    }
 }

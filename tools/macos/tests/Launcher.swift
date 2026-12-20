@@ -701,6 +701,113 @@ struct LauncherTests {
         """.write(to: scripts.appendingPathComponent("fsr4/install.sh"), atomically: true, encoding: .utf8)
         let fsrInstall = try run(Settings.fsrProcess(root: repo))
         precondition(fsrInstall == "\(scripts.path)/fsr4/install.sh\nunset\n", fsrInstall)
+        // Optional Native ARM64 Wine runtime (macOS 27+): hidden and ignored on older macOS,
+        // Rosetta 2 stays the default on macOS 27+, and selecting CrossArch or FEX translates
+        // into WINMAC_WINE_ARM64 + WINMAC_ARM64_TRANSLATOR while preserving FSR 4 support.
+        settings = Settings(exe: exe.path, folder: temp.path)
+        Settings.arm64Supported = false
+        settings.values[wineRuntime.id] = "arm64-crossarch"
+        precondition(!settings.active.contains { $0.id == wineRuntime.id })
+        precondition(!settings.wineArm64 && settings.arm64Translator == nil)
+        precondition(settings.environment["WINMAC_WINE_ARM64"] == nil)
+        precondition(settings.environment[wineRuntime.id] == nil)
+
+        Settings.arm64Supported = true
+        Settings.fsrNative = true
+        precondition(settings.active.contains { $0.id == wineRuntime.id })
+        precondition(settings.wineArm64 && settings.arm64Translator == "crossarch")
+        precondition(settings.environment["WINMAC_WINE_ARM64"] == "1")
+        precondition(settings.environment["WINMAC_ARM64_TRANSLATOR"] == "crossarch")
+        precondition(settings.environment[wineRuntime.id] == nil)
+        precondition(settings.environment["WINMAC_FSR4"] == "412" && settings.environment["WINMAC_FSR4_MODE"] == "lite")
+        precondition(settings.environment[upscaler.id] == "temporal")
+        precondition(settings.upscalerDefault(fsrInstalled: true) == "FSR 4 Lite (default)")
+
+        settings.values[wineRuntime.id] = "arm64-fex"
+        precondition(settings.arm64Translator == "fex")
+        precondition(settings.environment["WINMAC_WINE_ARM64"] == "1")
+        precondition(settings.environment["WINMAC_ARM64_TRANSLATOR"] == "fex")
+
+        settings.values[wineRuntime.id] = nil
+        precondition(!settings.wineArm64 && settings.environment["WINMAC_WINE_ARM64"] == nil)
+        precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: false, crossArch: false).hasSuffix("(not installed)"))
+        precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: false).hasSuffix("(not installed)"))
+        precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: true) == "Native ARM64 (CrossArch)")
+        precondition(settings.runtimeLabel("arm64-fex", "Native ARM64 (FEX)", arm64Installed: true, crossArch: false) == "Native ARM64 (FEX)")
+        precondition(settings.runtimeHint(arm64Installed: false, crossArch: false).contains("System → Native ARM64 Wine"))
+        precondition(settings.runtimeHint(arm64Installed: true, crossArch: false).contains("FEX-darwin"))
+        precondition(settings.runtimeHint(arm64Installed: true, crossArch: true).contains("CrossArchitecture.framework"))
+
+        // Detection of installed ARM64 Wine, CrossArchitecture.framework, stale bridge, and setup process env.
+        let arm64Cache = temp.appendingPathComponent("arm64-cache")
+        let fakeMsc = temp.appendingPathComponent("libmetalirconverter.dylib")
+        precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        try Data().write(to: fakeMsc)
+        let arm64Wine = arm64Cache.appendingPathComponent("target/wine-arm64")
+        for exeRel in ["bin/wine", "lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"] {
+            let f = arm64Wine.appendingPathComponent(exeRel)
+            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "#!/bin/sh\n".write(to: f, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.path)
+        }
+        precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
+            let f = repo.appendingPathComponent("target/metal-arm64/" + part)
+            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: f)
+        }
+        precondition(Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        precondition(!Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
+        try fm.createDirectory(at: arm64Wine.appendingPathComponent("lib/external/CrossArchitecture.framework"), withIntermediateDirectories: true)
+        for part in ["lib/wine/aarch64-unix/libcrossarchitecture.so", "lib/wine/aarch64-windows/libcrossarchitecture.dll"] {
+            let f = arm64Wine.appendingPathComponent(part)
+            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: f)
+        }
+        precondition(Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
+        let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
+        try Data().write(to: bridgeSource)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
+        precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        try fm.removeItem(at: bridgeSource)
+
+        // Native ARM64 FSR 4 bridge detection (target/metal-arm64-fsr4).
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
+            let f = repo.appendingPathComponent("target/metal-arm64-fsr4/" + part)
+            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: f)
+        }
+        precondition(Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        try Data().write(to: bridgeSource)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        try fm.removeItem(at: bridgeSource)
+
+        let arm64Setup = scripts.appendingPathComponent("setup-arm64.sh")
+        try """
+        [[ -f ./setup.sh ]] || exit 1
+        printf '%s\\n' "${GPTK_DMG-unset}" "${WINE_SIGNED_LOADER-unset}" "${WINE_PROVISIONING_PROFILE-unset}"
+        """.write(to: arm64Setup, atomically: true, encoding: .utf8)
+        let fakeLoader = temp.appendingPathComponent("wine.app")
+        let fakeProf = temp.appendingPathComponent("test.provisionprofile")
+        let arm64Run = try run(Settings.arm64SetupProcess(root: repo, dmg: image, signedLoader: fakeLoader, profile: fakeProf))
+        precondition(arm64Run == "\(image.path)\n\(fakeLoader.path)\n\(fakeProf.path)\n", arm64Run)
+
+        let checkScript = scripts.appendingPathComponent("build-wine-arm64.sh")
+        try """
+        if [[ "${1:-}" == "--check-loader" && "$(basename "${2:-}")" == "good-wine.app" ]]; then
+            echo "valid signed ARM64 wine.app loader: $2"
+            exit 0
+        fi
+        echo "wine.app was linked against macOS SDK 12.0 (< 13.0): ${2:-}" >&2
+        exit 1
+        """.write(to: checkScript, atomically: true, encoding: .utf8)
+        let goodLoader = temp.appendingPathComponent("good-wine.app")
+        let badLoader = temp.appendingPathComponent("bad-wine.app")
+        precondition(Settings.arm64LoaderProblem(root: repo, loader: goodLoader) == nil)
+        let badProblem = Settings.arm64LoaderProblem(root: repo, loader: badLoader)
+        precondition(badProblem?.contains("macOS SDK 12.0 (< 13.0)") == true, badProblem ?? "nil")
         print("Launcher tests passed with \(given.count) replacements of a folder given")
     }
 }

@@ -1,4 +1,5 @@
 //! A title function run again for threads the title was not built for.
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports, unused_macros))]
 //!
 //! The title keeps a copy of its render state per recording thread ("slot")
 //! and its state setters have two ways through them: on a recording thread
@@ -78,6 +79,7 @@ struct Entry {
 }
 
 /// The calling thread's block of the title's static TLS.
+#[cfg(target_arch = "x86_64")]
 fn block() -> usize {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
@@ -88,6 +90,7 @@ fn block() -> usize {
 
 /// Called by the thunk with the flag 0, before the function's first run:
 /// how many more runs follow it.
+#[cfg(target_arch = "x86_64")]
 extern "C" fn begin() -> u32 {
     let depth = DEPTH.get();
     DEPTH.set(depth + 1);
@@ -99,6 +102,7 @@ extern "C" fn begin() -> u32 {
 
 /// Before each added run (`left` of them still to make, this one counted):
 /// the thread's bytes say it records for that slot.
+#[cfg(target_arch = "x86_64")]
 extern "C" fn pass(left: u32) {
     let count = ADDED_COUNT.load(Ordering::Relaxed);
     let Some(slot) = count.checked_sub(left as usize) else { return };
@@ -121,6 +125,7 @@ extern "C" fn pass(left: u32) {
 /// After the added runs, before the function runs as the title called it
 /// (last, so what it leaves in the calling thread's own state is what the
 /// title left there): the thread's two bytes as they were.
+#[cfg(target_arch = "x86_64")]
 extern "C" fn restore() {
     if !FAKED.replace(false) {
         return;
@@ -133,10 +138,12 @@ extern "C" fn restore() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" fn end() {
     DEPTH.set(DEPTH.get() - 1);
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" fn end_dirty(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
@@ -192,6 +199,7 @@ macro_rules! recording_jump {
 // In: r11 = the function's `Entry`; everything else as the function's
 // caller left it. rax and r11 carry nothing between functions in the
 // title's calling convention.
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     concat!(
         "
@@ -272,6 +280,7 @@ std::arch::global_asm!(
 // forward the eight stack arguments into the new Win64 call frame using
 // volatile xmm4/5. The entry sits above those arguments, outside shadow space.
 // Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     concat!(
         "
@@ -311,6 +320,7 @@ std::arch::global_asm!(
     end_dirty = sym end_dirty,
 );
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn winmac_replay_thunk();
     fn winmac_replay_dirty_thunk();
@@ -427,6 +437,7 @@ pub fn replayed() -> usize {
 /// # Safety
 /// Each range is a whole function of mapped title code; no title code runs
 /// yet.
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, DetourError)> {
     // One stub per function: `mov r11, entry; mov rax, thunk; jmp rax`.
     const STUB: usize = 24;
@@ -469,13 +480,19 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
     failed
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, DetourError)> {
+    functions.iter().map(|&(target, ..)| (target, DetourError::NoRoom(target))).collect()
+}
+
+#[cfg(target_arch = "x86_64")]
 impl Entry {
     fn thunk(&self) -> unsafe extern "C" fn() {
         if self.dirty == 0 { winmac_replay_thunk } else { winmac_replay_dirty_thunk }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
     use std::cell::RefCell;

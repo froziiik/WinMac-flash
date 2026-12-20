@@ -1616,19 +1616,15 @@ impl Store {
         }
         let frame = crate::frame::current();
         #[cfg(not(windows))]
-        let over = false;
+        let (target, over) = (0, 0);
         #[cfg(windows)]
-        let over = crate::metal::governor::over() > 0;
-        if over {
+        let (target, over) = (
+            crate::metal::governor::figures().map_or(0, |f| f.target()),
+            crate::metal::governor::over(),
+        );
+        if over > 0 || self.looked != Some(frame) {
             self.looked = Some(frame);
-            self.limit = 0;
-        } else if self.looked != Some(frame) {
-            self.looked = Some(frame);
-            #[cfg(not(windows))]
-            let target = 0;
-            #[cfg(windows)]
-            let target = crate::metal::governor::figures().map_or(0, |f| f.target());
-            self.limit = kept_limit(target, kept_cap());
+            self.limit = kept_limit_under_pressure(target, kept_cap(), over);
         }
         self.trim_to_limit(frame);
     }
@@ -1659,6 +1655,14 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
+/// Reduces the kept-mip ceiling only by the current governor excess (`over`),
+/// matching `evict_unused`'s excess-only eviction policy instead of clearing
+/// the entire cache to zero on minor over-target excursions. Still reaches
+/// zero once `over` meets or exceeds the ceiling.
+fn kept_limit_under_pressure(target: u64, cap: Option<u64>, over: u64) -> u64 {
+    kept_limit(target, cap).saturating_sub(over)
+}
+
 /// `WINMAC_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1678,7 +1682,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit, kept_limit_under_pressure, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1687,6 +1691,24 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn pressure_trim_reduces_ceiling_only_by_excess() {
+        const MIB: u64 = 1 << 20;
+        let target = 11_366 * MIB; // ~11.10 GiB on a 16 GB Mac
+        let cap = Some(320 * MIB);
+        // No excess: preserves full explicit cap and automatic target/24 cap.
+        assert_eq!(kept_limit_under_pressure(target, cap, 0), 320 * MIB);
+        assert_eq!(kept_limit_under_pressure(7680 * MIB, None, 0), 320 * MIB);
+        // Mild excess trims only the oldest excess bytes, preserving hot mips.
+        assert_eq!(kept_limit_under_pressure(target, cap, 64 * MIB), 256 * MIB);
+        assert_eq!(kept_limit_under_pressure(target, cap, 200 * MIB), 120 * MIB);
+        assert_eq!(kept_limit_under_pressure(7680 * MIB, None, 100 * MIB), 220 * MIB);
+        // Heavy excess still reaches zero cleanly without underflow.
+        assert_eq!(kept_limit_under_pressure(target, cap, 320 * MIB), 0);
+        assert_eq!(kept_limit_under_pressure(target, cap, 500 * MIB), 0);
+        assert_eq!(kept_limit_under_pressure(target, cap, u64::MAX), 0);
     }
 
     #[test]
@@ -1720,11 +1742,12 @@ fn trim_on_submission(store: &RwLock<Option<Mips>>, misses: &AtomicU64) {
     }
 }
 
-/// Drops kept mip textures immediately when the Metal memory governor is over
-/// target. Non-blocking on the presenting thread (`try_write`).
+/// Trims kept mip textures by the Metal memory governor's current excess
+/// (`over` bytes past target) without clearing the whole cache on minor
+/// excursions. Non-blocking on the presenting thread (`try_write`).
 #[cfg(windows)]
-pub(crate) fn trim_for_pressure() {
-    if KEPT_BYTES.load(Relaxed) == 0 {
+pub(crate) fn trim_for_pressure(target: u64, over: u64) {
+    if KEPT_BYTES.load(Relaxed) == 0 || over == 0 {
         return;
     }
     let mut guard = match MIPS.try_write() {
@@ -1735,7 +1758,7 @@ pub(crate) fn trim_for_pressure() {
     if let Some(m) = guard.as_mut() {
         let frame = crate::frame::current();
         m.store.looked = Some(frame);
-        m.store.limit = 0;
+        m.store.limit = kept_limit_under_pressure(target, kept_cap(), over);
         m.store.trim_to_limit(frame);
         sync_kept_bytes(m);
     }

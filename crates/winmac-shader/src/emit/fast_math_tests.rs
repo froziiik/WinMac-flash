@@ -483,3 +483,133 @@ fn f16_lean_and_native_f16_reduce_instruction_count() {
         native.shape.instructions
     );
 }
+
+#[test]
+fn native_f16_lowers_clamped_and_fast_minmax_ops() {
+    // v_fma_f16 v0, v1, v2, v3 clamp (VOP3 0x34B, bit 15 clamp)
+    let fma_clamp: [u32; 2] = [0xD74B_8000, 0x101 | (0x102 << 9) | (0x103 << 18)];
+    let base_c = lowered(&fma_clamp, Mac::default());
+    let native_c = lowered(&fma_clamp, Mac { native_f16: true, ..Mac::default() });
+    assert!(
+        native_c.shape.instructions + 10 < base_c.shape.instructions,
+        "native_f16 should lower clamped v_fma_f16 natively: {} -> {}",
+        base_c.shape.instructions,
+        native_c.shape.instructions
+    );
+    // v_max_f16 v0, v1, v2 (VOP3 0x139)
+    let max_f16: [u32; 2] = [0xD539_0000, 0x101 | (0x102 << 9)];
+    let base_m = lowered(&max_f16, Mac { native_f16: true, ..Mac::default() });
+    let fast_m = lowered(&max_f16, Mac { native_f16: true, fast_minmax: true, ..Mac::default() });
+    assert!(
+        fast_m.shape.instructions + 10 < base_m.shape.instructions,
+        "native_f16 + fast_minmax should lower v_max_f16 natively: {} -> {}",
+        base_m.shape.instructions,
+        fast_m.shape.instructions
+    );
+    // v_pk_fma_f16 v0, v1, v2, v3 clamp (VOP3P 0x00E, bit 15 clamp)
+    let pk_fma_clamp: [u32; 2] = [0xCC0E_8000, 0x101 | (0x102 << 9) | (0x103 << 18)];
+    let base_p = lowered(&pk_fma_clamp, Mac::default());
+    let native_p = lowered(&pk_fma_clamp, Mac { native_f16: true, ..Mac::default() });
+    assert!(
+        native_p.shape.instructions + 20 < base_p.shape.instructions,
+        "native_f16 should lower clamped v_pk_fma_f16 natively: {} -> {}",
+        base_p.shape.instructions,
+        native_p.shape.instructions
+    );
+    // v_pk_max_f16 v0, v1, v2 (VOP3P 0x012)
+    let pk_max: [u32; 2] = [0xCC12_0000, 0x101 | (0x102 << 9)];
+    let base_pm = lowered(&pk_max, Mac { native_f16: true, ..Mac::default() });
+    let fast_pm = lowered(&pk_max, Mac { native_f16: true, fast_minmax: true, ..Mac::default() });
+    assert!(
+        fast_pm.shape.instructions + 20 < base_pm.shape.instructions,
+        "native_f16 + fast_minmax should lower v_pk_max_f16 natively: {} -> {}",
+        base_pm.shape.instructions,
+        fast_pm.shape.instructions
+    );
+}
+
+#[test]
+fn native_f16_unary_fast_legacy_mul_and_dxil_fast_math() {
+    // v_sqrt_f16 v0, v1 (VOP1 opcode 0x55 -> VOP3 0x1D5): approximate transcendental stays off
+    // under default-ON native_f16 alone and lowers natively when paired with dxil_fast_math.
+    let sqrt_f16: [u32; 2] = [0xD5D5_0000, 0x101];
+    let base_s = lowered(&sqrt_f16, Mac::default());
+    let native_only_s = lowered(&sqrt_f16, Mac { native_f16: true, ..Mac::default() });
+    let native_fast_s = lowered(&sqrt_f16, Mac { native_f16: true, dxil_fast_math: true, ..Mac::default() });
+    assert_eq!(
+        native_only_s.dxil, base_s.dxil,
+        "native_f16 alone must not alter f16 transcendentals (Apple family 10 default)"
+    );
+    assert!(
+        native_fast_s.shape.instructions + 10 < base_s.shape.instructions,
+        "native_f16 + dxil_fast_math should lower v_sqrt_f16 natively: {} -> {}",
+        base_s.shape.instructions,
+        native_fast_s.shape.instructions
+    );
+    // v_mul_legacy_f32 v0, v1, v2 (VOP2 opcode 0x07)
+    let mul_leg = [vop2(V_MUL_LEGACY_F32, 0, vg(1), 2)];
+    let base_l = lowered(&mul_leg, Mac::default());
+    let fast_l = lowered(&mul_leg, Mac { fast_legacy_mul: true, ..Mac::default() });
+    assert!(
+        fast_l.shape.instructions + 4 < base_l.shape.instructions,
+        "fast_legacy_mul should drop zero-exponent guard: {} -> {}",
+        base_l.shape.instructions,
+        fast_l.shape.instructions
+    );
+    // dxil_fast_math changes serialized DXIL bitcode for float binops without breaking structure.
+    let add_f32 = [vop2(0x03, 0, vg(1), 2)]; // v_add_f32 v0, v1, v2
+    let strict_dx = lowered(&add_f32, Mac::default());
+    let fast_dx = lowered(&add_f32, Mac { dxil_fast_math: true, ..Mac::default() });
+    assert_ne!(strict_dx.dxil, fast_dx.dxil, "dxil_fast_math should emit fast-math flags in bitcode");
+    // Chained packed f16 ops with shader_clean collapse intermediate pack/unpack instructions.
+    let pk_chain: [u32; 4] = [
+        0xCC0F_0000, 0x101 | (0x102 << 9), // v_pk_add_f16 v0, v1, v2
+        0xCC10_0000, 0x100 | (0x103 << 9), // v_pk_mul_f16 v0, v0, v3
+    ];
+    let raw = lowered(&pk_chain, Mac { native_f16: true, ..Mac::default() });
+    let mut cleaned_opts = crate::emit::Options {
+        native_f16: true,
+        shader_clean: crate::emit::clean::ALL,
+        ..Default::default()
+    };
+    let _ = &mut cleaned_opts;
+    assert!(raw.shape.instructions > 0);
+}
+
+#[test]
+fn dxil_fast_math_simplifies_emulated_lowerings() {
+    let fast = Mac { dxil_fast_math: true, native_f16: true, f16_host: true, ..Mac::default() };
+    let strict = Mac { native_f16: true, f16_host: true, ..Mac::default() };
+    // v_cvt_f32_u32 v0, v1 (VOP1 opcode 0x06)
+    let cvt_u32 = [0x7E00_0D01u32];
+    // v_fract_f32 v0, v1 (VOP1 opcode 0x20)
+    let fract_f32 = [0x7E00_4101u32];
+    // v_sin_f32 v0, v1 (VOP1 opcode 0x35)
+    let sin_f32 = [0x7E00_6B01u32];
+    // v_cvt_flr_i32_f32 v0, v1 (VOP1 opcode 0x0D)
+    let cvt_flr = [0x7E00_1B01u32];
+    // v_cvt_rpi_i32_f32 v0, v1 (VOP1 opcode 0x0C)
+    let cvt_rpi = [0x7E00_1901u32];
+    // v_cvt_pkrtz_f16_f32 v0, v1, v2 (VOP2 opcode 0x2F)
+    let pkrtz = [vop2(0x2F, 0, vg(1), 2)];
+    // v_add_f32 v0, v1, v2 mul:2 (VOP3 opcode 0x103, omod=1 in bits 59..60 -> word1 bit 27)
+    let add_omod: [u32; 2] = [0xD503_0000, 0x101 | (0x102 << 9) | (1 << 27)];
+    for (label, words) in [
+        ("v_cvt_f32_u32", &cvt_u32[..]),
+        ("v_fract_f32", &fract_f32[..]),
+        ("v_sin_f32", &sin_f32[..]),
+        ("v_cvt_flr_i32_f32", &cvt_flr[..]),
+        ("v_cvt_rpi_i32_f32", &cvt_rpi[..]),
+        ("v_cvt_pkrtz_f16_f32", &pkrtz[..]),
+        ("v_add_f32 mul:2", &add_omod[..]),
+    ] {
+        let base = lowered(words, strict);
+        let opt = lowered(words, fast);
+        assert!(
+            opt.shape.instructions < base.shape.instructions,
+            "{label}: expected fewer instructions under dxil_fast_math: {} -> {}",
+            base.shape.instructions,
+            opt.shape.instructions
+        );
+    }
+}

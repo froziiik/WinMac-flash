@@ -220,9 +220,15 @@ static void mtl4_wake_all_waiters(void)
 
 #include "mtl4-queue-recovery.h"
 
-static int mtl4_note_fault(const char *where, u64 serial, NSError *err) API_AVAILABLE(macos(26.0))
+static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSError *err) API_AVAILABLE(macos(26.0))
 {
     if (!err) return 0;
+    int is_disp = where && (!strcmp(where, "present_fg_disp") || !strcmp(where, "present_real"));
+    uint32_t cur_gen = is_disp
+        ? atomic_load_explicit(&mtl4_disp_gen, memory_order_acquire)
+        : atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire);
+    if (qgen != 0 && qgen < cur_gen) return 0;
+    uint32_t arm_gen = qgen ? qgen : cur_gen;
     long code = (long)err.code;
     long iogpu = mtl4_iogpu_err_code(err, 0);
     // Innocent victim of an earlier fault does not count toward halt budget.
@@ -263,15 +269,14 @@ static int mtl4_note_fault(const char *where, u64 serial, NSError *err) API_AVAI
     }
 
     if (halt_now) {
-        int is_disp = where && (!strcmp(where, "present_fg_disp") || !strcmp(where, "present_real"));
         if (mtl4_queue_recovery_on()) {
             if (is_disp && mtl4_disp_replaces < MTL4_MAX_QUEUE_REPLACES) {
-                atomic_store(&mtl4_disp_recover_pending, fatal ? 2 : 1);
+                mtl4_arm_recover(&mtl4_disp_recover_pending, arm_gen, fatal ? 2u : 1u);
                 atomic_store(&mtl4_post_fault_bar, 1);
                 return 0;
             }
             if (!is_disp && mtl4_queue_replaces < MTL4_MAX_QUEUE_REPLACES) {
-                atomic_store(&mtl4_recover_pending, fatal ? 2 : 1);
+                mtl4_arm_recover(&mtl4_recover_pending, arm_gen, fatal ? 2u : 1u);
                 atomic_store(&mtl4_post_fault_bar, 1);
                 return 0;
             }

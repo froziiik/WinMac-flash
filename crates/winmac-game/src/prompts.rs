@@ -318,7 +318,7 @@ fn labels_for(
 }
 
 /// Both sticks pressed in (L3 + R3) where one key presses both (`focus`, bound under each stick): that key's
-/// label, one cap in place of the two sticks' own keys (Shift + N).
+/// label, one cap in place of the two sticks' own keys (Shift + C).
 fn both_sticks_key(bound: Option<&[(PadControl, Vec<u8>)]>, controls: &[PadControl]) -> Option<&'static str> {
     let ([PadControl::LeftStick, PadControl::RightStick] | [PadControl::RightStick, PadControl::LeftStick]) = controls else {
         return None;

@@ -2,6 +2,7 @@
 // MTLBinaryArchive fallback (with 8-slot offline prebuild builders and legacy
 // v0.1.7 archive compatibility), warm Metal 3 cache preservation, macOS 26/27
 // pipeline hints, and adaptive compiler XPC concurrency scaling.
+#include <sys/sysctl.h>
 
 struct converted_fn {
     __strong id<MTLFunction> fn;
@@ -25,6 +26,7 @@ enum {
 };
 static NSArray<id<MTLBinaryArchive>> *read_archives_by_kind[ARCHIVE_KINDS];
 static _Atomic int write_shard_idx[ARCHIVE_KINDS];
+static _Atomic int tail_shard_idx[ARCHIVE_KINDS];
 static dispatch_queue_t archive_save_queue;
 static dispatch_group_t archive_save_group;
 static int archive_fail_next_save;
@@ -65,12 +67,44 @@ struct prebuild_slot {
 static struct prebuild_slot prebuild_slots[ARCHIVE_KINDS][PREBUILD_SLOTS];
 static _Atomic uint32_t prebuild_rr[ARCHIVE_KINDS];
 static int prebuild_slots_inited;
+static int prebuild_active_slots = PREBUILD_SLOTS;
 static int prebuild_init_flag;
 static int gpu_family;
 
 static const u64 ARCHIVE_SAVE_BATCH = 128;
 static const long long ARCHIVE_SAVE_DELAY_S = 30;
+static const long long MTL4_ARCHIVE_SAVE_DELAY_S = 120;
 static const int ARCHIVE_MAX_SHARDS = 999;
+
+static u64 host_physical_mem_bytes(void)
+{
+    static u64 cached = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        uint64_t mem = 0;
+        size_t len = sizeof(mem);
+        if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) == 0) cached = (u64)mem;
+    });
+    return cached;
+}
+
+static int host_is_low_mem(u64 mem_bytes, u64 ws_bytes)
+{
+    return (mem_bytes > 0) ? (mem_bytes <= (16ull << 30)) : (ws_bytes > 0 && ws_bytes <= (12ull << 30));
+}
+
+static u64 archive_tail_max_bytes(void)
+{
+    static u64 cap = 0;
+    if (!cap) {
+        const char *e = getenv("WINMAC_METAL_ARCHIVE_SHARD_MB");
+        long mb = (e && e[0]) ? strtol(e, NULL, 10) : 16;
+        if (mb < 1) mb = 1;
+        if (mb > 256) mb = 256;
+        cap = (u64)mb << 20;
+    }
+    return cap;
+}
 
 static int prebuild_mode(void)
 {
@@ -228,20 +262,18 @@ static u64 mtl4_flush_batch(void)
     return batch;
 }
 
+static u64 mtl4_timer_min_pipelines(void)
+{
+    u64 b = mtl4_flush_batch();
+    u64 m = b / 4;
+    if (m < 1) m = 1;
+    if (m > 64) m = 64;
+    return m;
+}
+
 static int mtl4_pick_slot(int kind)
 {
     if (!mtl4_double_buffered) return 0;
-    if (prebuild_mode() && mtl4_slot_count > 2) {
-        int n = mtl4_slot_count;
-        uint32_t base = atomic_fetch_add_explicit(&mtl4_rr[kind], 1, memory_order_relaxed);
-        for (int i = 0; i < n; i++) {
-            int s = (int)((base + (uint32_t)i) % (uint32_t)n);
-            if (!atomic_load_explicit(&mtl4_slot_flush_queued[kind][s], memory_order_acquire)) {
-                return s;
-            }
-        }
-        return (int)(base % (uint32_t)n);
-    }
     return atomic_load_explicit(&mtl4_active_slot[kind], memory_order_acquire);
 }
 
@@ -271,7 +303,8 @@ static int init_mtl4_compilers(int with_serializers)
         static const char *const k_labels[ARCHIVE_KINDS] = {
             "winmac-mtl4-render", "winmac-mtl4-compute", "winmac-mtl4-mesh", "winmac-mtl4-geom"
         };
-        int slots = !with_serializers ? 1 : (prebuild_mode() ? MTL4_SLOTS : 2);
+        int low_mem = host_is_low_mem(host_physical_mem_bytes(), device ? (u64)device.recommendedMaxWorkingSetSize : 0);
+        int slots = !with_serializers ? 1 : (prebuild_mode() ? (low_mem ? 2 : MTL4_SLOTS) : 2);
         for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
             atomic_store(&mtl4_active_slot[kind], 0);
             for (int s = 0; s < MTL4_SLOTS; s++) {
@@ -424,7 +457,7 @@ static BOOL external_cache_path(NSString *path)
                     allowed = YES;
                 }
             }
-            if (!allowed) return NO;
+            return allowed;
         } else if (errno != ENOENT && errno != ENOTDIR) {
             return NO;
         }
@@ -456,6 +489,35 @@ static int is_transient_compiler_error(NSError *error)
 static _Atomic int compiler_xpc_cap;
 static _Atomic int compiler_xpc_debt;
 static int compiler_xpc_user_set;
+static long compiler_xpc_default_jobs(long ncpu, u64 mem_bytes, u64 ws_bytes, int prebuild)
+{
+    if (ncpu < 1) ncpu = 1;
+    int low_mem = host_is_low_mem(mem_bytes, ws_bytes);
+    if (low_mem) {
+        long def = prebuild ? 4 : 3;
+        if (def > ncpu) def = ncpu;
+        if (def < 1) def = 1;
+        return def;
+    }
+    long def;
+    if (prebuild) {
+        int high_mem = (mem_bytes > 0) ? (mem_bytes > (24ull << 30)) : (ws_bytes > (24ull << 30));
+        if (high_mem) {
+            def = (ncpu < 12) ? ncpu : 12;
+            if (def < 4) def = 4;
+        } else {
+            def = (ncpu * 3) / 4;
+            if (def < 6) def = 6;
+            if (def > 10) def = 10;
+        }
+    } else {
+        def = (ncpu > 4) ? (ncpu / 2) : 4;
+        if (def < 4) def = 4;
+        if (def > 8) def = 8;
+    }
+    return def;
+}
+
 static dispatch_semaphore_t compiler_xpc_sem(void)
 {
     static dispatch_semaphore_t sem;
@@ -463,25 +525,9 @@ static dispatch_semaphore_t compiler_xpc_sem(void)
     dispatch_once(&once, ^{
         const char *v = getenv("WINMAC_METAL_COMPILER_JOBS");
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        u64 mem = host_physical_mem_bytes();
         u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
-        int low_mem = (ws > 0 && ws <= (12ull << 30));
-        long def;
-        if (prebuild_mode()) {
-            if (ws > (24ull << 30)) {
-                def = (ncpu < 12) ? ncpu : 12;
-                if (def < 4) def = 4;
-            } else if (!low_mem) {
-                def = (ncpu * 3) / 4;
-                if (def < 6) def = 6;
-                if (def > 10) def = 10;
-            } else {
-                def = 4;
-            }
-        } else {
-            def = low_mem ? 4 : ((ncpu > 4) ? (ncpu / 2) : 4);
-            if (def < 4) def = 4;
-            if (def > 8) def = 8;
-        }
+        long def = compiler_xpc_default_jobs(ncpu, mem, ws, prebuild_mode());
         long n;
         if (v && v[0]) {
             compiler_xpc_user_set = 1;
@@ -516,7 +562,8 @@ static void compiler_xpc_release(dispatch_semaphore_t sem)
 static void compiler_xpc_note_interrupt(void)
 {
     if (compiler_xpc_user_set) return;
-    int floor_jobs = prebuild_mode() ? 6 : 4;
+    int low_mem = host_is_low_mem(host_physical_mem_bytes(), device ? (u64)device.recommendedMaxWorkingSetSize : 0);
+    int floor_jobs = low_mem ? 1 : (prebuild_mode() ? 4 : 2);
     static int effective_cap;
     if (effective_cap == 0) {
         effective_cap = atomic_load_explicit(&compiler_xpc_cap, memory_order_relaxed);
@@ -583,16 +630,63 @@ static BOOL compile_with_retry_bool(const char *kind_name, NSError **out_error, 
 static void save_archive_at_exit(void);
 static void flush_all_archives(void);
 
-static BOOL is_per_kind_shard_name(NSString *name)
+static BOOL parse_shard_filename(NSString *name, int *out_kind, int *out_idx)
 {
-    if ([name isEqualToString:@"pipelines.metallib"]) return YES;
+    if ([name isEqualToString:@"pipelines.metallib"]) {
+        if (out_kind) *out_kind = ARCHIVE_KIND_RENDER;
+        if (out_idx) *out_idx = 0;
+        return YES;
+    }
     const char *s = name.UTF8String;
     if (!s || strncmp(s, "pipelines-", 10) != 0) return NO;
     const char *p = s + 10;
-    if ((p[0] == 'c' || p[0] == 'm' || p[0] == 'g') && p[1] == '-') p += 2;
+    int kind = ARCHIVE_KIND_RENDER;
+    if (p[0] == 'c' && p[1] == '-') { kind = ARCHIVE_KIND_COMPUTE; p += 2; }
+    else if (p[0] == 'm' && p[1] == '-') { kind = ARCHIVE_KIND_MESH; p += 2; }
+    else if (p[0] == 'g' && p[1] == '-') { kind = ARCHIVE_KIND_GEOM; p += 2; }
     int digits = 0;
-    while (*p >= '0' && *p <= '9') { p++; digits++; }
-    return digits >= 2 && strcmp(p, ".metallib") == 0;
+    long idx = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (idx <= ARCHIVE_MAX_SHARDS) idx = idx * 10 + (*p - '0');
+        p++;
+        digits++;
+    }
+    if (digits < 2 || strcmp(p, ".metallib") != 0 || idx < 0 || idx > ARCHIVE_MAX_SHARDS) return NO;
+    if (out_kind) *out_kind = kind;
+    if (out_idx) *out_idx = (int)idx;
+    return YES;
+}
+
+static BOOL is_per_kind_shard_name(NSString *name)
+{
+    return parse_shard_filename(name, NULL, NULL);
+}
+
+static BOOL is_stale_archive_tmp(NSString *name)
+{
+    return [name hasPrefix:@".mtl4-tmp-"]
+        || ([name hasPrefix:@"shard-"] && [name containsString:@".tmp."])
+        || ([name hasPrefix:@"prebuild-"] && [name containsString:@".tmp."]);
+}
+
+struct archive_shard_entry {
+    int idx;
+    u64 size;
+};
+
+static int cmp_shard_size_desc(const void *a, const void *b)
+{
+    const struct archive_shard_entry *x = (const struct archive_shard_entry *)a;
+    const struct archive_shard_entry *y = (const struct archive_shard_entry *)b;
+    if (x->size != y->size) return (x->size < y->size) ? 1 : -1;
+    return (x->idx < y->idx) ? -1 : (x->idx > y->idx ? 1 : 0);
+}
+
+static int cmp_shard_idx_asc(const void *a, const void *b)
+{
+    const struct archive_shard_entry *x = (const struct archive_shard_entry *)a;
+    const struct archive_shard_entry *y = (const struct archive_shard_entry *)b;
+    return (x->idx < y->idx) ? -1 : (x->idx > y->idx ? 1 : 0);
 }
 
 static int mtl4_gpu_family(id<MTLDevice> gpu)
@@ -695,6 +789,44 @@ static void init_cache(const char *given, BOOL archive_write)
     if (archive_write) archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", qa);
     atexit(save_archive_at_exit);
 
+    // Single directory scan for shard discovery and stale-temp cleanup.
+    NSArray<NSString *> *dir_names = [fm contentsOfDirectoryAtPath:root error:nil];
+    struct archive_shard_entry *found_shards[ARCHIVE_KINDS] = {0};
+    int found_n[ARCHIVE_KINDS] = {0}, found_cap[ARCHIVE_KINDS] = {0};
+    int max_idx[ARCHIVE_KINDS];
+    for (int k = 0; k < ARCHIVE_KINDS; k++) {
+        max_idx[k] = -1;
+        atomic_store(&tail_shard_idx[k], -1);
+    }
+    NSMutableArray<NSString *> *legacy_paths = [NSMutableArray new];
+    for (NSString *name in dir_names) {
+        NSString *p = [root stringByAppendingPathComponent:name];
+        if (is_stale_archive_tmp(name)) {
+            if (external_cache_path(p)) unlink(p.UTF8String);
+            continue;
+        }
+        if (![name hasPrefix:@"pipelines"] || ![name hasSuffix:@".metallib"]) continue;
+        u64 sz = file_size_bytes(p);
+        if (!sz) {
+            if (external_cache_path(p)) unlink(p.UTF8String);
+            continue;
+        }
+        int sk = 0, sidx = 0;
+        if (parse_shard_filename(name, &sk, &sidx)) {
+            if (sidx > max_idx[sk]) max_idx[sk] = sidx;
+            if (found_n[sk] == found_cap[sk]) {
+                int ncap = found_cap[sk] ? found_cap[sk] * 2 : 16;
+                struct archive_shard_entry *nv = realloc(found_shards[sk], (size_t)ncap * sizeof(*nv));
+                if (!nv) continue;
+                found_shards[sk] = nv;
+                found_cap[sk] = ncap;
+            }
+            found_shards[sk][found_n[sk]++] = (struct archive_shard_entry){ .idx = sidx, .size = sz };
+        } else {
+            [legacy_paths addObject:p];
+        }
+    }
+
 #if WINMAC_HAVE_MTL4
     if (mtl4_compiler_active) {
         if (@available(macOS 26.0, *)) {
@@ -703,14 +835,14 @@ static void init_cache(const char *given, BOOL archive_write)
                     dispatch_queue_attr_t cqa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, qos, 0);
                     archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", cqa);
                 }
-                u64 total_loaded4 = 0;
+                u64 total_loaded4 = 0, refused4 = 0;
                 for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+                    if (found_n[kind] > 1) {
+                        qsort(found_shards[kind], (size_t)found_n[kind], sizeof(struct archive_shard_entry), cmp_shard_size_desc);
+                    }
                     NSMutableArray *loaded4 = [NSMutableArray new];
-                    int last_existing = -1;
-                    for (int idx = 0; idx <= ARCHIVE_MAX_SHARDS; idx++) {
-                        NSString *p = archive_shard_path(kind, idx);
-                        if (!file_size_bytes(p)) continue;
-                        last_existing = idx;
+                    for (int i = 0; i < found_n[kind]; i++) {
+                        NSString *p = archive_shard_path(kind, found_shards[kind][i].idx);
                         err = nil;
                         id<MTL4Archive> a = [device newArchiveWithURL:[NSURL fileURLWithPath:p] error:&err];
                         if (a) {
@@ -718,18 +850,23 @@ static void init_cache(const char *given, BOOL archive_write)
                             atomic_fetch_add(&archive_shards_loaded, 1);
                             total_loaded4++;
                         } else {
-                            fprintf(stderr, "winmac_metal: binary archive %s reload failed (%s), skipping\n",
+                            if (external_cache_path(p)) unlink(p.UTF8String);
+                            refused4++;
+                            fprintf(stderr, "winmac_metal: binary archive %s reload failed (%s), removed\n",
                                     p.lastPathComponent.UTF8String ?: "?", err.localizedDescription.UTF8String ?: "?");
                         }
                     }
+                    free(found_shards[kind]);
+                    found_shards[kind] = NULL;
                     read_mtl4_archives_by_kind[kind] = [loaded4 copy];
                     atomic_store(&mtl4_last_hit_shard[kind], 0);
                     atomic_store(&mtl4_rr[kind], 0);
-                    atomic_store(&mtl4_next_shard_idx[kind], last_existing + 1);
-                    atomic_store(&write_shard_idx[kind], last_existing + 1);
+                    atomic_store(&mtl4_next_shard_idx[kind], max_idx[kind] + 1);
+                    atomic_store(&write_shard_idx[kind], max_idx[kind] + 1);
                 }
-                fprintf(stderr, "winmac_metal: shader cache %s (compiler=metal4, %llu shards read, req_tpg=%d)\n",
-                        root.UTF8String ?: "?", (unsigned long long)total_loaded4, req_tpg_enabled());
+                fprintf(stderr, "winmac_metal: shader cache %s (compiler=metal4, %llu shards read%s, req_tpg=%d)\n",
+                        root.UTF8String ?: "?", (unsigned long long)total_loaded4,
+                        refused4 ? ", stale removed" : "", req_tpg_enabled());
                 return;
             }
             mtl4_compiler_active = 0;
@@ -742,11 +879,7 @@ static void init_cache(const char *given, BOOL archive_write)
     // Metal 3 sharded archives + read-only compatibility for legacy v0.1.7 batch files.
     NSMutableArray<id<MTLBinaryArchive>> *legacy = [NSMutableArray new];
     u64 refused = 0;
-    for (NSString *name in [fm contentsOfDirectoryAtPath:root error:nil]) {
-        if (![name hasPrefix:@"pipelines"] || ![name hasSuffix:@".metallib"]) continue;
-        if (is_per_kind_shard_name(name)) continue;
-        NSString *p = [root stringByAppendingPathComponent:name];
-        if (!file_size_bytes(p)) continue;
+    for (NSString *p in legacy_paths) {
         MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
         bd.url = [NSURL fileURLWithPath:p];
         err = nil;
@@ -755,19 +888,25 @@ static void init_cache(const char *given, BOOL archive_write)
             [legacy addObject:a];
             atomic_fetch_add(&archive_shards_loaded, 1);
         } else {
-            unlink(p.UTF8String);
+            if (external_cache_path(p)) unlink(p.UTF8String);
             refused++;
         }
     }
 
+    int low_mem_m3 = host_is_low_mem(host_physical_mem_bytes(), device ? (u64)device.recommendedMaxWorkingSetSize : 0);
+    prebuild_active_slots = low_mem_m3 ? 4 : PREBUILD_SLOTS;
+    u64 tail_cap = archive_tail_max_bytes();
     u64 total_loaded = legacy.count;
     for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+        if (found_n[kind] > 1) {
+            qsort(found_shards[kind], (size_t)found_n[kind], sizeof(struct archive_shard_entry), cmp_shard_idx_asc);
+        }
         NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
-        int last_existing = -1;
-        for (int idx = 0; idx <= ARCHIVE_MAX_SHARDS; idx++) {
-            NSString *p = archive_shard_path(kind, idx);
-            if (!file_size_bytes(p)) continue;
-            last_existing = idx;
+        int last_valid_idx = -1;
+        u64 last_valid_size = 0;
+        for (int i = 0; i < found_n[kind]; i++) {
+            int sidx = found_shards[kind][i].idx;
+            NSString *p = archive_shard_path(kind, sidx);
             MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
             bd.url = [NSURL fileURLWithPath:p];
             err = nil;
@@ -776,14 +915,19 @@ static void init_cache(const char *given, BOOL archive_write)
                 [loaded addObject:a];
                 atomic_fetch_add(&archive_shards_loaded, 1);
                 total_loaded++;
+                last_valid_idx = sidx;
+                last_valid_size = found_shards[kind][i].size;
             } else {
-                unlink(p.UTF8String);
+                if (external_cache_path(p)) unlink(p.UTF8String);
                 refused++;
             }
         }
+        free(found_shards[kind]);
+        found_shards[kind] = NULL;
         if (legacy.count) [loaded addObjectsFromArray:legacy];
         read_archives_by_kind[kind] = [loaded copy];
-        atomic_store(&write_shard_idx[kind], last_existing + 1);
+        atomic_store(&write_shard_idx[kind], max_idx[kind] + 1);
+        atomic_store(&tail_shard_idx[kind], (last_valid_idx >= 0 && last_valid_size < tail_cap) ? last_valid_idx : -1);
         for (int s = 0; s < PREBUILD_SLOTS; s++) {
             pthread_mutex_init(&prebuild_slots[kind][s].lock, NULL);
         }
@@ -802,7 +946,8 @@ static NSUInteger archive_write_batch(int kind, NSArray<archive_add_block> *adds
         [requeue addObjectsFromArray:adds];
         return 0;
     }
-    if (atomic_load(&write_shard_idx[kind]) > ARCHIVE_MAX_SHARDS) {
+    int append_idx = atomic_load(&tail_shard_idx[kind]);
+    if (append_idx < 0 && atomic_load(&write_shard_idx[kind]) > ARCHIVE_MAX_SHARDS) {
         if (!atomic_exchange(&archive_kind_off[kind], 1))
             fprintf(stderr, "winmac_metal: binary archive: all %d shards of %s are used; no more of this kind are saved\n",
                     ARCHIVE_MAX_SHARDS + 1, archive_shard_path(kind, 0).lastPathComponent.UTF8String ?: "?");
@@ -811,7 +956,7 @@ static NSUInteger archive_write_batch(int kind, NSArray<archive_add_block> *adds
     }
     NSString *tmp = [archive_root stringByAppendingPathComponent:
         [NSString stringWithFormat:@"shard-%d.tmp.%d.%llu", kind, (int)getpid(), (u64)(uintptr_t)pthread_self()]];
-    NSString *hint_path = archive_shard_path(kind, atomic_load(&write_shard_idx[kind]));
+    NSString *hint_path = archive_shard_path(kind, append_idx >= 0 ? append_idx : atomic_load(&write_shard_idx[kind]));
     if (!external_cache_path(tmp) || !external_cache_path(hint_path)) {
         archive_warn(&archive_save_failures, "save", hint_path, "path inside the source tree");
         atomic_fetch_add(&archive_dropped, adds.count);
@@ -820,7 +965,23 @@ static NSUInteger archive_write_batch(int kind, NSArray<archive_add_block> *adds
     NSError *err = nil;
     BOOL saved = NO;
     @autoreleasepool {
-        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+        id<MTLBinaryArchive> archive = nil;
+        if (append_idx >= 0) {
+            NSString *tail_path = archive_shard_path(kind, append_idx);
+            if (file_size_bytes(tail_path) > 0) {
+                MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+                bd.url = [NSURL fileURLWithPath:tail_path];
+                archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+            }
+            if (!archive) {
+                atomic_store(&tail_shard_idx[kind], -1);
+                append_idx = -1;
+                err = nil;
+            }
+        }
+        if (!archive) {
+            archive = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+        }
         if (!archive) {
             archive_warn(&archive_save_failures, "creation", hint_path, err.localizedDescription.UTF8String);
             [requeue addObjectsFromArray:adds];
@@ -837,11 +998,14 @@ static NSUInteger archive_write_batch(int kind, NSArray<archive_add_block> *adds
         }
     }
     if (saved) {
-        int idx = atomic_fetch_add(&write_shard_idx[kind], 1);
-        if (idx > ARCHIVE_MAX_SHARDS) {
-            unlink(tmp.UTF8String);
-            atomic_fetch_add(&archive_dropped, adds.count);
-            return 0;
+        int idx = append_idx;
+        if (idx < 0) {
+            idx = atomic_fetch_add(&write_shard_idx[kind], 1);
+            if (idx > ARCHIVE_MAX_SHARDS) {
+                unlink(tmp.UTF8String);
+                atomic_fetch_add(&archive_dropped, adds.count);
+                return 0;
+            }
         }
         NSString *path = archive_shard_path(kind, idx);
         if (!external_cache_path(path)) {
@@ -856,6 +1020,8 @@ static NSUInteger archive_write_batch(int kind, NSArray<archive_add_block> *adds
             atomic_fetch_add(&archive_dropped, adds.count);
             return 0;
         }
+        u64 final_sz = file_size_bytes(path);
+        atomic_store(&tail_shard_idx[kind], (final_sz > 0 && final_sz < archive_tail_max_bytes()) ? idx : -1);
         atomic_fetch_add(&archive_shards_written, 1);
         atomic_fetch_add(&archive_saved, adds.count);
         return adds.count;
@@ -952,19 +1118,25 @@ static void save_mtl4_slot_on_queue(int kind, int slot)
 }
 #endif
 
-static void save_archive_kind_on_queue(int kind)
+static void save_archive_kind_on_queue_ex(int kind, int force)
 {
 #if WINMAC_HAVE_MTL4
     if (mtl4_compiler_active) {
         int n = mtl4_slot_count > 0 ? mtl4_slot_count : 1;
         int cur = mtl4_double_buffered ? (atomic_load_explicit(&mtl4_active_slot[kind], memory_order_acquire) % n) : 0;
+        u64 min_dirty = force ? 1 : mtl4_timer_min_pipelines();
         for (int s = 0; s < n; s++) {
-            if (s != cur) save_mtl4_slot_on_queue(kind, s);
+            if (s != cur && atomic_load_explicit(&mtl4_slot_dirty[kind][s], memory_order_acquire) >= min_dirty) {
+                save_mtl4_slot_on_queue(kind, s);
+            }
         }
-        save_mtl4_slot_on_queue(kind, cur);
+        if (atomic_load_explicit(&mtl4_slot_dirty[kind][cur], memory_order_acquire) >= min_dirty) {
+            save_mtl4_slot_on_queue(kind, cur);
+        }
         return;
     }
 #endif
+    (void)force;
     u64 dirty = atomic_exchange(&archive_dirty_count[kind], 0);
     if (!dirty || !archive_unsaved[kind].count) return;
     NSArray<archive_add_block> *adds = [archive_unsaved[kind] copy];
@@ -981,10 +1153,10 @@ static void save_archive_kind_on_queue(int kind)
     }
 }
 
-static void save_archive_on_queue(void)
+static void save_archive_on_queue_ex(int force)
 {
     for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
-        save_archive_kind_on_queue(kind);
+        save_archive_kind_on_queue_ex(kind, force);
     }
 }
 
@@ -993,13 +1165,13 @@ static void mark_archive_dirty_on_queue(int kind)
     u64 n = atomic_fetch_add(&archive_dirty_count[kind], 1) + 1;
     if (!archive_save_queue) return;
     if (n >= ARCHIVE_SAVE_BATCH) {
-        save_archive_kind_on_queue(kind);
+        save_archive_kind_on_queue_ex(kind, 1);
         return;
     }
     if (atomic_exchange(&archive_save_scheduled, 1) == 0) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ARCHIVE_SAVE_DELAY_S * NSEC_PER_SEC), archive_save_queue, ^{
             @autoreleasepool {
-                save_archive_on_queue();
+                save_archive_on_queue_ex(0);
             }
             atomic_store(&archive_save_scheduled, 0);
         });
@@ -1043,10 +1215,11 @@ static void schedule_mtl4_archive_flush(int kind, int slot, u64 dirty_after)
         }
         return;
     }
-    if (!prebuild_mode() && atomic_exchange(&archive_save_scheduled, 1) == 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ARCHIVE_SAVE_DELAY_S * NSEC_PER_SEC), archive_save_queue, ^{
+    if (!prebuild_mode() && dirty_after >= mtl4_timer_min_pipelines()
+        && atomic_exchange(&archive_save_scheduled, 1) == 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, MTL4_ARCHIVE_SAVE_DELAY_S * NSEC_PER_SEC), archive_save_queue, ^{
             @autoreleasepool {
-                save_archive_on_queue();
+                save_archive_on_queue_ex(0);
             }
             atomic_store(&archive_save_scheduled, 0);
         });
@@ -1213,10 +1386,11 @@ static BOOL prebuild_archive_add(int kind, const char *kind_name,
                                  BOOL (^add_fn)(id<MTLBinaryArchive>, NSError **), NSError **out_error)
 {
     if (!prebuild_slots_inited) return NO;
-    uint32_t start = atomic_fetch_add(&prebuild_rr[kind], 1) % PREBUILD_SLOTS;
+    int nslots = prebuild_active_slots > 0 ? prebuild_active_slots : PREBUILD_SLOTS;
+    uint32_t start = atomic_fetch_add(&prebuild_rr[kind], 1) % (uint32_t)nslots;
     struct prebuild_slot *s = NULL;
-    for (int i = 0; i < PREBUILD_SLOTS; i++) {
-        struct prebuild_slot *cand = &prebuild_slots[kind][(start + (uint32_t)i) % PREBUILD_SLOTS];
+    for (int i = 0; i < nslots; i++) {
+        struct prebuild_slot *cand = &prebuild_slots[kind][(start + (uint32_t)i) % (uint32_t)nslots];
         if (pthread_mutex_trylock(&cand->lock) == 0) {
             s = cand;
             break;
@@ -1274,6 +1448,7 @@ static void prebuild_flush_all_slots(void)
 {
     if (!prebuild_slots_inited) return;
     for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
+        NSMutableArray<archive_add_block> *partial = [NSMutableArray new];
         for (int i = 0; i < PREBUILD_SLOTS; i++) {
             struct prebuild_slot *s = &prebuild_slots[kind][i];
             pthread_mutex_lock(&s->lock);
@@ -1284,9 +1459,18 @@ static void prebuild_flush_all_slots(void)
             s->unsaved = nil;
             s->count = 0;
             pthread_mutex_unlock(&s->lock);
-            if (done_archive && done_count > 0) {
+            if (!done_archive || done_count <= 0) continue;
+            if (done_count < PREBUILD_SHARD_PIPELINES && done_unsaved.count) {
+                [partial addObjectsFromArray:done_unsaved];
+            } else {
                 prebuild_serialize_detached(kind, done_archive, done_unsaved, done_count);
             }
+        }
+        if (partial.count) {
+            NSMutableArray<archive_add_block> *requeue = [NSMutableArray new];
+            int transient = 0;
+            archive_write_batch(kind, partial, 1, requeue, &transient);
+            if (requeue.count) atomic_fetch_add(&archive_dropped, requeue.count);
         }
     }
 }
@@ -1299,7 +1483,7 @@ static void flush_all_archives(void)
         }
         dispatch_barrier_sync(archive_save_queue, ^{
             @autoreleasepool {
-                save_archive_on_queue();
+                save_archive_on_queue_ex(1);
             }
         });
     }

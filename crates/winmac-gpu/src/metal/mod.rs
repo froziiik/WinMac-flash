@@ -43,7 +43,9 @@ use std::time::Duration;
 
 #[cfg(all(test, windows, winmac_dxc_metal))]
 use bridge::RegionArgs;
-use bridge::{Bridge, Call, InitArgs, PipelineArgs, ReleaseArgs};
+use bridge::{
+    Bridge, Call, HostMemoryArgs, InitArgs, PipelineArgs, ReleaseArgs, VmDetachArgs, VmRemapArgs,
+};
 #[cfg(windows)]
 use bridge::{
     LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
@@ -254,6 +256,7 @@ fn make() -> Result<Metal, String> {
         unified: 0,
         max_samplers: 0,
         flags,
+        host_flags: 0,
         name: [0; 64],
         err: [0; 128],
         cache: [0; 512],
@@ -282,6 +285,8 @@ fn make() -> Result<Metal, String> {
         working_set_gib = init.working_set as f64 / f64::from(1u32 << 30),
         unified = init.unified != 0,
         argument_buffer_samplers = init.max_samplers,
+        host_arch = if init.host_flags & 1 != 0 { "arm64" } else { "x86_64" },
+        rosetta = init.host_flags & 2 != 0,
         call_ns,
         "Metal device ready through the bridge"
     );
@@ -520,6 +525,50 @@ impl Metal {
         unsafe { self.bridge.call(Call::Release, &mut a) };
     }
 
+    /// Aliases `[src, src + size)` onto `[target, target + size)` in this task
+    /// via native `mach_vm_remap` on the Unix side.
+    ///
+    /// # Safety
+    /// Both ranges must be page-aligned and owned by the caller.
+    pub(crate) unsafe fn vm_remap(&self, target: u64, src: u64, size: u64, flags: i32) -> (bool, i32, u64) {
+        let mut a = VmRemapArgs {
+            target,
+            src,
+            size,
+            flags: flags as u64,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; caller upholds alignment and ownership.
+        unsafe { self.bridge.call(Call::VmRemap, &mut a) };
+        (a.ok != 0, a.kr as u32 as i32, a.out_addr)
+    }
+
+    /// Detaches `[target, target + size)` back to fresh zeroed anonymous RW pages
+    /// via native `mmap(MAP_PRIVATE | MAP_FIXED | MAP_ANON)` on the Unix side.
+    ///
+    /// # Safety
+    /// The caller must own `[target, target + size)`.
+    pub(crate) unsafe fn vm_detach(&self, target: u64, size: u64) -> bool {
+        let mut a = VmDetachArgs { target, size, ok: 0 };
+        // SAFETY: the entry's struct; caller owns the mapping.
+        unsafe { self.bridge.call(Call::VmDetach, &mut a) };
+        a.ok != 0
+    }
+
+    /// Queries macOS host memory counters (`hw.memsize`, `kern.memorystatus_level`,
+    /// `vm.compressor_bytes_used`, `vm.swapusage`) via native `sysctlbyname`.
+    pub(crate) fn host_memory(&self) -> Option<(u64, u64, Option<u64>, Option<u64>)> {
+        let mut a = HostMemoryArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::HostMemory, &mut a) };
+        (a.ok != 0).then_some((
+            a.total,
+            a.level,
+            (a.has_compressor != 0).then_some(a.compressor),
+            (a.has_swap != 0).then_some(a.swap),
+        ))
+    }
+
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
@@ -705,10 +754,62 @@ impl Metal {
     }
 }
 
+#[cfg(any(windows, test))]
+/// Summary of per-frame present intervals in a reporting window.
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+struct FrameTimeSummary {
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    max_ms: f64,
+    over_100ms: u32,
+}
+
+#[cfg(any(windows, test))]
+/// Per-frame interval collector for `WINMAC_METAL_STATS=1`.
+#[derive(Default)]
+struct FrameTimes {
+    samples: Vec<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl FrameTimes {
+    fn push(&mut self, ns: u64) {
+        self.samples.push(ns);
+    }
+
+    fn take_summary(&mut self) -> FrameTimeSummary {
+        let n = self.samples.len();
+        if n == 0 {
+            return FrameTimeSummary::default();
+        }
+        self.samples.sort_unstable();
+        let last = n - 1;
+        let p50_ns = if n % 2 == 1 {
+            self.samples[n / 2] as f64
+        } else {
+            (self.samples[n / 2 - 1] as f64 + self.samples[n / 2] as f64) * 0.5
+        };
+        let summary = FrameTimeSummary {
+            p50_ms: p50_ns / 1e6,
+            p95_ms: self.samples[last * 95 / 100] as f64 / 1e6,
+            p99_ms: self.samples[last * 99 / 100] as f64 / 1e6,
+            max_ms: self.samples[last] as f64 / 1e6,
+            over_100ms: self.samples.iter().filter(|&&ns| ns >= 100_000_000).count() as u32,
+        };
+        self.samples.clear();
+        if self.samples.capacity() > 2048 {
+            self.samples.shrink_to(2048);
+        }
+        summary
+    }
+}
+
 #[cfg(windows)]
 /// The window's layer and what presenting cost.
 #[derive(Default)]
 struct Presenting {
+    budget: crate::frame_budget::Budget,
     /// The window, once it has a layer.
     window: Option<usize>,
     /// When the next try for a layer may come, after a failed one.
@@ -735,6 +836,8 @@ struct Presenting {
     gpu_seen: u64,
     /// Frames since the last report done with `WINMAC_METAL_CLEAN_VERIFY`'s fast checks.
     fast_verify_frames: u64,
+    /// Per-frame present intervals in the current reporting window (`WINMAC_METAL_STATS=1`).
+    frame_times: FrameTimes,
 }
 
 /// mac, diagnostics: `WINMAC_METAL_HITCH_MS=<n>` (off unless set) writes a
@@ -989,6 +1092,12 @@ impl Metal {
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
             p.worst_ns = p.worst_ns.max(took);
+            if crate::frame_budget::enabled() {
+                p.budget.intervals.push(took);
+            }
+            if queue::stats_timing_on() {
+                p.frame_times.push(took);
+            }
             let limit = hitch_ms();
             if limit != 0 {
                 let made = crate::pipeline::metal::made();
@@ -1034,6 +1143,9 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             p.gpu_seen = 0;
+            if crate::frame_budget::enabled() {
+                p.budget.report(frames as u32, gpu_ms, frames / seconds);
+            }
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
             let (pinned, buried, grave) = memory::held();
@@ -1075,6 +1187,33 @@ impl Metal {
                 skipped = crate::pipeline::take_pending_skips(),
                 "metal frame summary"
             );
+            if queue::stats_timing_on() {
+                let ps = queue::take_phase_stats(frames);
+                let ft = p.frame_times.take_summary();
+                tracing::info!(
+                    frame,
+                    exec = format_args!("{:.1}", ps.exec),
+                    bitmap_ms = format_args!("{:.2}", ps.bitmap_ms),
+                    sync_ms = format_args!("{:.2}", ps.sync_ms),
+                    sub_ms = format_args!("{:.2}", ps.sub_ms),
+                    shadow_ms = format_args!("{:.2}", ps.shadow_ms),
+                    up_full_ms = format_args!("{:.2}", ps.up_full_ms),
+                    up_un_ms = format_args!("{:.2}", ps.up_un_ms),
+                    up_un_calls = format_args!("{:.1}", ps.up_un_calls),
+                    resolve_ms = format_args!("{:.2}", ps.resolve_ms),
+                    resolve_segs = format_args!("{:.1}", ps.resolve_segs),
+                    comp_ms = format_args!("{:.2}", ps.comp_ms),
+                    reap_ms = format_args!("{:.2}", ps.reap_ms),
+                    sub_wait_ms = format_args!("{:.2}", ps.sub_wait_ms),
+                    present_wait_ms = format_args!("{:.2}", ps.present_wait_ms),
+                    p50_ms = format_args!("{:.1}", ft.p50_ms),
+                    p95_ms = format_args!("{:.1}", ft.p95_ms),
+                    p99_ms = format_args!("{:.1}", ft.p99_ms),
+                    max_ms = format_args!("{:.1}", ft.max_ms),
+                    over_100ms = ft.over_100ms,
+                    "metal cpu breakdown"
+                );
+            }
             crate::mask_count::log(frames);
             if let Some(line) = crate::exception_sites::line(frames) {
                 tracing::info!("{line}");
@@ -1151,7 +1290,7 @@ impl Metal {
             crate::hot_pages::log(frames);
             memory::zero_scan(frame);
             {
-                let [calls, read, textures, buffers] = crate::list::metal::barrier_group_counts();
+                let [calls, read, textures, buffers, skipped] = crate::list::metal::barrier_group_counts();
                 if read != 0 {
                     tracing::info!(
                         frame,
@@ -1159,7 +1298,8 @@ impl Metal {
                         read,
                         textures,
                         buffers,
-                        "metal barrier groups (WINMAC_METAL_BARRIER_GROUPS): calls, those read as about the textures they name, and their texture and buffer records"
+                        skipped,
+                        "metal barrier groups (WINMAC_METAL_BARRIER_GROUPS): calls, those read as about the textures they name, their texture and buffer records, and skipped no-ops"
                     );
                 }
             }
@@ -1245,5 +1385,51 @@ impl Metal {
         tracing::info!(width = args.width, height = args.height, "metal: presenting through the window's Metal layer");
         p.window = Some(hwnd.0 as usize);
         true
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::{FrameTimeSummary, FrameTimes};
+
+    #[test]
+    fn frame_times_empty_and_single() {
+        let mut ft = FrameTimes::default();
+        assert_eq!(ft.take_summary(), FrameTimeSummary::default());
+
+        ft.push(33_500_000);
+        let s = ft.take_summary();
+        assert!((s.p50_ms - 33.5).abs() < 1e-6);
+        assert!((s.p95_ms - 33.5).abs() < 1e-6);
+        assert!((s.p99_ms - 33.5).abs() < 1e-6);
+        assert!((s.max_ms - 33.5).abs() < 1e-6);
+        assert_eq!(s.over_100ms, 0);
+        // Drained for the next reporting window.
+        assert_eq!(ft.take_summary(), FrameTimeSummary::default());
+    }
+
+    #[test]
+    fn frame_times_odd_even_percentiles_and_stall_threshold() {
+        let mut ft = FrameTimes::default();
+        // Even count: 4 samples (unsorted), testing median average and 100 ms boundary.
+        for ns in [100_000_000u64, 20_000_000, 99_999_999, 40_000_000] {
+            ft.push(ns);
+        }
+        let s = ft.take_summary();
+        // Sorted: [20, 40, 99.999999, 100] -> median = (40 + 99.999999)/2 = 69.9999995 ms
+        assert!((s.p50_ms - 69.9999995).abs() < 1e-4);
+        assert!((s.max_ms - 100.0).abs() < 1e-6);
+        assert_eq!(s.over_100ms, 1, "only >= 100_000_000 ns counts as over_100ms");
+
+        // Odd count: 101 samples from 1 ms..=101 ms -> p50=51, p95=96, p99=100, max=101, over_100ms=2.
+        for ms in (1u64..=101).rev() {
+            ft.push(ms * 1_000_000);
+        }
+        let s = ft.take_summary();
+        assert!((s.p50_ms - 51.0).abs() < 1e-6);
+        assert!((s.p95_ms - 96.0).abs() < 1e-6);
+        assert!((s.p99_ms - 100.0).abs() < 1e-6);
+        assert!((s.max_ms - 101.0).abs() < 1e-6);
+        assert_eq!(s.over_100ms, 2);
     }
 }

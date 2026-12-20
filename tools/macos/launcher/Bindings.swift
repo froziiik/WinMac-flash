@@ -1,5 +1,56 @@
 import Foundation
 
+/// The saves folder of tools/macos/saves-folder.sh: saves, F10 settings and controls.ini in one folder outside every
+/// Wine prefix, so Rosetta 2 and native ARM64 Wine share them. winmac.sh points the game at it.
+enum SavesFolder {
+    static func support(_ environment: [String: String] = [:]) -> URL {
+        environment["WINMAC_SUPPORT_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/WinMac")
+    }
+
+    static func defaultFolder(environment: [String: String] = [:]) -> URL {
+        support(environment).appendingPathComponent("Saves")
+    }
+
+    static func current(environment: [String: String] = [:]) -> URL {
+        let pointer = support(environment).appendingPathComponent("saves-folder")
+        if let line = (try? String(contentsOf: pointer, encoding: .utf8))?.split(separator: "\n").first, line.hasPrefix("/") {
+            return URL(fileURLWithPath: String(line))
+        }
+        return defaultFolder(environment: environment)
+    }
+
+    /// Whether winmac.sh uses the folder: WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml opt out.
+    static func used(by environment: [String: String], root: URL) -> Bool {
+        if environment["WINMAC_SAVES_FOLDER"] == "0" || !(environment["WINMAC_DATA_DIR"] ?? "").isEmpty { return false }
+        let config = environment["WINMAC_CONFIG"].map { URL(fileURLWithPath: $0) } ?? root.appendingPathComponent("winmac.toml")
+        let text = (try? String(contentsOf: config, encoding: .utf8)) ?? ""
+        return !text.components(separatedBy: .newlines).contains {
+            let line = $0.trimmingCharacters(in: .whitespaces)
+            return line.hasPrefix("data_dir") && line.dropFirst(8).trimmingCharacters(in: .whitespaces).hasPrefix("=")
+        }
+    }
+
+    /// Runs tools/macos/saves-folder.sh (prepare, set <folder> or reset). Returns its message when it fails.
+    @discardableResult
+    static func run(root: URL, _ arguments: [String], environment: [String: String]? = nil) -> String? {
+        let p = Process()
+        let err = Pipe()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [root.appendingPathComponent("tools/macos/saves-folder.sh").path] + arguments
+        if let environment { p.environment = environment }
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = err
+        do { try p.run() } catch { return error.localizedDescription }
+        let data = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus != 0 else { return nil }
+        let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return message.isEmpty ? "The saves folder could not be changed (exit \(p.terminationStatus))." : message
+    }
+}
+
 struct Bindings {
     let file: URL
     let actions: [String]
@@ -34,6 +85,8 @@ struct Bindings {
             } else {
                 throw CocoaError(.fileReadUnsupportedScheme)
             }
+        } else if SavesFolder.used(by: environment, root: root) {
+            file = SavesFolder.current(environment: environment).appendingPathComponent("controls.ini")
         } else {
             file = prefix.appendingPathComponent("drive_c/users/crossover/AppData/Local/winmac/data/controls.ini")
         }
@@ -63,6 +116,14 @@ struct Bindings {
 
     var buttons: [String] { actions.filter { $0.hasPrefix("pad_") }.compactMap { defaults[$0] } }
     var changed: [String] { actions.filter { values[$0] != saved[$0] } }
+    /// Keyboard and mouse actions the file binds to something other than today's default. A later release's new
+    /// defaults never replace these; the launcher offers to reset them instead.
+    var customized: [String] { actions.filter { !$0.hasPrefix("pad_") && !Self.same(saved[$0], defaults[$0]) } }
+
+    static func same(_ a: String?, _ b: String?) -> Bool {
+        let keys = { (v: String?) in (v ?? "").uppercased().components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) } }
+        return keys(a) == keys(b)
+    }
 
     func valid(_ action: String) -> Bool {
         let value = (values[action] ?? "").trimmingCharacters(in: .whitespaces).uppercased()
@@ -78,8 +139,14 @@ struct Bindings {
         let newline = original.contains("\r\n") ? "\r\n" : "\n"
         var lines = original.components(separatedBy: newline)
         for key in changed {
-            let line = key + " = " + values[key]!.trimmingCharacters(in: .whitespaces).uppercased()
-            if let index = lines.lastIndex(where: { Self.entry($0)?.0 == key }) {
+            // A binding put back to its default is written commented out, so later defaults reach it.
+            let value = values[key]!.trimmingCharacters(in: .whitespaces).uppercased()
+            let isDefault = Self.same(value, defaults[key])
+            let line = key + " = " + value
+            if isDefault {
+                // Every line for it, or an earlier one would take over.
+                for index in lines.indices where Self.entry(lines[index])?.0 == key { lines[index] = "; " + lines[index] }
+            } else if let index = lines.lastIndex(where: { Self.entry($0)?.0 == key }) {
                 let comment = lines[index].firstIndex(of: ";").map { " " + lines[index][$0...] } ?? ""
                 lines[index] = line + comment
             } else {
@@ -87,6 +154,19 @@ struct Bindings {
             }
         }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try lines.joined(separator: newline).write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    /// Comments out every keyboard and mouse binding in the file, so each key follows the current default.
+    /// Options (sensitivity and the rest) and controller mappings stay as they are.
+    func resetKeys() throws {
+        guard try Self.read(file) == original else { throw CocoaError(.fileWriteFileExists) }
+        guard !original.isEmpty else { return }
+        let newline = original.contains("\r\n") ? "\r\n" : "\n"
+        let lines = original.components(separatedBy: newline).map { line in
+            guard let key = Self.entry(line)?.0, !key.hasPrefix("pad_"), defaults[key] != nil else { return line }
+            return "; " + line
+        }
         try lines.joined(separator: newline).write(to: file, atomically: true, encoding: .utf8)
     }
 }

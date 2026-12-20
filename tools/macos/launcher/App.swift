@@ -28,6 +28,7 @@ struct WinMacApp: App {
 
 enum Page: String, CaseIterable {
     case play = "Play", graphics = "Graphics", controls = "Controls", performance = "Performance"
+    case presets = "Configs"
     case system = "System", session = "Session", advanced = "Advanced", support = "Help"
     var icon: String {
         switch self {
@@ -35,6 +36,7 @@ enum Page: String, CaseIterable {
         case .graphics: "display"
         case .controls: "gamecontroller"
         case .performance: "gauge.with.dots.needle.50percent"
+        case .presets: "square.grid.2x2"
         case .system: "macwindow"
         case .session: "text.alignleft"
         case .advanced: "slider.horizontal.3"
@@ -90,6 +92,12 @@ struct Launcher: View {
                     Text("Support").bold()
                 }.padding(.horizontal, 12).padding(.bottom, 4)
                 VStack(spacing: 6) {
+                    Link(destination: URL(string: "https://buymeacoffee.com/sahib453")!) {
+                        Label("Buy Me a Coffee", systemImage: "cup.and.saucer.fill").font(.headline)
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity).frame(height: 44)
+                            .background(Color(red: 1, green: 0.867, blue: 0), in: RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(.plain).help("Buy the maintainer a coffee")
                     Link(destination: URL(string: "https://github.com/sponsors/sahib453")!) {
                         Label("GitHub Sponsors", systemImage: "heart.fill").font(.headline).foregroundStyle(.white)
                             .frame(maxWidth: .infinity).frame(height: 44)
@@ -113,7 +121,7 @@ struct Launcher: View {
                     if page == .play {
                         Text("\(ProcessInfo.processInfo.physicalMemory >> 30) GB   /   macOS \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)")
                             .foregroundStyle(.secondary)
-                    } else if page != .support && page != .session {
+                    } else if page != .support && page != .session && page != .presets {
                         Button("Reset launch options") { reset = true }.buttonStyle(.link)
                     }
                 }.padding(.top, 36).padding(.horizontal, 32).padding(.bottom, 18)
@@ -121,11 +129,18 @@ struct Launcher: View {
                     HStack {
                         if updater.installing {
                             ProgressView().controlSize(.small)
-                            Text("Installing \(release.tag_name)… Keep WinMac Flash open.")
+                            Text(release.mirror == nil ? "Installing \(release.tag_name)… Keep WinMac Flash open."
+                                 : "Building \(release.tag_name) from the mirror (a few minutes)… Keep WinMac Flash open.")
                         } else {
                             Text("Upstream WinMac \(release.tag_name) is available.").bold()
+                            if release.mirror != nil {
+                                Text("From the mirror, as GitHub didn’t answer.").foregroundStyle(.secondary)
+                            }
                             Spacer()
-                            Link("Release notes", destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            if release.mirror == nil {
+                                Link("Release notes",
+                                     destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            }
                             Button("Later") { updater.available = nil }
                             Button("Update & Restart") { updater.install() }
                                 .buttonStyle(.borderedProminent)
@@ -163,6 +178,7 @@ struct Launcher: View {
                             Controls(settings: s.settings)
                             options(inputOptions.filter { opt in s.settings.active.contains { $0.id == opt.id } })
                         case .performance: options(memoryOptions)
+                        case .presets: CommunityPresets(s: s)
                         case .system: system
                         case .session: session
                         case .advanced: advanced
@@ -207,7 +223,9 @@ struct Launcher: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(opt.name).fontWeight(.medium)
                         let hint = opt.id == "RAYS" ? s.settings.lightingHint
-                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled) : opt.hint
+                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
+                            : opt.id == wineRuntime.id ? s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
+                            : opt.hint
                         if !hint.isEmpty { Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                     Spacer()
@@ -224,10 +242,17 @@ struct Launcher: View {
                         let label = opt.id == "WINMAC_PROMPTS" ? s.settings.padDefault(opt) : opt.defaultLabel
                         Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : label).tag(nil as String?)
                         ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
-                            Text(s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)).tag(Optional(value))
+                            let itemLabel = opt.id == wineRuntime.id
+                                ? s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
+                                : s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)
+                            let runtimeDisabled = opt.id == wineRuntime.id && (
+                                (value == "arm64-crossarch" && (!s.arm64Installed || !s.arm64CrossArch))
+                                || (value == "arm64-fex" && !s.arm64Installed))
+                            Text(itemLabel).tag(Optional(value))
                                 .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
                                           || (!fsr && value.hasPrefix("fsr4-"))
-                                          || (!grid && Settings.needsReducedGrid(value)))
+                                          || (!grid && Settings.needsReducedGrid(value))
+                                          || runtimeDisabled)
                         }
                     }.labelsHidden().frame(width: 175).disabled(!active.contains(opt.id))
                 }.help(opt.id)
@@ -302,6 +327,26 @@ struct Launcher: View {
                 path("Game folder", s.settings.folder, "folder")
                 path("Optional title profile", s.settings.profile, "toml")
                 Text("Choosing an executable sets the game folder to its parent. For nested executables, choose the game’s root folder separately.").foregroundStyle(.secondary)
+            }
+            heading("Saves")
+            Panel {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Saves folder").bold()
+                        Text(s.savesFolder.path).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(s.savesFolder.path)
+                    }
+                    Spacer()
+                    Button("Show in Finder") {
+                        try? fm.createDirectory(at: s.savesFolder, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(s.savesFolder)
+                    }
+                    if !s.savesDefault { Button("Use default") { s.resetSavesFolder() }.disabled(s.running) }
+                    Button("Change…") { s.chooseSavesFolder() }.disabled(s.running)
+                }
+                Text(s.savesShared
+                     ? "Saves, in-game settings and controls, shared by Rosetta 2 and Native ARM64 Wine. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder."
+                     : "WINMAC_DATA_DIR, WINMAC_SAVES_FOLDER=0 or data_dir in winmac.toml keeps saves elsewhere, so this folder is not used.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
     }

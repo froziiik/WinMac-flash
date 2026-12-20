@@ -44,6 +44,22 @@ int main(void)
     assert(!fg_composite_pipeline(pass, stream, 0, 11));
     u64 later[17] = {OP(K_BARRIER, 1), OP(K_COPY_TEXTURE, 16)};
     assert(!fg_read_only_tail(later, 0, 17));
+    // Buffer-to-buffer K_COPY (len 6) after K_END_PASS cannot touch the presented texture.
+    u64 with_copy[] = {
+        OP(K_RENDER_PIPELINE, 3), 9, 0,
+        OP(K_DRAW, 6), MTLPrimitiveTypeTriangle, 0, 6, 1, 0,
+        OP(K_END_PASS, 1), OP(K_COPY, 6), 0, 0, 0, 0, 0
+    };
+    assert(fg_composite_pipeline(pass, with_copy, 0, 16) == 9);
+    assert(fg_read_only_tail(with_copy, 10, 16));
+    // Truncated or wrong-length K_COPY must still be rejected.
+    assert(!fg_composite_pipeline(pass, with_copy, 0, 15));
+    assert(!fg_read_only_tail(with_copy, 10, 15));
+    with_copy[10] = OP(K_COPY, 5);
+    assert(!fg_composite_pipeline(pass, with_copy, 0, 15));
+    assert(!fg_read_only_tail(with_copy, 10, 15));
+    u64 disp_same[12] = {OP(K_DISPATCH, 12)};
+    assert(!fg_read_only_tail(disp_same, 0, 12));
     stream[6] = 3;
     assert(!fg_composite_pipeline(pass, stream, 0, 10));
     stream[6] = 6;

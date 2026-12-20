@@ -20,6 +20,9 @@ final class Session: ObservableObject {
     @Published var running = false
     @Published var settingUp = false
     @Published var dmg: URL?
+    @Published var arm64Dmg: URL?
+    @Published var arm64Loader: URL?
+    @Published var arm64Profile: URL?
     @Published var status = "Idle"
     @Published var output = ""
     @Published var error: String?
@@ -37,6 +40,42 @@ final class Session: ObservableObject {
             exit(EXIT_FAILURE)
         }
         settings = profile.restore(defaults.data(forKey: profile.key))
+        // Bring the Wine prefixes' saves and controls into the saves folder before the Controls page reads them.
+        if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
+        savesFolder = SavesFolder.current(environment: launchEnvironment)
+    }
+
+    @Published var savesFolder = SavesFolder.current()
+    private var launchEnvironment: [String: String] { settings.process(root: root).environment ?? [:] }
+    /// False when WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml keep saves elsewhere.
+    var savesShared: Bool { SavesFolder.used(by: launchEnvironment, root: root) }
+    var savesDefault: Bool {
+        savesFolder.resolvingSymlinksInPath() == SavesFolder.defaultFolder(environment: launchEnvironment).resolvingSymlinksInPath()
+    }
+
+    /// Copies the saves folder into one the player picks (tools/macos/saves-folder.sh set) and uses it from then on.
+    func chooseSavesFolder() {
+        guard !running else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Use This Folder"
+        panel.message = "Your saves, in-game settings and controls are copied here. The current folder is left as it is."
+        guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
+        moveSaves(["set", url.path])
+    }
+
+    func resetSavesFolder() {
+        guard !running else { return }
+        moveSaves(["reset"])
+    }
+
+    private func moveSaves(_ arguments: [String]) {
+        if let problem = SavesFolder.run(root: root, arguments, environment: launchEnvironment) {
+            error = "Your saves stay where they were.\n\n" + problem
+        }
+        savesFolder = SavesFolder.current(environment: launchEnvironment)
     }
 
     var checks: [(String, Bool)] {
@@ -50,16 +89,28 @@ final class Session: ObservableObject {
         return list.map { ($0.0, fm.fileExists(atPath: root.appendingPathComponent($0.1).path)) }
     }
 
-    var needsSetup: Bool { checks.contains { !$0.1 } }
+    var arm64Installed: Bool { Settings.arm64Installed(root: root) }
+    var arm64CrossArch: Bool { Settings.arm64CrossArchInstalled(root: root) }
+
+    var needsSetup: Bool { settings.wineArm64 ? !arm64Installed : checks.contains { !$0.1 } }
 
     func choose(_ kind: String) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = kind == "folder"
         panel.canChooseFiles = !panel.canChooseDirectories
-        if panel.canChooseFiles { panel.allowedContentTypes = [UTType(filenameExtension: kind) ?? .data] }
+        if kind == "loader" {
+            panel.allowedContentTypes = [.applicationBundle, .zip]
+            panel.treatsFilePackagesAsDirectories = false
+        } else if panel.canChooseFiles {
+            let ext = kind == "arm64dmg" ? "dmg" : kind
+            panel.allowedContentTypes = [UTType(filenameExtension: ext) ?? .data]
+        }
         guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
         switch kind {
         case "dmg": dmg = url
+        case "arm64dmg": arm64Dmg = url
+        case "loader": arm64Loader = url
+        case "provisionprofile": arm64Profile = url
         case "folder": settings.folder = url.path
         case "toml": settings.profile = url.path
         default:
@@ -86,7 +137,7 @@ final class Session: ObservableObject {
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
-        if checks.contains(where: { !$0.1 }) { error = "Missing components. See System for setup instructions."; return }
+        if needsSetup { error = "Missing components. See System for setup instructions."; return }
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
     }
 
@@ -95,13 +146,19 @@ final class Session: ObservableObject {
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true)
     }
 
-    var fsrInstalled: Bool { Settings.fsrInstalled(root: root) }
+    var fsrInstalled: Bool { Settings.fsrInstalled(root: root, arm64: settings.wineArm64) }
     var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root) }
 
     /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
     func installFSR() {
         guard !running else { return }
         run(Settings.fsrProcess(root: root), setup: true)
+    }
+
+    /// The optional Native ARM64 Wine runtime, from the System page. Its log is kept in bench-logs like setup's.
+    func installARM64() {
+        guard !running else { return }
+        run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true)
     }
 
     private func run(_ p: Process, setup: Bool) {

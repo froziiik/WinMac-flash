@@ -1642,11 +1642,20 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         .collect();
     let mut sized = descs.into_iter();
     let mut pending: Vec<(u64, Option<Arc<Built>>)> = Vec::with_capacity(placed.len());
+    // Defer compacted-size queries and top-level side-buffer copies past the build loop so
+    // consecutive bottom-level and top-level builds overlap on the GPU without Accel<->Blit stalls.
+    let mut pending_sizes: Vec<(Handle, (Handle, u64))> = Vec::new();
+    let mut pending_side_copies: Vec<((Handle, u64), (Handle, u64), u64)> = Vec::new();
     for (p, copy) in placed.into_iter().zip(copies) {
         let Placed { job, words, fixes, triangles } = p;
         // Top-level builds read MAP inside `instances()`, and a second write to the same
         // destination in one call needs the prior entry visible to `standing` lookups.
         if (job.top || pending.iter().any(|(dest, _)| *dest == job.dest)) && !pending.is_empty() {
+            if !job.top {
+                for (handle, slot) in pending_sizes.drain(..) {
+                    stream.rt_size(handle, slot);
+                }
+            }
             publish_batch(&mut pending);
         }
         if !job.top && triangles == 0 {
@@ -1735,8 +1744,8 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 side = Some((made, capacity));
             }
             if let Some((side, capacity)) = side.as_ref().filter(|_| n > 0) {
-                stream.copy((data.handle, CONTRIBUTIONS_AT as u64), (side.handle, CONTRIBUTIONS_AT as u64), 4 * n);
-                stream.copy((data.handle, array_at(n as usize) as u64), (side.handle, side_array_at(*capacity) as u64), 4 * n);
+                pending_side_copies.push(((data.handle, CONTRIBUTIONS_AT as u64), (side.handle, CONTRIBUTIONS_AT as u64), 4 * n));
+                pending_side_copies.push(((data.handle, array_at(n as usize) as u64), (side.handle, side_array_at(*capacity) as u64), 4 * n));
             }
             stream.build_top(object.handle, desc.usage, desc.scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
             count(C_TOPS, 1);
@@ -1751,6 +1760,13 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
             built
         } else {
+            // Drain deferred size queries before rebuilding/refitting a handle in place
+            // (a prior job.top flush clears `pending` without draining `pending_sizes`).
+            if pending_sizes.iter().any(|(h, _)| *h == object.handle) {
+                for (handle, slot) in pending_sizes.drain(..) {
+                    stream.rt_size(handle, slot);
+                }
+            }
             if refit {
                 stream.build_bottom(object.handle, desc.usage | RT_REFIT, desc.refit_scratch.max(256), unmapped, &words);
             } else {
@@ -1763,7 +1779,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             // (`WINMAC_METAL_RT=only`: every full build, as the title may ask the size of any.)
             let compacted = if !refit && ((job.flags & 2 != 0 && compact_on()) || crate::mac_switches::metal_rt_only()) { SizeSlot::take() } else { None };
             if let (Some(slot), Some(sizes)) = (&compacted, sizes()) {
-                stream.rt_size(object.handle, (sizes.buffer.handle(), slot.0));
+                pending_sizes.push((object.handle, (sizes.buffer.handle(), slot.0)));
             }
             // (a refit keeps the size its build wrote)
             let compacted = compacted.or_else(|| standing_slot.clone().filter(|_| refit));
@@ -1776,6 +1792,12 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         }
         kept.push(Kept::Building(built.clone()));
         pending.push((job.dest, Some(built)));
+    }
+    for (handle, slot) in pending_sizes {
+        stream.rt_size(handle, slot);
+    }
+    for (src, dst, bytes) in pending_side_copies {
+        stream.copy(src, dst, bytes);
     }
     publish_batch(&mut pending);
     kept

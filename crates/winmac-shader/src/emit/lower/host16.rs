@@ -45,7 +45,8 @@
 //! denormal), of the host's sign.
 
 use super::Lower;
-use crate::emit::bitcode::{Bin, V};
+use crate::emit::bitcode::{Bin, Cast, V};
+use crate::emit::shader::flags;
 
 /// In this crate's tests, `name=1` in the environment turns a Mac switch on
 /// for every translation, so that the whole suite runs with it
@@ -75,6 +76,12 @@ impl Lower<'_> {
     /// host puts there.
     pub(super) fn narrow16_host(&mut self, f: V) -> V {
         let c = self.cur;
+        if self.x.mac.dxil_fast_math && self.native16() {
+            self.s.flags |= flags::NATIVE16;
+            let ht = self.s.m.half();
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, ht);
+            return self.bits_of(h);
+        }
         let h = if self.mode16 == Some(3) {
             self.f16_toward_zero(f)
         } else {

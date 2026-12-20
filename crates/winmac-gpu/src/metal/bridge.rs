@@ -6,8 +6,9 @@
 //! has to be found first: by its full path in `WINMAC_METAL_DLL`, else
 //! beside winmac.exe (Wine does not search `WINEDLLPATH` for a builtin it
 //! is asked for by name). `NtQueryVirtualMemory` with class 1000 gives the
-//! library's handle, and ntdll's `__wine_unix_call(handle, code, args)`
-//! runs entry `code` of its `__wine_unix_call_funcs` with `args`.
+//! library's handle, and ntdll's `__wine_unix_call` (or Wine 12's
+//! `*__wine_unix_call_dispatcher`) runs entry `code` of its
+//! `__wine_unix_call_funcs` with `args`.
 //!
 //! The argument structs below hold only 64-bit words and byte arrays, so
 //! Win64 and SysV lay them out alike. They must match the library's; [`ABI`]
@@ -20,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 35;
+pub(crate) const ABI: u64 = 37;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -54,7 +55,10 @@ pub(crate) enum Call {
     FlushArchive = 24,
     DualSense = 25,
     ArchiveStats = 26,
-    ExtOverlay = 27,
+    VmRemap = 27,
+    VmDetach = 28,
+    HostMemory = 29,
+    ExtOverlay = 30,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -71,6 +75,41 @@ pub(crate) struct ArchiveStatsArgs {
     pub(crate) save_failures: u64,
     pub(crate) rename_failures: u64,
     pub(crate) compiler_mtl4: u64,
+}
+
+/// Alias `[src, src + size)` onto `[target, target + size)` in this task (`vm_remap`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct VmRemapArgs {
+    pub(crate) target: u64,
+    pub(crate) src: u64,
+    pub(crate) size: u64,
+    pub(crate) flags: u64,
+    pub(crate) ok: u64,
+    pub(crate) kr: u64,
+    pub(crate) out_addr: u64,
+}
+
+/// Detach `[target, target + size)` back to fresh anonymous RW pages (`vm_detach`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct VmDetachArgs {
+    pub(crate) target: u64,
+    pub(crate) size: u64,
+    pub(crate) ok: u64,
+}
+
+/// macOS host memory counters via `sysctlbyname` (`host_memory`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct HostMemoryArgs {
+    pub(crate) ok: u64,
+    pub(crate) total: u64,
+    pub(crate) level: u64,
+    pub(crate) has_compressor: u64,
+    pub(crate) compressor: u64,
+    pub(crate) has_swap: u64,
+    pub(crate) swap: u64,
 }
 
 /// `poll_mouse`'s: the AppKit mouse look's input since the last call: relative motion
@@ -144,7 +183,7 @@ pub(crate) struct PanelArgs {
     pub(crate) ok: u64,
 }
 
-/// `ext_overlay`'s (entry 27): generic external ImGui overlay host.
+/// `ext_overlay`'s (entry 30): generic external ImGui overlay host.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct ExtOverlayArgs {
@@ -287,6 +326,8 @@ pub(crate) struct InitArgs {
     pub(crate) max_samplers: u64,
     /// Bit 0: archive read-only (`WINMAC_METAL_ARCHIVE_WRITE=0`); bit 1: offline prebuild mode.
     pub(crate) flags: u64,
+    /// Host architecture flags: bit 0 = native arm64, bit 1 = Rosetta 2 translated.
+    pub(crate) host_flags: u64,
     pub(crate) name: [u8; 64],
     pub(crate) err: [u8; 128],
     /// The folder for the library's shader cache, a POSIX path ending in
@@ -629,9 +670,26 @@ impl Bridge {
             }
             let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
             let query = GetProcAddress(ntdll, c"NtQueryVirtualMemory".as_ptr().cast());
-            let call = GetProcAddress(ntdll, c"__wine_unix_call".as_ptr().cast());
-            let (Some(query), Some(call)) = (query, call) else {
-                return Err("ntdll has no __wine_unix_call (not under Wine?)".into());
+            let call: Option<UnixCall> =
+                if let Some(direct) = GetProcAddress(ntdll, c"__wine_unix_call".as_ptr().cast()) {
+                    Some(std::mem::transmute(direct))
+                } else if let Some(slot) =
+                    GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast())
+                {
+                    let ptr = *(slot as *const *const c_void);
+                    if ptr.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute(ptr))
+                    }
+                } else {
+                    None
+                };
+            let (Some(query), Some(unix_call)) = (query, call) else {
+                return Err(
+                    "ntdll has no __wine_unix_call or __wine_unix_call_dispatcher (not under Wine?)"
+                        .into(),
+                );
             };
             let query: QueryMemory = std::mem::transmute(query);
             let mut handle = 0u64;
@@ -647,10 +705,10 @@ impl Bridge {
             if status != 0 || handle == 0 {
                 return Err(format!(
                     "{path} loaded without its unix library (status {status:#x}): is it the stamped stub, and is \
-                     winmac_metal.so in x86_64-unix beside its folder on WINEDLLPATH?"
+                     winmac_metal.so in x86_64-unix or aarch64-unix beside its folder on WINEDLLPATH?"
                 ));
             }
-            let bridge = Bridge { handle, unix_call: std::mem::transmute(call) };
+            let bridge = Bridge { handle, unix_call };
             let _ = SHARED.set(bridge);
             Ok(bridge)
         }

@@ -105,6 +105,7 @@ static SCALE_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 static SCALE_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 
 // The getter as it was, then its answer in xmm0 times the scale.
+#[cfg(target_arch = "x86_64")]
 macro_rules! density_hook {
     ($name:ident, $orig:ident, $scale:ident) => {
         #[unsafe(naked)]
@@ -124,11 +125,85 @@ macro_rules! density_hook {
     };
 }
 
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_active_hook, ORIG_CROWD_ACTIVE, SCALE_CROWD_ACTIVE);
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_hook, ORIG_CROWD, SCALE_CROWD);
+#[cfg(target_arch = "x86_64")]
 density_hook!(crowd_places_hook, ORIG_CROWD_PLACES, SCALE_CROWD);
+#[cfg(target_arch = "x86_64")]
 density_hook!(traffic_hook, ORIG_TRAFFIC, SCALE_TRAFFIC);
+#[cfg(target_arch = "x86_64")]
 density_hook!(traffic_parked_hook, ORIG_TRAFFIC_PARKED, SCALE_TRAFFIC);
+
+#[cfg(target_arch = "x86_64")]
+fn density_hook_addrs() -> [usize; 5] {
+    [
+        crowd_active_hook as *const () as usize,
+        crowd_hook as *const () as usize,
+        crowd_places_hook as *const () as usize,
+        traffic_hook as *const () as usize,
+        traffic_parked_hook as *const () as usize,
+    ]
+}
+
+/// On `arm64ec`, emit 5 tiny x86-64 stubs into executable memory so x86-64
+/// title callers scale `xmm0` without needing x86-64 `#[unsafe(naked)]`.
+#[cfg(not(target_arch = "x86_64"))]
+fn density_hook_addrs() -> [usize; 5] {
+    use std::sync::OnceLock;
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, ty: u32, prot: u32) -> *mut core::ffi::c_void;
+        fn VirtualProtect(addr: *const core::ffi::c_void, size: usize, prot: u32, old: *mut u32) -> i32;
+    }
+
+    const STRIDE: usize = 64;
+    static SLAB: OnceLock<usize> = OnceLock::new();
+    let base = *SLAB.get_or_init(|| {
+        let pairs: [(&AtomicUsize, &std::sync::atomic::AtomicU32); 5] = [
+            (&ORIG_CROWD_ACTIVE, &SCALE_CROWD_ACTIVE),
+            (&ORIG_CROWD, &SCALE_CROWD),
+            (&ORIG_CROWD_PLACES, &SCALE_CROWD),
+            (&ORIG_TRAFFIC, &SCALE_TRAFFIC),
+            (&ORIG_TRAFFIC_PARKED, &SCALE_TRAFFIC),
+        ];
+        let size = pairs.len() * STRIDE;
+        // SAFETY: allocates a private slab for 5 64-byte x86-64 stubs.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                as *mut u8;
+            assert!(!mem.is_null(), "VirtualAlloc failed for density hook stubs");
+            for (i, &(orig, scale)) in pairs.iter().enumerate() {
+                let mut stub = [0xCCu8; STRIDE];
+                // pushfq; sub rsp, 0x20
+                stub[0..5].copy_from_slice(&[0x9C, 0x48, 0x83, 0xEC, 0x20]);
+                // mov rax, imm64(&orig); call qword ptr [rax]
+                stub[5..7].copy_from_slice(&[0x48, 0xB8]);
+                stub[7..15].copy_from_slice(&((orig as *const AtomicUsize) as u64).to_le_bytes());
+                stub[15..17].copy_from_slice(&[0xFF, 0x10]);
+                // mov rax, imm64(&scale); mulss xmm0, dword ptr [rax]
+                stub[17..19].copy_from_slice(&[0x48, 0xB8]);
+                stub[19..27].copy_from_slice(
+                    &((scale as *const std::sync::atomic::AtomicU32) as u64).to_le_bytes(),
+                );
+                stub[27..31].copy_from_slice(&[0xF3, 0x0F, 0x59, 0x00]);
+                // add rsp, 0x20; popfq; ret
+                stub[31..37].copy_from_slice(&[0x48, 0x83, 0xC4, 0x20, 0x9D, 0xC3]);
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), mem.add(i * STRIDE), STRIDE);
+            }
+            let mut old = 0;
+            VirtualProtect(mem.cast(), size, PAGE_EXECUTE_READ, &mut old);
+            mem as usize
+        }
+    });
+    [base, base + STRIDE, base + 2 * STRIDE, base + 3 * STRIDE, base + 4 * STRIDE]
+}
 
 type TitleHook<'a> = (&'a str, &'a winmac_game::hooks::Function, usize, &'a AtomicUsize);
 
@@ -175,14 +250,15 @@ pub fn population(base: usize) {
         tracing::warn!("hook: none in the table (the density getters): WINMAC_CROWD_DENSITY and WINMAC_TRAFFIC_DENSITY do nothing");
         return;
     };
+    let [h_crowd_active, h_crowd, h_crowd_places, h_traffic, h_traffic_parked] = density_hook_addrs();
     let crowd: [TitleHook; 3] = [
-        ("the crowd's active share", &p.crowd_active, crowd_active_hook as *const () as usize, &ORIG_CROWD_ACTIVE),
-        ("the crowd density", &p.crowd, crowd_hook as *const () as usize, &ORIG_CROWD),
-        ("the crowd density at set places", &p.crowd_places, crowd_places_hook as *const () as usize, &ORIG_CROWD_PLACES),
+        ("the crowd's active share", &p.crowd_active, h_crowd_active, &ORIG_CROWD_ACTIVE),
+        ("the crowd density", &p.crowd, h_crowd, &ORIG_CROWD),
+        ("the crowd density at set places", &p.crowd_places, h_crowd_places, &ORIG_CROWD_PLACES),
     ];
     let traffic: [TitleHook; 2] = [
-        ("the traffic density", &p.traffic, traffic_hook as *const () as usize, &ORIG_TRAFFIC),
-        ("the parked traffic density", &p.traffic_parked, traffic_parked_hook as *const () as usize, &ORIG_TRAFFIC_PARKED),
+        ("the traffic density", &p.traffic, h_traffic, &ORIG_TRAFFIC),
+        ("the parked traffic density", &p.traffic_parked, h_traffic_parked, &ORIG_TRAFFIC_PARKED),
     ];
     let crowd_ok = crowd_asked && group_matches(base, &crowd) && place_group(base, &crowd);
     let traffic_ok = traffic_asked && group_matches(base, &traffic) && place_group(base, &traffic);
@@ -247,6 +323,17 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
         return result;
     }
     let Some(&percent) = RENDER_PERCENT.get() else { return result };
+    let base = RESIZE_BASE.load(Ordering::Acquire);
+    let percent = if base != 0 && (x, y) == (1920, 1080) {
+        let allocating = width as usize == base + TARGET_WIDTH && height as usize == base + TARGET_WIDTH + 4;
+        winmac_gpu::frame_budget::balanced_size(allocating, || {
+            // SAFETY: `resize_matches` checked this whole function: it sets the title's resize flag and returns.
+            let request: extern "system" fn() = unsafe { std::mem::transmute(base + REQUEST_RESIZE) };
+            request();
+        })
+    } else {
+        percent
+    };
     let (w, h) = (scaled_side(x, percent), scaled_side(y, percent));
     // SAFETY: the verified function writes these two output dimensions and returns the height.
     unsafe {
@@ -259,7 +346,146 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
     h
 }
 
-pub fn render_mode(base: usize) {
+// The title lays its render targets out again at every size change. For each target it finds the
+// later targets that share a memory page with it by comparing every pair of page lists: about
+// 320 ms of one switch on M5 Pro. `overlaps` answers the same question from an index of the pages.
+// Measured on Apple family 10 (M5 Pro) only.
+const OVERLAP_LOOP: usize = 0x247_41f2;
+const OVERLAP_DONE: usize = 0x247_42b5;
+// The loop as the supported build has it, from the detour to the code that takes its answer.
+const OVERLAP_CODE: [u8; 231] = [
+    0x48, 0x8d, 0x0c, 0x40, 0x48, 0x8d, 0x70, 0x01, 0x49, 0x8d, 0x0c, 0xcf, 0x48, 0x89, 0x4d, 0x08, 0x4c, 0x39,
+    0xee, 0x0f, 0x83, 0xaa, 0x00, 0x00, 0x00, 0x44, 0x8b, 0x41, 0x08, 0x41, 0x81, 0xf8, 0x00, 0x00, 0x01, 0x00,
+    0x0f, 0x82, 0x99, 0x00, 0x00, 0x00, 0x41, 0xc1, 0xe8, 0x10, 0x49, 0x89, 0xf1, 0x4f, 0x8d, 0x14, 0x49, 0x47,
+    0x8b, 0x5c, 0xd7, 0x08, 0x41, 0x81, 0xfb, 0x00, 0x00, 0x01, 0x00, 0x72, 0x74, 0x4f, 0x8d, 0x14, 0xd7, 0x41,
+    0xc1, 0xeb, 0x10, 0x31, 0xdb, 0x45, 0x31, 0xff, 0x41, 0xf6, 0xc7, 0x01, 0x75, 0x32, 0x48, 0x8b, 0x4d, 0x10,
+    0x48, 0x8b, 0x3c, 0xc1, 0x4e, 0x8b, 0x2c, 0xc9, 0x4c, 0x8b, 0x24, 0xdf, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x4d,
+    0x3b, 0x64, 0xfd, 0xf8, 0x44, 0x89, 0xf9, 0x41, 0x0f, 0x94, 0xc7, 0x41, 0x08, 0xcf, 0x4c, 0x39, 0xdf, 0x73,
+    0x09, 0x48, 0xff, 0xc7, 0x41, 0xf6, 0xc7, 0x01, 0x74, 0xe3, 0x48, 0xff, 0xc3, 0x4c, 0x39, 0xc3, 0x73, 0x06,
+    0x41, 0xf6, 0xc7, 0x01, 0x74, 0xba, 0x41, 0xf6, 0xc7, 0x01, 0x74, 0x13, 0x49, 0x8b, 0x0a, 0x4c, 0x8b, 0x5d,
+    0x18, 0x41, 0x89, 0xd2, 0xff, 0xc2, 0x48, 0x8b, 0x09, 0x4b, 0x89, 0x0c, 0xd3, 0x4c, 0x8b, 0x6d, 0xf8, 0x4c,
+    0x8b, 0x7d, 0x00, 0x49, 0xff, 0xc1, 0x4d, 0x39, 0xe9, 0x0f, 0x82, 0x6e, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x45,
+    0x08, 0x48, 0x8b, 0x00, 0x48, 0x8b, 0x08, 0x48, 0x83, 0xec, 0x20, 0x4c, 0x8b, 0x45, 0x18, 0xe8, 0x64, 0xaf,
+    0xff, 0xfe, 0x48, 0x83, 0xc4, 0x20, 0x4c, 0x39, 0xee, 0x0f, 0x85, 0x94, 0xfe, 0xff, 0xff,
+];
+static OVERLAP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static OVERLAP_RESUME: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    // The pages of one layout: who asked (entries, lists, count) and each page's targets in order.
+    static PAGES: std::cell::RefCell<((usize, usize, usize), std::collections::HashMap<u64, Vec<u32>>)> =
+        std::cell::RefCell::new(((0, 0, 0), std::collections::HashMap::new()));
+}
+
+/// Appends to `out[count..]` the object of every entry after `i` that has a page of entry `i`'s, in
+/// the entries' order, as the title's loop does: the new count.
+///
+/// # Safety
+/// `entries` has `n` 24-byte entries (a pointer to the object's pointer, and the number of pages in
+/// the high half of the 32 bits at +8); `lists[k]` has entry `k`'s pages; `out` has room for `n`.
+unsafe extern "system" fn overlaps(entries: *const [u64; 3], lists: *const *const u64, n: usize, i: usize, out: *mut u64, count: u32) -> u32 {
+    // SAFETY: by contract, for every read below.
+    let pages = |k: usize| unsafe {
+        let len = ((*entries.add(k))[1] as u32 >> 16) as usize;
+        std::slice::from_raw_parts(*lists.add(k), len)
+    };
+    let mine = pages(i);
+    if i + 1 >= n || mine.is_empty() {
+        return count;
+    }
+    PAGES.with_borrow_mut(|(key, index)| {
+        let now = (entries as usize, lists as usize, n);
+        if i == 0 || *key != now {
+            *key = now;
+            index.clear();
+            for k in 0..n {
+                for &page in pages(k) {
+                    index.entry(page).or_default().push(k as u32);
+                }
+            }
+        }
+        let mut later: Vec<u32> = mine.iter().filter_map(|p| index.get(p)).flatten().copied().filter(|&k| k as usize > i).collect();
+        later.sort_unstable();
+        later.dedup();
+        let mut count = count;
+        for k in later {
+            // SAFETY: by contract: the entry's first field points at the object's pointer.
+            unsafe { *out.add(count as usize) = *((*entries.add(k as usize))[0] as *const u64) };
+            count += 1;
+        }
+        count
+    })
+}
+
+// Entered in place of the loop's first two instructions, in the title's frame: rax is the entry,
+// r13 the count, r15 the entries, edx the answers so far, [rbp+0x10] the lists, [rbp+0x18] the answers.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn overlap_hook() {
+    core::arch::naked_asm!(
+        "lea rcx, [rax + 2*rax]",
+        "lea rsi, [rax + 1]",
+        "lea rcx, [r15 + 8*rcx]",
+        "mov [rbp + 8], rcx",
+        "sub rsp, 0x30",
+        "mov [rsp + 0x28], rdx",
+        "mov rcx, r15",
+        "mov r8, r13",
+        "mov r9, rax",
+        "mov rax, [rbp + 0x18]",
+        "mov [rsp + 0x20], rax",
+        "mov rdx, [rbp + 0x10]",
+        "call {overlaps}",
+        "add rsp, 0x30",
+        "mov edx, eax",
+        "jmp qword ptr [rip + {resume}]",
+        overlaps = sym overlaps,
+        resume = sym OVERLAP_RESUME,
+    )
+}
+
+// The hook is x86-64 code entered from the title's own: under ARM64EC it is left out and the title's
+// loop runs as it is.
+#[cfg(not(target_arch = "x86_64"))]
+fn install_overlaps(_base: usize) -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn install_overlaps(base: usize) -> bool {
+    // SAFETY: `resize_matches` checked that the image reaches past this code.
+    if unsafe { std::slice::from_raw_parts((base + OVERLAP_LOOP) as *const u8, OVERLAP_CODE.len()) } != OVERLAP_CODE {
+        return false;
+    }
+    OVERLAP_RESUME.store(base + OVERLAP_DONE, Ordering::Release);
+    // SAFETY: the two displaced instructions are whole, hold no branch and only their start is branched to;
+    // the hook leaves every register the code at `OVERLAP_DONE` reads as the loop does. No title code runs yet.
+    unsafe { winmac_loader::detour(base + OVERLAP_LOOP, &OVERLAP_CODE[..8], &[], overlap_hook as *const () as usize, &OVERLAP_ORIGINAL) }.is_ok()
+}
+
+static RESIZE_BASE: AtomicUsize = AtomicUsize::new(0);
+const REQUEST_RESIZE: usize = 0x247_3670;
+const TARGET_WIDTH: usize = 0x99F_ECF8;
+
+// The supported build passes the addresses of its global width and height
+// only when allocating targets. Check both RIP-relative references and the
+// entire request method before allowing the balanced hook to change tiers.
+fn resize_matches(base: usize, image_size: usize) -> bool {
+    if image_size < TARGET_WIDTH + 8 {
+        return false;
+    }
+    let matches = |rva: usize, bytes: &[u8]| {
+        // SAFETY: both code ranges are below the checked globals in the mapped image.
+        unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) == bytes }
+    };
+    matches(REQUEST_RESIZE, &[0xc6, 0x05, 0xa9, 0xad, 0x16, 0x05, 0x01, 0xc3])
+        && matches(0x1DE_40DD, &[
+            0x48, 0x8d, 0x0d, 0x14, 0xac, 0xc1, 0x07, 0x99, 0x41, 0xf7, 0xf8,
+            0x48, 0x8d, 0x15, 0x0d, 0xac, 0xc1, 0x07,
+        ])
+}
+
+pub fn render_mode(base: usize, image_size: usize) {
     // Both overrides target the same function. An explicit numeric scale wins.
     if winmac_game::hooks::parse_render_scale(std::env::var("WINMAC_RENDER_SCALE").ok().as_deref()).is_some() {
         return;
@@ -283,6 +509,16 @@ pub fn render_mode(base: usize) {
         return;
     }
     if RENDER_PERCENT.set(percent).is_ok() && place_group(base, &group) {
+        if percent == 58 && winmac_gpu::frame_budget::adaptive() {
+            if resize_matches(base, image_size) {
+                if std::env::var("WINMAC_FRAME_BUDGET_OVERLAPS").as_deref() != Ok("0") {
+                    tracing::info!(placed = install_overlaps(base), "render target overlap index");
+                }
+                RESIZE_BASE.store(base, Ordering::Release);
+            } else {
+                tracing::warn!("adaptive resize unavailable for this title build, keeping balanced");
+            }
+        }
         tracing::info!("WINMAC_UPSCALER_MODE={mode}: using {percent}% render scale on the FidelityFX path");
     }
 }
@@ -307,6 +543,7 @@ extern "C" fn first_person_selecting() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "C" fn first_person_select() {
     core::arch::naked_asm!(
@@ -347,6 +584,85 @@ extern "C" fn first_person_select() {
     )
 }
 
+#[cfg(target_arch = "x86_64")]
+fn first_person_select_addr() -> usize {
+    first_person_select as *const () as usize
+}
+
+/// Encodes a register-, XMM-, and flag-preserving x86-64 detour stub that calls
+/// `selecting` and tail-jumps to `*original_slot` via a reserved stack slot.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn encode_first_person_stub(selecting: usize, original_slot: usize) -> Vec<u8> {
+    let mut c = Vec::with_capacity(128);
+    // Reserve jump-target slot above saved flags/registers (does not modify flags),
+    // then push flags + volatile GPRs. 9 pushes (72 B) from rsp % 16 == 8 -> 0 mod 16.
+    c.extend([
+        0x50, // push rax (reserved target slot)
+        0x9C, // pushfq
+        0x50, 0x51, 0x52, // push rax, rcx, rdx
+        0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, // push r8..r11
+    ]);
+    // 0x20 Win64 shadow space + 6 * 16 B for xmm0..xmm5 (keeps rsp % 16 == 0).
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00]); // sub rsp, 0x80
+    for x in 0..6u8 {
+        c.extend([0x0F, 0x11, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]); // movups [rsp+..], xmmN
+    }
+    c.extend([0x48, 0xB8]); // mov rax, imm64(selecting)
+    c.extend((selecting as u64).to_le_bytes());
+    c.extend([0xFF, 0xD0]); // call rax
+    for x in 0..6u8 {
+        c.extend([0x0F, 0x10, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]); // movups xmmN, [rsp+..]
+    }
+    c.extend([0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00]); // add rsp, 0x80
+    // Load *original_slot into the reserved target slot at [rsp + 0x40] (above r11..rax + rflags).
+    c.extend([0x48, 0xB8]); // mov rax, imm64(original_slot)
+    c.extend((original_slot as u64).to_le_bytes());
+    c.extend([0x48, 0x8B, 0x00]); // mov rax, [rax]
+    c.extend([0x48, 0x89, 0x44, 0x24, 0x40]); // mov [rsp + 0x40], rax
+    c.extend([
+        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, // pop r11..r8
+        0x5A, 0x59, 0x58, // pop rdx, rcx, rax
+        0x9D, // popfq
+        0xC3, // ret (pops *original_slot into rip, preserving all regs and flags)
+    ]);
+    c
+}
+
+/// On `arm64ec`, emit the x86-64 camera-selector stub into executable memory so
+/// the emulated x86-64 title preserves all registers/XMM/flags across `first_person_selecting`.
+#[cfg(not(target_arch = "x86_64"))]
+fn first_person_select_addr() -> usize {
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, ty: u32, prot: u32) -> *mut core::ffi::c_void;
+        fn VirtualProtect(addr: *const core::ffi::c_void, size: usize, prot: u32, old: *mut u32) -> i32;
+        fn FlushInstructionCache(process: *mut core::ffi::c_void, base: *const core::ffi::c_void, size: usize) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    }
+
+    static STUB: OnceLock<usize> = OnceLock::new();
+    *STUB.get_or_init(|| {
+        let code = encode_first_person_stub(
+            first_person_selecting as *const () as usize,
+            (&FIRST_PERSON_SELECT as *const AtomicUsize) as usize,
+        );
+        // SAFETY: allocates a private executable page for the camera-selector stub.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!mem.is_null(), "VirtualAlloc failed for first_person_select stub");
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem, code.len());
+            let mut old = 0;
+            VirtualProtect(mem.cast(), 4096, PAGE_EXECUTE_READ, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), mem.cast(), code.len());
+            mem as usize
+        }
+    })
+}
+
 /// Detours the title's camera selector in the image at `base`, enabling the
 /// `first_person` option (F10 menu or F7) and the first-person FOV hook.
 pub fn first_person(base: usize) {
@@ -368,7 +684,7 @@ pub fn first_person(base: usize) {
             base + f.rva,
             f.entry,
             f.rip_relative,
-            first_person_select as *const () as usize,
+            first_person_select_addr(),
             &FIRST_PERSON_SELECT,
         )
     } {
@@ -465,7 +781,7 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
 
 /// Detours `frame_settings_mgr_apply` and `frame_settings_mgr_needs_update`
 /// so motion blur settings (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`)
-/// reach the title both at startup and live from F10.
+/// and the frame-rate limit (`frame_rate`) reach the title both at startup and live from F10.
 pub fn title_settings(base: usize) {
     let Some(m) = winmac_game::hooks::hooks().settings.as_ref() else {
         return;
@@ -682,6 +998,27 @@ fn render_percent_is_bounded_and_grid_aligned() {
         let p = render_percent(mode).unwrap();
         assert_eq!((scaled_side(1920, p), scaled_side(1080, p)), expected);
     }
+}
+
+#[test]
+fn first_person_stub_preserves_regs_and_embeds_targets() {
+    let selecting = 0x1122_3344_5566_7788usize;
+    let original = 0x8877_6655_4433_2211usize;
+    let stub = encode_first_person_stub(selecting, original);
+    // Prologue: push rax; pushfq; push rax..r11; sub rsp, 0x80
+    assert_eq!(&stub[..20], &[
+        0x50, 0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
+        0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00,
+    ]);
+    // Embedded selecting target before `call rax` (0xFF 0xD0)
+    assert!(stub.windows(10).any(|w| w[..8] == (selecting as u64).to_le_bytes() && w[8..] == [0xFF, 0xD0]));
+    // Embedded original_slot target before `mov rax, [rax]; mov [rsp+0x40], rax`
+    assert!(stub.windows(16).any(|w| {
+        w[..8] == (original as u64).to_le_bytes()
+            && w[8..] == [0x48, 0x8B, 0x00, 0x48, 0x89, 0x44, 0x24, 0x40]
+    }));
+    // Epilogue: pop r11..r8, rdx, rcx, rax, popfq, ret
+    assert!(stub.ends_with(&[0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D, 0xC3]));
 }
 
 static PRESET_KIND: std::sync::OnceLock<winmac_game::hooks::GraphicsPreset> = std::sync::OnceLock::new();

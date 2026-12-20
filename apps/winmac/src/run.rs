@@ -124,7 +124,7 @@ pub fn run(
         let low_guards = match std::env::var("WINMAC_LOW_GUARDS").as_deref() {
             Ok("1") => true,
             Ok("0") => false,
-            _ => !winmac_gpu::rosetta(),
+            _ => !winmac_gpu::wine_darwin(),
         };
         if low_guards {
             winmac_hle::modules::xmem::low_guards::install();
@@ -154,6 +154,12 @@ pub fn run(
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     if execute {
         check_startup_archive(&title_dir.join(crate::tables::startup_archive(None).0))?;
+    }
+    if winmac_gpu::native_arm64_wine() {
+        println!(
+            "wine host      native arm64 ({})",
+            if winmac_gpu::crossarch() { "CrossArch" } else { "FEX" }
+        );
     }
     // Rosetta cannot resume these when they fault partway.
     let masked = winmac_loader::masked::masked_stores(&prepared.info, &original);
@@ -203,14 +209,14 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
-    // clwb faults under Rosetta, an exception per write-back loop.
-    // Only there, the same check fault tracking uses; `WINMAC_NOP_CLWB=0`
-    // turns it off and `1` turns it on elsewhere.
+    // clwb faults under Rosetta and CrossArchitecture.framework, an exception
+    // per write-back loop. `WINMAC_NOP_CLWB=0` turns it off and `1` turns it on
+    // elsewhere.
     #[cfg(windows)]
     if match std::env::var("WINMAC_NOP_CLWB").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => winmac_gpu::rosetta(),
+        _ => winmac_gpu::rosetta() || winmac_gpu::crossarch(),
     } {
         println!(
             "clwb loops     {} made NOPs",
@@ -818,7 +824,7 @@ pub fn run(
         }
     }
     if !custom_render_scale {
-        crate::hooks::render_mode(image.base());
+        crate::hooks::render_mode(image.base(), image.info().size_of_image as usize);
     }
     // `WINMAC_CROWD_DENSITY`, `WINMAC_TRAFFIC_DENSITY`, `WINMAC_DRAW_SCALE`: nothing is placed with none set.
     crate::hooks::population(image.base());
