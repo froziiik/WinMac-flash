@@ -281,8 +281,8 @@ static NSString *const PRESENT_SOURCE = @
     "            return float4(fg, 0.98 * edge_a);\n"
     "        }\n"
     "    }\n"
-    // The pipeline queue's progress: a thin bar under the last row.
-    "    if (h.bar_on != 0u && gp.y >= 39 && gp.y < 41 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
+    // The pipeline queue's progress: a thin bar under the last row (bar_on is its y offset, 0 when hidden).
+    "    if (h.bar_on != 0u && gp.y >= int(h.bar_on) && gp.y < int(h.bar_on) + 2 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
     "        bool full = float(gp.x) < h.bar_w * h.bar_frac;\n"
     "        return full ? float4(1.00, 0.80, 0.30, 0.95 * edge_a) : float4(1.0, 1.0, 1.0, 0.14 * edge_a);\n"
     "    }\n"
@@ -312,6 +312,16 @@ static int fps_overlay_enabled(void)
     if (fps_overlay_on < 0) fps_overlay_on = fps_overlay_env();
     return fps_overlay_on;
 }
+
+#define HUD_SHOW_FPS       (1u << 0)
+#define HUD_SHOW_MS        (1u << 1)
+#define HUD_SHOW_CPU       (1u << 2)
+#define HUD_SHOW_RAM       (1u << 3)
+#define HUD_SHOW_METAL_MEM (1u << 4)
+#define HUD_SHOW_PIPELINES (1u << 5)
+#define HUD_SHOW_ALL_MASK  0x3Fu
+#define HUD_SHOW_DEFAULT   (HUD_SHOW_FPS | HUD_SHOW_MS | HUD_SHOW_CPU | HUD_SHOW_RAM | HUD_SHOW_PIPELINES)
+static int hud_elements_mask = (int)HUD_SHOW_DEFAULT;
 
 static uint8_t hud_char_code(char ch)
 {
@@ -413,7 +423,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     static int head = 0, count = 0;
     static double disp_fps = -1.0, disp_ms = -1.0, disp_shown = -1.0;
     static u64 last_update = 0;
-    static double disp_cpu = -1.0, disp_ram_gb = -1.0;
+    static double disp_cpu = -1.0, disp_ram_gb = -1.0, disp_metal_gb = -1.0;
     static int disp_thermal = -1;
     static u64 last_sys_update = 0;
     static int have_cpu = 0;
@@ -478,40 +488,87 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
             fprintf(stderr, "winmac_metal: thermal pressure level %d (%s)\n", thermal, hud_thermal_name(thermal));
         }
         disp_thermal = thermal;
+        if (device) {
+            disp_metal_gb = (double)[device currentAllocatedSize] / 1073741824.0;
+        }
     }
 
+    unsigned mask = (unsigned)hud_elements_mask & HUD_SHOW_ALL_MASK;
+    int show_fps = (mask & HUD_SHOW_FPS) != 0;
+    int show_ms = (mask & HUD_SHOW_MS) != 0;
+    int show_cpu = (mask & HUD_SHOW_CPU) != 0;
+    int show_ram = (mask & HUD_SHOW_RAM) != 0;
+    int show_metal = (mask & HUD_SHOW_METAL_MEM) != 0;
+    int show_pipes = (mask & HUD_SHOW_PIPELINES) != 0;
+
     // Rows are text with '\x01' switching dim (labels, units) on and off and '\x02' frame generation's chip.
-    char row0[64], row1[48], row2[48], row3[48];
-    int fps_len = 4;
-    if (disp_fps >= 0.0) {
-        double f = disp_fps > 999.9 ? 999.9 : disp_fps;
-        double m = disp_ms > 999.9 ? 999.9 : disp_ms;
-        fps_len = snprintf(row0, sizeof(row0), "%4.1f", f);
-        if (fps_len < 0 || fps_len > 8) fps_len = 5;
-        if (disp_shown >= 0.0) {
-            // Frame generation making frames ("40 FG", not "20 FPS 40 FG"): the rate the window
-            // shows, on its chip in place of the title's rate, then the title's frame time.
-            double g = disp_shown > 999.9 ? 999.9 : disp_shown;
-            fps_len = 0;
-            snprintf(row0, sizeof(row0), "\x02 %4.1f FG \x02\x01 | \x01%4.1f\x01 ms", g, m);
-        } else if (fg_armed) {
-            // On, but no frame made in the last half second (a menu, a loading screen, a history starting over).
-            snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "\x01 FPS | \x01%4.1f\x01 ms | FG idle", m);
-        } else {
-            snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "\x01 FPS | \x01%4.1f\x01 ms", m);
+    char row0[64], row1[64], row2[48], row3[48];
+    row0[0] = row1[0] = row2[0] = row3[0] = 0;
+    int fps_len = 0;
+    if (show_fps || show_ms) {
+        int off = 0;
+        if (show_fps) {
+            if (disp_fps >= 0.0) {
+                double f = disp_fps > 999.9 ? 999.9 : disp_fps;
+                if (disp_shown >= 0.0) {
+                    double g = disp_shown > 999.9 ? 999.9 : disp_shown;
+                    fps_len = 0;
+                    off = snprintf(row0, sizeof(row0), "\x02 %4.1f FG \x02", g);
+                } else if (fg_armed) {
+                    fps_len = snprintf(row0, sizeof(row0), "%4.1f", f);
+                    if (fps_len < 0 || fps_len > 8) fps_len = 5;
+                    off = fps_len + snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "\x01 FPS\x01");
+                } else {
+                    fps_len = snprintf(row0, sizeof(row0), "%4.1f", f);
+                    if (fps_len < 0 || fps_len > 8) fps_len = 5;
+                    off = fps_len + snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "\x01 FPS\x01");
+                }
+            } else {
+                fps_len = 4;
+                off = snprintf(row0, sizeof(row0), "--.-\x01 FPS\x01");
+            }
         }
-    } else {
-        snprintf(row0, sizeof(row0), "--.-\x01 FPS | \x01--.-\x01 ms");
+        if (show_ms) {
+            if (off > 0 && off < (int)sizeof(row0)) {
+                off += snprintf(row0 + off, sizeof(row0) - (size_t)off, "\x01 | \x01");
+            }
+            if (disp_fps >= 0.0) {
+                double m = disp_ms > 999.9 ? 999.9 : disp_ms;
+                off += snprintf(row0 + off, sizeof(row0) - (size_t)off, "%4.1f\x01 ms\x01", m);
+            } else {
+                off += snprintf(row0 + off, sizeof(row0) - (size_t)off, "--.-\x01 ms\x01");
+            }
+        }
+        if (show_fps && disp_shown < 0.0 && fg_armed && off > 0 && off < (int)sizeof(row0)) {
+            snprintf(row0 + off, sizeof(row0) - (size_t)off, "\x01 | \x01FG idle");
+        }
     }
-    char cpu[8], ram[8];
-    if (disp_cpu >= 0.0) snprintf(cpu, sizeof(cpu), "%3.0f%%", disp_cpu); else snprintf(cpu, sizeof(cpu), " --%%");
-    if (disp_ram_gb >= 0.0) snprintf(ram, sizeof(ram), "%4.1fG", disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb);
-    else snprintf(ram, sizeof(ram), "--.-G");
-    if (disp_thermal >= 0) {
+    if (show_cpu || show_ram || show_metal) {
+        int off = 0;
+        if (show_cpu) {
+            char cpu[8];
+            if (disp_cpu >= 0.0) snprintf(cpu, sizeof(cpu), "%3.0f%%", disp_cpu); else snprintf(cpu, sizeof(cpu), " --%%");
+            off += snprintf(row1 + off, sizeof(row1) - (size_t)off, "\x01" "CPU\x01 %s", cpu);
+        }
+        if (show_ram) {
+            char ram[8];
+            if (disp_ram_gb >= 0.0) snprintf(ram, sizeof(ram), "%4.1fG", disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb);
+            else snprintf(ram, sizeof(ram), "--.-G");
+            if (off > 0) off += snprintf(row1 + off, sizeof(row1) - (size_t)off, "\x01 | \x01");
+            off += snprintf(row1 + off, sizeof(row1) - (size_t)off, "\x01" "RAM\x01 %s", ram);
+        }
+        if (show_metal) {
+            char mtl[8];
+            if (disp_metal_gb >= 0.0) snprintf(mtl, sizeof(mtl), "%4.1fG", disp_metal_gb > 99.9 ? 99.9 : disp_metal_gb);
+            else snprintf(mtl, sizeof(mtl), "--.-G");
+            if (off > 0) off += snprintf(row1 + off, sizeof(row1) - (size_t)off, "\x01 | \x01");
+            snprintf(row1 + off, sizeof(row1) - (size_t)off, "\x01" "MTL\x01 %s", mtl);
+        }
+    }
+    if (disp_thermal >= 0 && (show_cpu || show_ram || show_metal)) {
         int t = disp_thermal > 9 ? 9 : disp_thermal;
-        snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s\x01 | HEAT\x01 %d", cpu, ram, t);
-    } else {
-        snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s", cpu, ram);
+        size_t n = strlen(row1);
+        snprintf(row1 + n, sizeof(row1) - n, "\x01 | HEAT\x01 %d", t);
     }
 
     // The pipeline queue: a session runs from the first queued pipeline until the queue has been empty for 3 s. Its rows
@@ -540,7 +597,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     }
     row2[0] = row3[0] = 0;
     float bar_frac = 0.0f;
-    if (compiling && sess_start != 0) {
+    if (show_pipes && compiling && sess_start != 0) {
         u64 done_s = pipes_done > sess_done0 ? pipes_done - sess_done0 : 0;
         snprintf(row2, sizeof(row2), "Pipelines %llu\x01 left | \x01%llu\x01 done",
                  (unsigned long long)pipes_left, (unsigned long long)done_s);
@@ -565,27 +622,39 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     }
 
     memset(hud, 0, sizeof(*hud));
-    const char *rows[4] = { row0, row1, row2, row3 };
+    const char *src_rows[4] = { row0, row1, row2, row3 };
     uint32_t lens[4] = { 0, 0, 0, 0 };
+    uint32_t out_row = 0;
+    uint32_t bar_y = 0;
+    uint32_t out_fps_chars = 0;
     for (int r = 0; r < 4; r++) {
+        if (!src_rows[r][0]) continue;
         int dim = 0, chip = 0;
-        for (const char *c = rows[r]; *c && lens[r] < 32; c++) {
+        uint32_t len = 0;
+        for (const char *c = src_rows[r]; *c && len < 32; c++) {
             if (*c == '\x01') { dim = !dim; continue; }
             if (*c == '\x02') { chip = !chip; continue; }
             uint8_t g = hud_char_code(*c);
             if (chip) g |= 0x40;
             else if (dim || *c == '|') g |= 0x80;
-            hud->chars[32u * (uint32_t)r + lens[r]++] = g;
+            hud->chars[32u * out_row + len++] = g;
         }
+        if (r == 0) out_fps_chars = (uint32_t)fps_len;
+        lens[out_row] = len;
+        out_row++;
+        if (r == 3 && len > 0) bar_y = out_row * 10u - 1u;
     }
     hud->count0 = lens[0];
-    hud->fps_chars = (uint32_t)fps_len;
+    hud->fps_chars = out_fps_chars;
     hud->count1 = lens[1];
     hud->count2 = lens[2];
     hud->count3 = lens[3];
 
+    if (out_row == 0) {
+        return;
+    }
     uint32_t max_len = 1;
-    for (int r = 0; r < 4; r++) if (lens[r] > max_len) max_len = lens[r];
+    for (uint32_t r = 0; r < out_row; r++) if (lens[r] > max_len) max_len = lens[r];
     // WINMAC_METAL_HUD_SCALE=1 to 6 in half-points per glyph pixel. Default to one point.
     static float sc_env = -1.0f;
     if (sc_env < 0.0f) {
@@ -595,12 +664,13 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     }
     float sc = sc_env > 0.0f ? sc_env : 2.0f;
     float text_w = (float)(max_len * 6u - 1u);
-    hud->bar_on = lens[2] > 0 ? 1u : 0u;
+    hud->bar_on = bar_y;
     hud->bar_frac = bar_frac;
     hud->bar_w = text_w;
-    // Padding 5 x 3 glyph pixels; rows 10 apart; the bar ends at 41.
+    // Padding 5 x 3 glyph pixels; rows 10 apart; the bar adds 2 pixels at the bottom.
+    float content_h = bar_y > 0 ? (float)(bar_y + 2u) : (float)(out_row * 10u - 3u);
     float box_w = (text_w + 10.0f) * sc;
-    float box_h = ((lens[2] > 0 ? 41.0f : 17.0f) + 6.0f) * sc;
+    float box_h = (content_h + 6.0f) * sc;
     float margin = 6.0f * sc;
     hud->rect[0] = margin;
     hud->rect[1] = margin;

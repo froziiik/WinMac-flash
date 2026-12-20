@@ -1658,6 +1658,7 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
 //         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says).
+//         4: FPS HUD element bitmask (bits 0..5: fps, ms, cpu, ram, metal mem, pipelines; 0xFF default).
 #define PANELS 3
 static id<MTLTexture> panel_tex[PANELS];
 static u64 panel_place[PANELS], panel_inset[PANELS];
@@ -1722,6 +1723,10 @@ static NTSTATUS panel(void *p)
         } else if (a->op == 2 && a->slot == 3) {
             fg_clean_on = a->value >= 2 ? fg_clean_env() : a->value != 0;
             a->value = fg_clean_on;
+            a->ok = 1;
+        } else if (a->op == 2 && a->slot == 4) {
+            hud_elements_mask = a->value == 0xFFu ? (int)HUD_SHOW_DEFAULT : (int)(a->value & HUD_SHOW_ALL_MASK);
+            a->value = (u64)hud_elements_mask;
             a->ok = 1;
         }
     }

@@ -85,6 +85,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
         Target::FrameRate => env("WINMAC_FRAME_RATE")?,
+        Target::HudElement(_) => return None,
         Target::FirstPerson => env("WINMAC_FIRST_PERSON")?,
         Target::FirstPersonFov => env("WINMAC_FIRST_PERSON_FOV")?,
         Target::ScreenEffect(e) => env(screen_effect_env(e))?,
@@ -188,6 +189,19 @@ fn ours(target: Target, value: Option<f64>) {
             FRAME_RATE.store(fps.unwrap_or(0), Ordering::Release);
             TITLE_DIRTY.store(true, Ordering::Release);
             winmac_gpu::frame::set_cap(fps);
+        }
+        Target::HudElement(elem) => {
+            let on = match number {
+                Some(v) => v != 0,
+                None => elem.default_on(),
+            };
+            let bit = elem.bit();
+            let mask = if on {
+                HUD_ELEMENTS_MASK.fetch_or(bit, Ordering::AcqRel) | bit
+            } else {
+                HUD_ELEMENTS_MASK.fetch_and(!bit, Ordering::AcqRel) & !bit
+            };
+            live::ask(Live::HudElements, Some(mask));
         }
         Target::FirstPerson => {
             let on = match number {
@@ -347,6 +361,10 @@ fn ours_status(target: Target) -> String {
         }
         Target::DualSense(_) => String::new(),
         Target::FrameCounter => String::new(),
+        Target::HudElement(elem) => {
+            let on = HUD_ELEMENTS_MASK.load(Ordering::Acquire) & elem.bit() != 0;
+            if on { "Shown.".to_owned() } else { "Hidden.".to_owned() }
+        }
     }
 }
 
@@ -600,6 +618,7 @@ fn motion_blur_env(mb: MotionBlur) -> &'static str {
 }
 
 static SCREEN_EFFECTS_OFF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static HUD_ELEMENTS_MASK: AtomicU32 = AtomicU32::new(options::HudElement::DEFAULT_MASK);
 /// 0 = default (title's own), 1 = off, 2 = on.
 static MOTION_BLUR_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// f32 bits, or 0 for title default.
