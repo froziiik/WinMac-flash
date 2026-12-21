@@ -1166,6 +1166,7 @@ static BOOL present_mtl4_body_impl(
             }
         }
         mtl4_draw_panels(ienc, at_v, at_f, iubuf, &iuused, iviewport, disp_i_retain, &disp_i_unres);
+        mtl4_draw_ext_overlay(ienc, at_v, at_f, iviewport, disp_i_retain);
         if (iscaled) {
             [ienc updateFence:mtl4_disp_fence afterEncoderStages:MTLStageFragment];
             mtl4_disp_fence_armed = 1;
@@ -1307,6 +1308,7 @@ static BOOL present_mtl4_body_impl(
         }
     }
     mtl4_draw_panels(renc, at_v, at_f, rubuf, &ruused, viewport, real_retain, &real_unres);
+    mtl4_draw_ext_overlay(renc, at_v, at_f, viewport, real_retain);
     if (scaled) {
         [renc updateFence:mtl4_disp_fence afterEncoderStages:MTLStageFragment];
         mtl4_disp_fence_armed = 1;

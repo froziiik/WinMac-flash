@@ -1038,6 +1038,23 @@ The launcher's other native Metal memory defaults (`WINMAC_MIPS_ON_CARD`, `WINMA
 | `WINMAC_RAY_SKIP=activate,shadow` | Off by default; launcher: `activate,shadow` (`rays.sh` sets `0`). In frames where the title's acceleration-structure builder is held back (every frame unless `WINMAC_BVH_BUILDER=1` lets it run), leaves out the dispatches of ray passes that read structures that were never built: the screen probes' ray activation (pink and orange noise indoors and glowing hair in tile blocks without it) and the local lights' shadow rays (white radial rays and tile flashes). Their pipelines are still made. `resolve`, `activate` and `shadow` name single parts and combine with commas; `1` is `resolve,activate`; `0`, `off` or unset leave nothing out. Logged at start and with each frame line (dispatches left out per frame). |
 | `WINMAC_PRESENT_PLANE=<n>`, `WINMAC_PRESENT_COMPOSITE=1`, `WINMAC_PRESENT_MAX=<W>x<H>` | See "Presented planes". |
 
+### Overlays drawn by plugins
+
+On native Metal there is no D3D12 swap chain, so a plugin (`WINMAC_MODS=1` or `WINMAC_MODS_DIR`) cannot draw its menu there. `winmac.exe` exports four C functions for it instead, found with `GetProcAddress(GetModuleHandleW(NULL), ...)`:
+
+| Function | What it does |
+| --- | --- |
+| `int32_t winmac_overlay_register(void (*tick)(void *user, void *hwnd, uint32_t width, uint32_t height), void *user)` | `tick` is called on the presenting thread just before each present, with the window and the picture's size. Null ends it and clears the overlay. Returns 1, or 0 when overlays are not drawn (`WINMAC_GPU` is not `metal`, or the switch below). |
+| `uint64_t winmac_overlay_create_texture(uint32_t width, uint32_t height, const uint8_t *rgba)` | An RGBA8 texture with straight alpha, up to 16384 a side and 512 at a time. Returns its number, or 0. |
+| `void winmac_overlay_destroy_texture(uint64_t texture)` | Gives a texture up. |
+| `void winmac_overlay_submit(float view_width, float view_height, const Vert *, uint32_t, const uint16_t *indices, uint32_t, const Cmd *, uint32_t)` | The triangles shown from the next present on, until the next list. A command count of 0 shows nothing. |
+
+`Vert` is Dear ImGui's `ImDrawVert` (20 bytes). `Cmd` is 40 bytes: `float clip[4]` (left, top, right, bottom), `uint64_t texture`, `uint32_t index_count`, `uint32_t first_index`, `int32_t base_vertex` and 4 bytes of padding. The overlay is drawn last, over real and generated frames, inside the picture when it has black bars. Commands that point outside their list are left out. `tick` must return quickly, since the present waits for it, and a plugin that unloads must first end its registration and let a call under way finish.
+
+| Switch | What it does |
+| --- | --- |
+| `WINMAC_METAL_EXT_OVERLAY=0` | Refuses plugins' overlays. On by default; without a plugin that registers one, nothing is made or drawn. Applies to every Apple family; drawn and read back offscreen on Apple family 8 (M2 Pro) only, not yet played. |
+
 ### Diagnostics of the picture
 
 All of these are off by default and only log; they change nothing else.

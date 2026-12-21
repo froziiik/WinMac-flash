@@ -59,6 +59,7 @@ pub(crate) enum Call {
     VmDetach = 28,
     HostMemory = 29,
     HdrDisplay = 30,
+    ExtOverlay = 31,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -180,6 +181,27 @@ pub(crate) struct PanelArgs {
     pub(crate) place: u64,
     pub(crate) inset: u64,
     pub(crate) value: u64,
+    pub(crate) ok: u64,
+}
+
+/// `ext_overlay`'s: a plugin's overlay (`super::external_overlay`). `op` 0 makes a texture of `pixels` (its number
+/// in `handle`), 1 gives `handle` up, 2 sets the list of triangles drawn over every present.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ExtOverlayArgs {
+    pub(crate) op: u64,
+    pub(crate) handle: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) pixels: u64,
+    pub(crate) verts: u64,
+    pub(crate) vert_count: u64,
+    pub(crate) indices: u64,
+    pub(crate) index_count: u64,
+    pub(crate) cmds: u64,
+    pub(crate) cmd_count: u64,
+    pub(crate) view_w: f32,
+    pub(crate) view_h: f32,
     pub(crate) ok: u64,
 }
 

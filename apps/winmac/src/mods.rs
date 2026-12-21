@@ -6,6 +6,7 @@
 //!
 //! Note: script and gameplay mods work under Wine, while mods that hook
 //! Windows D3D12 APIs directly will not work on the native Metal backend.
+//! A plugin can draw its menu there through `winmac_overlay_*` (`overlay_abi.rs`).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

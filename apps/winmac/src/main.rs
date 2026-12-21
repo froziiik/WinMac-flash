@@ -34,6 +34,8 @@ mod translate;
 mod handle_table;
 mod title_fixes;
 #[cfg(windows)]
+mod overlay_abi;
+#[cfg(windows)]
 mod weather;
 
 use std::num::NonZeroUsize;

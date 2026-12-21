@@ -36,7 +36,20 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    overlay_exports();
     replacements();
+}
+
+/// Exports the plugin overlay's C functions (`src/overlay_abi.rs`) from `winmac.exe`: a program exports nothing
+/// unless its linker is given their names.
+fn overlay_exports() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let def = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("overlay-exports.def");
+    let names = ["register", "create_texture", "destroy_texture", "submit"].map(|n| format!("winmac_overlay_{n}\n"));
+    std::fs::write(&def, format!("EXPORTS\n{}", names.concat())).expect("write overlay-exports.def");
+    println!("cargo:rustc-link-arg-bin=winmac={}", def.display());
 }
 
 /// A replacement's stage names and dxc's target profiles.
