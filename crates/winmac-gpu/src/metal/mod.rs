@@ -8,6 +8,7 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 pub(crate) mod bridge;
+pub mod external_overlay;
 pub(crate) mod format;
 #[cfg(windows)]
 pub(crate) mod governor;
@@ -1073,6 +1074,10 @@ impl Metal {
         // The settings menu's panel and what it changed, ahead of the present that shows them.
         if crate::overlay::mac::wanted() || crate::live::pending() {
             self.panels(p.size);
+        }
+        if let Some(hwnd) = p.window {
+            let (w, h) = size.unwrap_or((p.size.0 as u32, p.size.1 as u32));
+            external_overlay::tick(hwnd, w.max(1), h.max(1));
         }
         // `WINMAC_METAL_RT`: its counters' line, once a second.
         rt::tick();

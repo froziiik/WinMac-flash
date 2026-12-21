@@ -180,7 +180,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 37
+#define ABI 38
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1173,6 +1173,15 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
     d.colorAttachments[0].blendingEnabled = NO;
     panel_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // Generic external ImGui overlay (entry 30): straight-alpha blend.
+    d.vertexFunction = [library newFunctionWithName:@"imgui_vertex"];
+    d.fragmentFunction = [library newFunctionWithName:@"imgui_fragment"];
+    d.colorAttachments[0].blendingEnabled = YES;
+    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    imgui_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return present_pipeline;
 }
 
@@ -1752,30 +1761,34 @@ static NTSTATUS panel(void *p)
     return 0;
 }
 
+#include "ext-overlay.h"
+
 // Draw panels over the picture using the counter's vertex program to position them.
 static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewport)
 {
-    if ((!panels_shown && !rt_view_tex) || !panel_pipeline) return;
-    for (int i = 0; i <= PANELS; i++) {
-        // After the panels, the structure view's map: top left, 16 pixels in.
-        id<MTLTexture> t = i < PANELS ? panel_tex[i] : rt_view_tex;
-        if (!t) continue;
-        float tw = (float)viewport.width, th = (float)viewport.height, w = (float)t.width, h = (float)t.height;
-        float inset = i < PANELS ? (float)panel_inset[i] : 16.0f;
-        struct fps_hud_uniform u;
-        memset(&u, 0, sizeof u);
-        u64 place = i < PANELS ? panel_place[i] : 1;
-        u.rect[0] = place == 1 ? inset : floorf((tw - w) * 0.5f);
-        u.rect[1] = place == 0 ? floorf((th - h) * 0.5f) : inset;
-        u.rect[2] = w;
-        u.rect[3] = h;
-        u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
-        u.inv_target[1] = th > 0.0f ? 1.0f / th : 0.0f;
-        [encoder setRenderPipelineState:panel_pipeline];
-        [encoder setVertexBytes:&u length:sizeof u atIndex:0];
-        [encoder setFragmentTexture:t atIndex:0];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    if ((panels_shown || rt_view_tex) && panel_pipeline) {
+        for (int i = 0; i <= PANELS; i++) {
+            // After the panels, the structure view's map: top left, 16 pixels in.
+            id<MTLTexture> t = i < PANELS ? panel_tex[i] : rt_view_tex;
+            if (!t) continue;
+            float tw = (float)viewport.width, th = (float)viewport.height, w = (float)t.width, h = (float)t.height;
+            float inset = i < PANELS ? (float)panel_inset[i] : 16.0f;
+            struct fps_hud_uniform u;
+            memset(&u, 0, sizeof u);
+            u64 place = i < PANELS ? panel_place[i] : 1;
+            u.rect[0] = place == 1 ? inset : floorf((tw - w) * 0.5f);
+            u.rect[1] = place == 0 ? floorf((th - h) * 0.5f) : inset;
+            u.rect[2] = w;
+            u.rect[3] = h;
+            u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
+            u.inv_target[1] = th > 0.0f ? 1.0f / th : 0.0f;
+            [encoder setRenderPipelineState:panel_pipeline];
+            [encoder setVertexBytes:&u length:sizeof u atIndex:0];
+            [encoder setFragmentTexture:t atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        }
     }
+    draw_ext_overlay(encoder, viewport);
 }
 
 // The frame-rate overlay of the last real frame, for the interpolated one.
@@ -9321,6 +9334,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     bridge_vm_remap,
     vm_detach,
     host_memory,
+    ext_overlay,
 };
 OBJC
 /usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \

@@ -109,6 +109,14 @@ When updating an existing build, rebuild the bridge for ABI 32 before running.
 sh tools/macos/metal-bridge.sh target/metal "$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"
 ```
 
+## Mods and overlays
+
+On native Metal, WinMac exports a generic external ImGui overlay ABI (`winmac_overlay_*`) rendered directly on Metal, with no D3DMetal overhead and compatible with MetalFX upscaling and frame generation. Pair it with [VISEforMac](https://github.com/froziiik/VISEforMac): put the VISE bundle (including `xinput1_4.dll` and `vise_core.dll`) in `target/vise/`, or set `WINMAC_VISE_DIR=<dir>`, and launch with `WINMAC_VISE=1`.
+
+```sh
+WINMAC_VISE=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+```
+
 ## Tune before you play
 
 Everything below has a working default; change it only if your Mac or your taste differs. Full details: **[docs/tuning.md](docs/tuning.md)**.

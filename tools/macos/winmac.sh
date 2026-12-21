@@ -16,6 +16,10 @@ case "${WINE:-}" in
     ''|/*) ;;
     *) WINE="$PWD/$WINE" ;;
 esac
+case "${WINMAC_VISE_DIR:-}" in
+    ''|/*) ;;
+    *) WINMAC_VISE_DIR="$PWD/$WINMAC_VISE_DIR" ;;
+esac
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 # The window title names the commit. It is passed at run time: built into the binary, every commit (or branch
@@ -454,7 +458,22 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
     esac
 fi
 ensure_windows_build
-set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"
+winmac_exe="$target_dir/$TARGET/release/winmac.exe"
+# WINMAC_VISE=1 (or WINMAC_VISE_DIR=<dir>): run winmac.exe from a VISE mod
+# directory (default target/vise) with Wine's xinput1_4 override so VISE's
+# xinput1_4.dll proxy loads vise_core.dll and plugins.
+if [ "${1:-}" = run ] && { [ "${WINMAC_VISE:-0}" = 1 ] || [ -n "${WINMAC_VISE_DIR:-}" ]; }; then
+    vise_dir="${WINMAC_VISE_DIR:-$ROOT/target/vise}"
+    [ -f "$vise_dir/xinput1_4.dll" ] && [ -f "$vise_dir/vise_core.dll" ] || {
+        echo "winmac.sh: VISE not found in $vise_dir (expected xinput1_4.dll and vise_core.dll)" >&2
+        exit 1
+    }
+    ln -f "$winmac_exe" "$vise_dir/winmac.exe" 2>/dev/null || cp -f "$winmac_exe" "$vise_dir/winmac.exe"
+    winmac_exe="$vise_dir/winmac.exe"
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES};xinput1_4=n,b"
+    echo "winmac.sh: VISE enabled in $vise_dir" >&2
+fi
+set --  "$WINE" "$winmac_exe" "$@"
 if [ "${WINMAC_METAL:-0}" = 1 ]; then
     cargo build --quiet --release -p winmac-metal-host --target x86_64-apple-darwin
     export WINMAC_METAL_BOX="$target_dir/metal-box.txt"

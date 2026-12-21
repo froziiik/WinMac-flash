@@ -34,6 +34,46 @@ mod translate;
 mod handle_table;
 mod title_fixes;
 #[cfg(windows)]
+mod overlay_abi {
+    use std::ffi::c_void;
+    use winmac_gpu::external_overlay::{self, OverlayCmd, OverlayVert, TickFn};
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn winmac_overlay_register(tick: Option<TickFn>, user: *mut c_void) -> i32 {
+        external_overlay::register(tick, user)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn winmac_overlay_create_texture(
+        width: u32,
+        height: u32,
+        rgba_pixels: *const u8,
+    ) -> u64 {
+        external_overlay::create_texture(width, height, rgba_pixels)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn winmac_overlay_destroy_texture(texture_id: u64) {
+        external_overlay::destroy_texture(texture_id);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn winmac_overlay_submit(
+        vp_width: f32,
+        vp_height: f32,
+        verts: *const OverlayVert,
+        vtx_count: u32,
+        indices: *const u16,
+        idx_count: u32,
+        cmds: *const OverlayCmd,
+        cmd_count: u32,
+    ) {
+        external_overlay::submit(
+            vp_width, vp_height, verts, vtx_count, indices, idx_count, cmds, cmd_count,
+        );
+    }
+}
+#[cfg(windows)]
 mod weather;
 
 use std::num::NonZeroUsize;

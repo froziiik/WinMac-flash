@@ -67,7 +67,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline, imgui_pipeline;
 // The counter's rows: 0 the frame rate and time,
 // 1 the Mac's CPU, the program's memory, and thermal pressure (HEAT 0-4, adapted from earlier GPL-3.0-or-later
 // projects, see NOTICE), 2 and 3 the pipeline queue while pipelines are being made, with a bar under
@@ -344,6 +344,21 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv), size - 1);\n"
     "    return float4(plane.read(at).rgb, 1);\n"
+    "}\n"
+    // Generic external ImGui overlay (entry 30): ImDrawVert layout (20 bytes).
+    "struct ImGuiVert { float x; float y; float u; float v; uint col; };\n"
+    "struct ImGuiOut { float4 pos [[position]]; float2 uv; float4 col; };\n"
+    "vertex ImGuiOut imgui_vertex(uint vid [[vertex_id]], device const ImGuiVert *verts [[buffer(0)]], constant float2 &inv_vp [[buffer(1)]]) {\n"
+    "    ImGuiVert v = verts[vid];\n"
+    "    ImGuiOut o;\n"
+    "    o.pos = float4(v.x * inv_vp.x * 2.0 - 1.0, 1.0 - v.y * inv_vp.y * 2.0, 0.0, 1.0);\n"
+    "    o.uv = float2(v.u, v.v);\n"
+    "    o.col = float4(float(v.col & 0xFFu), float((v.col >> 8) & 0xFFu), float((v.col >> 16) & 0xFFu), float((v.col >> 24) & 0xFFu)) / 255.0;\n"
+    "    return o;\n"
+    "}\n"
+    "fragment float4 imgui_fragment(ImGuiOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
+    "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+    "    return in.col * tex.sample(s, in.uv);\n"
     "}\n";
 
 // What the environment asks for; the settings menu changes `fps_overlay_on` while the title runs (entry 18).

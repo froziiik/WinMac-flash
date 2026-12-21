@@ -36,6 +36,20 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+        let def_path = out_dir.join("overlay-exports.def");
+        std::fs::write(
+            &def_path,
+            "EXPORTS\n\
+             winmac_overlay_register\n\
+             winmac_overlay_create_texture\n\
+             winmac_overlay_destroy_texture\n\
+             winmac_overlay_submit\n",
+        )
+        .expect("write overlay-exports.def");
+        println!("cargo:rustc-link-arg-bin=winmac={}", def_path.display());
+    }
     replacements();
 }
 

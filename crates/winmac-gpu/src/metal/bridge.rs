@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 37;
+pub(crate) const ABI: u64 = 38;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +58,7 @@ pub(crate) enum Call {
     VmRemap = 27,
     VmDetach = 28,
     HostMemory = 29,
+    ExtOverlay = 30,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -179,6 +180,25 @@ pub(crate) struct PanelArgs {
     pub(crate) place: u64,
     pub(crate) inset: u64,
     pub(crate) value: u64,
+    pub(crate) ok: u64,
+}
+
+/// `ext_overlay`'s (entry 30): generic external ImGui overlay host.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ExtOverlayArgs {
+    pub(crate) op: u64,
+    pub(crate) handle: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) pixels: u64,
+    pub(crate) verts: u64,
+    pub(crate) vtx_count: u64,
+    pub(crate) indices: u64,
+    pub(crate) idx_count: u64,
+    pub(crate) cmds: u64,
+    pub(crate) cmd_count: u64,
+    pub(crate) vp_bits: u64,
     pub(crate) ok: u64,
 }
 
