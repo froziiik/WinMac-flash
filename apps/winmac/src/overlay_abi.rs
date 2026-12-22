@@ -57,3 +57,9 @@ pub unsafe extern "C" fn winmac_overlay_submit(
         );
     }
 }
+
+/// 1 while the plugin's menu wants the pointer (mouse look lets it go and takes no click), 0 when it is closed.
+#[unsafe(no_mangle)]
+pub extern "C" fn winmac_overlay_pointer(wanted: i32) {
+    overlay::pointer(wanted != 0);
+}

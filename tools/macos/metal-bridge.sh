@@ -836,6 +836,8 @@ static os_unfair_lock mouse_lock = OS_UNFAIR_LOCK_INIT;
 static double mouse_dx, mouse_dy, mouse_scroll_y;
 static uint32_t mouse_held, mouse_pressed;
 static int mouse_captured, mouse_cursor_hidden, mouse_monitor_installed;
+// A plugin's menu has the pointer (ext-overlay.h, op 3): no capture until it is closed. Main thread only.
+static int mouse_for_plugin, mouse_was_captured;
 static __weak NSWindow *mouse_window;
 // The click held now: its last pressure (0..1), stage, and whether a pressure event came since its mouse down.
 // `press_capable`: the click's mouse down came from a pressure device (its associatedEventsMask has
@@ -893,6 +895,7 @@ static void set_pressure_config_main(NSView *view)
 
 static void set_mouse_captured_main(int on)
 {
+    if (on && mouse_for_plugin) return;
     if (on && !mouse_captured) {
         mouse_captured = 1;
         CGAssociateMouseAndMouseCursorPosition(false);
@@ -920,6 +923,23 @@ static void set_mouse_captured_main(int on)
         os_unfair_lock_unlock(&mouse_lock);
     }
 }
+
+// On the main thread: mouse look off while a plugin's menu is open, and back on after it if it was on.
+static void ext_pointer_main(int wanted)
+{
+    if (wanted == mouse_for_plugin) return;
+    if (wanted) {
+        mouse_was_captured = mouse_captured;
+        set_mouse_captured_main(0);
+        mouse_for_plugin = 1;
+    } else {
+        mouse_for_plugin = 0;
+        NSWindow *w = mouse_window;
+        if (mouse_was_captured && w && w.isKeyWindow && NSApp.isActive) set_mouse_captured_main(1);
+    }
+}
+
+#define EXT_POINTER 1
 
 // A captured click's mouse down: a new press unless the other trigger's button is held already.
 static void press_down(NSEvent *event, uint32_t bit, int pressure)

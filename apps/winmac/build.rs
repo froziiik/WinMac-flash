@@ -47,7 +47,7 @@ fn overlay_exports() {
         return;
     }
     let def = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("overlay-exports.def");
-    let names = ["register", "create_texture", "destroy_texture", "submit"].map(|n| format!("winmac_overlay_{n}\n"));
+    let names = ["register", "create_texture", "destroy_texture", "submit", "pointer"].map(|n| format!("winmac_overlay_{n}\n"));
     std::fs::write(&def, format!("EXPORTS\n{}", names.concat())).expect("write overlay-exports.def");
     println!("cargo:rustc-link-arg-bin=winmac={}", def.display());
 }
