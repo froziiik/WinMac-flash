@@ -22,25 +22,28 @@ trap 'rm -f "$work/check"; rmdir "$work"' EXIT
 typedef unsigned long long u64;
 static uint64_t now_ns(void) { return 42; }
 OBJC
-    sed -n '/^static BOOL fg_drawable_fallback(void)/,/^}/p' tools/macos/metal-bridge.sh
+    sed -n '/^static BOOL fg_drawable_fallback(void)/,/^}/p' tools/metal/bridge/fg-interp-pass.h
     cat <<'OBJC'
 int main(int argc, char **argv) {
     @autoreleasepool {
         assert(argc == 2);
         BOOL enabled = atoi(argv[1]) != 0;
         assert(fg_drawable_fallback() == enabled);
-        for (unsigned mask = 0; mask < 8; mask++) {
+        for (unsigned mask = 0; mask < 16; mask++) {
             TestLayer *layer = [TestLayer new];
             layer.first = mask & 1 ? (id)[NSObject new] : nil;
             layer.second = mask & 2 ? (id)[NSObject new] : nil;
             BOOL want_fg = (mask & 4) != 0;
+            int active_mult = want_fg ? (mask & 8 ? 3 : 2) : 1;
             struct { uint64_t waited_ns; } args = {0}, *a = &args;
             uint64_t asked = 10, before_fg = 0;
 OBJC
-    sed -n '/id<CAMetalDrawable> drawable_interp = want_fg/,/^        if (!drawable) {$/ {
-        /^        if (!drawable) {$/!p
+    sed -n '/id<CAMetalDrawable> drawable_interp = (active_mult/,/^        if (active_mult < 3 \&\& !drawable) {$/ {
+        /^        if (active_mult < 3 \&\& !drawable) {$/!p
     }' tools/macos/metal-bridge.sh
     cat <<'OBJC'
+            // 3x and 4x take theirs later, one for each frame shown.
+            if (active_mult == 3) { assert(!layer.calls && !drawable && !drawable_interp); continue; }
             BOOL rescue = enabled && want_fg && layer.first && !layer.second;
             assert(layer.calls == (want_fg ? 2 : 1));
             assert(args.waited_ns == 32);

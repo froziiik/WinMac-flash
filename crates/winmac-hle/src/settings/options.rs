@@ -21,6 +21,9 @@ pub enum Target {
     /// Frame interpolation's motion vectors mended (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameGenerationClean,
+    /// Frame generation multiplier (`winmac_gpu::live`):
+    /// 2 (2x MetalFX/projected), 3 (3x projected), 4 (4x projected).
+    FrameGenerationMultiplier,
     /// How the title's output is scaled to the window (`winmac_gpu::live`):
     /// 0 nearest, 1 linear, 2 MetalFX spatial.
     PresentFilter,
@@ -181,6 +184,15 @@ pub const SETTINGS: &[Setting] = &[
         about: "Frame generation gets mended motion vectors and the title's real camera: meant to lessen the flicker around moving objects.",
         target: Target::FrameGenerationClean,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "frame_generation_multiplier",
+        page: Page::Picture,
+        label: "FG multiplier",
+        about: "How many frames are shown per rendered frame: 2x (MetalFX or projected), 3x, or 4x (custom projected compute shader).",
+        target: Target::FrameGenerationMultiplier,
+        choices: &[c("2x", 2.0), c("3x", 3.0), c("4x", 4.0)],
         when: When::Now,
     },
     Setting {

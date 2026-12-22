@@ -213,7 +213,7 @@ static int test_fg4_direct(void) {
 
         float focal = 0.5f * ph / tanf(60.0f * (float)(M_PI / 360.0));
         FGProjectParams pargs = { (uint32_t)pw, (uint32_t)ph, (uint32_t)outW, (uint32_t)outH,
-            1.0f, 1.0f, 1u, 0u, focal, 1.0f / focal, (float)(outW * ph) / (float)(outH * pw), 0 };
+            1.0f, 1.0f, 1u, 0u, focal, 1.0f / focal, (float)(outW * ph) / (float)(outH * pw), 0.5f };
         memcpy(pargbuf.contents, &pargs, sizeof(pargs));
 
         [alloc reset];

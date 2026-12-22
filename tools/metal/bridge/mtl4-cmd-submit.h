@@ -1272,7 +1272,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 // Optional FG single-plane UI split / projection composite snapshot (before pass writes composite).
-                if (fg_ui_split_enabled && mfx_fg_enabled
+                if ((fg_ui_split_enabled || (fg_multiplier > 2 && !fg_project_failed)) && mfx_fg_enabled
                     && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                         || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))) {
                     u64 cph = fg_composite_pipeline(o, w, at + len, a->words);

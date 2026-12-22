@@ -523,14 +523,15 @@ static BOOL fg_project_encode_mtl4(
     id<MTL4CommandBuffer> cb_fg4, id<MTL4ArgumentTable> at_c, id<MTLBuffer> ubuf, size_t *uused,
     id<MTLTexture> current, id<MTLTexture> previous, id<MTLTexture> ui, id<MTLTexture> dst,
     id<MTLTexture> depth, id<MTLTexture> mv, float sx, float sy, float fov, BOOL reverse,
-    BOOL reset, NSMutableArray *fg_retain) API_AVAILABLE(macos(26.0))
+    BOOL reset, float t, BOOL run_camera, BOOL advance, NSMutableArray *fg_retain) API_AVAILABLE(macos(26.0))
 {
-    BOOL valid = fg_project_ready && !reset;
+    // As fg_project_encode_at: history stays ready through a real frame's made frames, and the last advances it.
+    BOOL was_ready = fg_project_ready, valid = was_ready && !reset;
     fg_project_ready = NO;
     NSUInteger w = depth.width, h = depth.height, outW = dst.width, outH = dst.height;
     MTLPixelFormat fmt = MTLPixelFormatRGBA8Unorm;
     MTLTextureUsage read = MTLTextureUsageShaderRead;
-    if (!cb_fg4 || !at_c || !ubuf || !isfinite(fov) || fov < 5.0f || fov > 150.0f
+    if (!cb_fg4 || !at_c || !ubuf || !(t > 0.0f && t < 1.0f) || !isfinite(fov) || fov < 5.0f || fov > 150.0f
         || !fg_project_size(w, h, outW, outH)
         || !isfinite(sx) || !isfinite(sy) || fabsf(sx) > w || fabsf(sy) > h || !sx || !sy
         || previous == current || previous == dst || dst == current || dst == ui || ui == current
@@ -554,7 +555,7 @@ static BOOL fg_project_encode_mtl4(
     FGProjectParams args = {
         (uint32_t)w, (uint32_t)h, (uint32_t)outW, (uint32_t)outH,
         sx, sy, (uint32_t)reverse, valid ? 1u : 0u,
-        focal, 1.0f / focal, (float)(outW * h) / (float)(outH * w), 0
+        focal, 1.0f / focal, (float)(outW * h) / (float)(outH * w), t
     };
 
     id<MTL4ComputeCommandEncoder> ce = [cb_fg4 computeCommandEncoder];
@@ -570,7 +571,6 @@ static BOOL fg_project_encode_mtl4(
     [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
                 visibilityOptions:MTL4VisibilityOptionDevice];
     [ce setArgumentTable:at_c];
-    [ce setComputePipelineState:fg_camera_pso];
     [at_c setTexture:depth.gpuResourceID atIndex:0];
     [at_c setTexture:mv.gpuResourceID atIndex:1];
     [at_c setTexture:(valid ? fg_project_depth : depth).gpuResourceID atIndex:6];
@@ -578,9 +578,12 @@ static BOOL fg_project_encode_mtl4(
     [at_c setAddress:fg_project_map.gpuAddress atIndex:0];
     [at_c setAddress:mtl4_pres_push(ubuf, uused, &args, sizeof(args), fg_retain, NULL) atIndex:1];
     [at_c setAddress:fg_project_camera.gpuAddress atIndex:2];
-    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
-                visibilityOptions:MTL4VisibilityOptionDevice];
+    if (run_camera) {
+        [ce setComputePipelineState:fg_camera_pso];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    }
     [ce setComputePipelineState:fg_project_pso];
     MTLSize shape = MTLSizeMake(16, 8, 1);
     [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:shape];
@@ -592,10 +595,12 @@ static BOOL fg_project_encode_mtl4(
     [at_c setTexture:ui.gpuResourceID atIndex:4];
     [at_c setTexture:dst.gpuResourceID atIndex:5];
     [ce dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:shape];
-    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit
-                visibilityOptions:MTL4VisibilityOptionDevice];
-    [ce copyFromTexture:depth toTexture:fg_project_depth];
-    [ce copyFromTexture:mv toTexture:fg_project_motion];
+    if (advance) {
+        [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce copyFromTexture:depth toTexture:fg_project_depth];
+        [ce copyFromTexture:mv toTexture:fg_project_motion];
+    }
     [ce updateFence:mtl4_fence afterEncoderStages:(MTLStageBlit | MTLStageDispatch)];
     [ce endEncoding];
 
@@ -608,9 +613,81 @@ static BOOL fg_project_encode_mtl4(
     mtl4_rfence_armed = 0;
     mtl4_last_was_render = 0;
     mtl4_need_queue_bar = 0;
-    fg_project_previous = args;
-    fg_project_ready = YES;
+    if (advance) fg_project_previous = args;
+    fg_project_ready = advance || was_ready;
     return YES;
+}
+
+// 3x and 4x: this frame's copy and every made frame of `m` in one command buffer on the render queue. They are shown
+// by present_mtl4_body_impl's display queue afterwards, each from its own texture.
+static BOOL fg_multi_encode_mtl4(
+    const struct fg_multi *m, id<MTL4CommandQueue> q4, id<MTLTexture> src, BOOL split, u64 frame_id, BOOL paced)
+    API_AVAILABLE(macos(26.0))
+{
+    int slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
+    if (!mtl4_wait_sem(mtl4_pres_sem[slot], "present_fg")) return NO;
+    // The last frame's made frames may still be on the display queue, read from the textures written here.
+    if (mtl4_disp_done_val > 0) {
+        [q4 waitForEvent:mtl4_xev value:mtl4_disp_done_val];
+        mtl4_disp_done_val = 0;
+    }
+    id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)mtl4_pres_alloc[slot];
+    id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)mtl4_pres_cb[slot];
+    [alloc reset];
+    [cb beginCommandBufferWithAllocator:alloc];
+    if (residency && detach_on()) [cb useResidencySet:residency];
+    if (!split) {
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce waitForFence:mtl4_fence beforeEncoderStages:MTLStageBlit];
+        if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:MTLStageBlit];
+        if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+            [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit
+                      visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+            mtl4_need_queue_bar = 0;
+        }
+        [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(src.width, src.height, 1)
+                  toTexture:m->cur destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [ce updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+        [ce endEncoding];
+        mtl4_rfence_armed = 0;
+        mtl4_last_was_render = 0;
+    }
+    size_t used = 0;
+    int made = 0;
+    while (made < m->n && fg_project_encode_mtl4(
+               cb, (id<MTL4ArgumentTable>)mtl4_at_pres_c, mtl4_pres_ubuf[slot], &used, m->cur, m->prev, src,
+               m->out[made], fg_depth_r32f, fg_motion_snap, m->mv_sx, m->mv_sy, m->fov, fg_snap_depth_rev != 0,
+               m->reset, (float)(made + 1) / (float)(m->n + 1), made == 0, made == m->n - 1, m->retain))
+        made++;
+    [cb endCommandBuffer];
+    NSMutableArray *retain = m->retain;
+    [retain addObject:m->cur];
+    [retain addObject:m->prev];
+    [retain addObject:src];
+    for (int i = 0; i < m->n; i++) [retain addObject:m->out[i]];
+    int mult = m->n + 1;
+    dispatch_semaphore_t sem = mtl4_pres_sem[slot];
+    uint32_t gen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+    MTL4CommitOptions *opts = [MTL4CommitOptions new];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        (void)retain;
+        if (fb.error) {
+            if (error_word) atomic_fetch_add(error_word, 1);
+            mtl4_note_fault_gen("present_fg", frame_id, gen, fb.error);
+        } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 60.0) {
+            u64 ns = (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9);
+            if (paced) fprintf(stderr, "pace32 interp frame=%llu mult=%d gpu_ns=%llu\n", frame_id, mult, ns);
+            atomic_fetch_add(gpu_word, ns);
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+    [q4 commit:&cb count:1 options:opts];
+    mtl4_last_on_m3 = 0;
+    if (made == m->n) return YES;
+    fg_project_ready = NO;
+    fg_idle(12, "the projection of 3x and 4x could not be encoded");
+    return NO;
 }
 
 static BOOL present_mtl4_body_impl(
@@ -623,8 +700,8 @@ static BOOL present_mtl4_body_impl(
     mtl4_check_disp_queue_health_locked(&mtl4_disp_queue, &mtl4_disp_fence, &mtl4_disp_fence_armed, &mtl4_disp_done_val);
     if (atomic_load(&mtl4_gpu_halted)) {
         pthread_mutex_unlock(&submit_lock);
-        a->width = target.width;
-        a->height = target.height;
+        a->width = target ? target.width : (u64)layer.drawableSize.width;
+        a->height = target ? target.height : (u64)layer.drawableSize.height;
         a->cpu_ns = now_ns() - start;
         a->ok = 1;
         return YES;
@@ -668,9 +745,10 @@ static BOOL present_mtl4_body_impl(
     int disp_depth_rev = 0;
     double disp_half_dt = 0.0;
     int disp_bail_hold = 0;
+    struct fg_multi multi = {0}; // 3x and 4x: `n` frames to show, each from its own texture
 
     // Stage 1: offscreen FG interpolation / seeding on q4 (never blocks q4 on drawables).
-    if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok, 0)) {
+    if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && (mfx_fg_mtl4_ok || fg_multiplier >= 3), 0)) {
         int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
         if (fg_pass_capture_enabled()) {
             if (!has_snap && src && pipeline) has_snap = fg_pass_capture_mtl4(src, q4, frame_id);
@@ -683,7 +761,27 @@ static BOOL present_mtl4_body_impl(
         NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
         fg_snap_w = 0;
         fg_snap_h = 0;
-        if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
+        if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap && fg_multiplier >= 3) {
+            fg_multi_begin(&multi, src, split, snap_w, snap_h, !drawable, YES);
+            drawable_interp = nil;
+            if (multi.seed) {
+                fg_seed_dst = multi.seed;
+                fg_seeded_this_frame = 1;
+            } else if (multi.n && fg_multi_encode_mtl4(&multi, q4, src, split, frame_id, before_fg != 0)) {
+                fg_multi_end(&multi, snap_w, snap_h, "Metal 4");
+                fg_disp_ready = 1;
+                disp_cur_c = multi.cur;
+                disp_prev_c = multi.prev;
+                disp_reset_fg = multi.reset;
+                disp_projected = YES;
+                disp_bail_hold = multi.hold;
+                present_src = split ? src : multi.cur;
+                fg_paced_real = !multi.hold;
+                fg_pace_dt = multi.hold ? 0.0 : multi.dt;
+            } else {
+                multi.n = 0;
+            }
+        } else if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
             NSUInteger in_w = snap_w, in_h = snap_h;
             NSUInteger out_w = src.width, out_h = src.height;
             id<MTL4FXFrameInterpolator> fg4 = (id<MTL4FXFrameInterpolator>)mtl4_get_frame_interpolator(
@@ -860,7 +958,7 @@ static BOOL present_mtl4_body_impl(
                             BOOL projected = project && !risky && fg_project_encode_mtl4(
                                 cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fgubuf, &fguused,
                                 cur_c, prev_c, src, out_c, fg_depth_r32f, fg_motion_snap,
-                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain);
+                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, 0.5f, YES, YES, fg_retain);
                             if (!projected) {
                                 fg_project_ready = NO;
                                 fg4.colorTexture = cur_c;
@@ -993,7 +1091,7 @@ static BOOL present_mtl4_body_impl(
             drawable_interp = nil;
         }
     }
-    if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real) {
+    if ((fg_project_enabled || fg_multiplier > 2) && !fg_seeded_this_frame && !fg_paced_real) {
         fg_drop_projection();
         atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
         fg_need_reset = 1;
@@ -1061,7 +1159,18 @@ static BOOL present_mtl4_body_impl(
     [dq4 waitForEvent:mtl4_xev value:handoff_val];
 
     // Stage 3a: interpolated frame drawable blit on dedicated display queue dq4.
-    if (fg_disp_ready && drawable_interp) {
+    for (int made = 0; fg_disp_ready && made < (multi.n ?: 1); made++) {
+        if (multi.n) {
+            // As on Metal 3, the drawables are taken one by one, in the order they are shown.
+            drawable_interp = [layer nextDrawable];
+            if (!drawable_interp) { fg_idle(11, "no drawable for a made frame"); break; }
+            disp_ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
+            if (!mtl4_wait_sem(mtl4_pres_sem[disp_ip_slot], "present_fg_disp")) { drawable_interp = nil; break; }
+            disp_out_c = multi.out[made];
+        } else if (!drawable_interp) {
+            dispatch_semaphore_signal(mtl4_pres_sem[disp_ip_slot]);
+            break;
+        }
         id<MTL4CommandAllocator> ialloc = (id<MTL4CommandAllocator>)mtl4_pres_alloc[disp_ip_slot];
         id<MTL4CommandBuffer> cb_i4 = (id<MTL4CommandBuffer>)mtl4_pres_cb[disp_ip_slot];
         id<MTLBuffer> iubuf = mtl4_pres_ubuf[disp_ip_slot];
@@ -1187,7 +1296,7 @@ static BOOL present_mtl4_body_impl(
             }
             dispatch_semaphore_signal(isem);
         }];
-        if (!disp_bail_hold && spacing_enabled()) {
+        if (!multi.n && !disp_bail_hold && spacing_enabled()) {
             int was_slow = spacing_slow;
             spacing_slow = spacing_active(was_slow && !disp_reset_fg, fg_ema_dt);
             if (spacing_slow) {
@@ -1199,11 +1308,24 @@ static BOOL present_mtl4_body_impl(
         [dq4 waitForDrawable:drawable_interp];
         [dq4 commit:&cb_i4 count:1 options:iopts];
         [dq4 signalDrawable:drawable_interp];
-        [drawable_interp present];
+        if (made && !disp_bail_hold) [drawable_interp presentAfterMinimumDuration:multi.dt];
+        else [drawable_interp present];
         fg_note_shown();
         drawable_interp = nil;
-    } else if (fg_disp_ready) {
-        dispatch_semaphore_signal(mtl4_pres_sem[disp_ip_slot]);
+    }
+    if (!drawable) {
+        drawable = [layer nextDrawable];
+        if (!drawable) {
+            // The made frames are still read: what writes their textures next waits for the display queue.
+            u64 shown = ++mtl4_xval;
+            [dq4 signalEvent:mtl4_xev value:shown];
+            mtl4_disp_done_val = shown;
+            pthread_mutex_unlock(&submit_lock);
+            a->cpu_ns = now_ns() - start;
+            return YES;
+        }
+        target = drawable.texture;
+        viewport = picture_viewport(target.width, target.height, fit, src.width, src.height);
     }
 
     // Stage 3b: real frame drawable blit on dedicated display queue dq4.

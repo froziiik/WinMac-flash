@@ -82,6 +82,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
+        Target::FrameGenerationMultiplier => env("WINMAC_FG_MULTIPLIER")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
         Target::FrameRate => env("WINMAC_FRAME_RATE")?,
@@ -181,6 +182,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => UPSCALER.store(number.unwrap_or(AS_ENVIRONMENT), Ordering::Relaxed),
         Target::FrameGeneration => live::ask(Live::FrameGeneration, number),
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
+        Target::FrameGenerationMultiplier => live::ask(Live::FrameGenerationMultiplier, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
         Target::FrameRate => {
@@ -271,6 +273,12 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerationClean => match live::state(Live::FrameGenerationClean) {
             Some((1, _)) => "On.".to_owned(),
             Some(_) => "Off: the title's motion vectors as they are, and a fixed camera.".to_owned(),
+            None => String::new(),
+        },
+        Target::FrameGenerationMultiplier => match live::state(Live::FrameGenerationMultiplier) {
+            Some((m @ 3..=4, true)) => format!("{m}x (projected compute interpolation)."),
+            Some((_, true)) => "2x.".to_owned(),
+            Some((_, false)) => "Unavailable on this Mac.".to_owned(),
             None => String::new(),
         },
         Target::PresentFilter => match live::state(Live::PresentFilter) {
