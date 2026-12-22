@@ -911,11 +911,7 @@ mod tests {
     /// Decodes `word` as the first 32 bits after a frame's length field.
     fn read_code(vlc: &Vlc, word: u32) -> (i32, usize) {
         let bytes = word.to_be_bytes();
-        let mut bits = Bits {
-            data: &bytes,
-            pos: 0,
-            end: 32,
-        };
+        let mut bits = Bits::new(&bytes, 32);
         (vlc.read(&mut bits), bits.consumed())
     }
 

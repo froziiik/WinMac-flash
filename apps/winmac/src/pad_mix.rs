@@ -1,6 +1,5 @@
-//! Series 1.0.2.1 only. Mirror controller-designated voices after the original
-//! fallback has built its sends. Compare skuza-oss/vodka #544 and larpcity/larp
-//! #3116. No voice edits, replacement of the normal mix or final-output tap.
+//! The supported Series build only. Mirror controller-designated voices after the original
+//! fallback has built its sends. No voice edits, replacement of the normal mix or final-output tap.
 
 type Make = unsafe extern "system" fn(usize, *const u8, u32, u8, u8, i32) -> usize;
 type Register = unsafe extern "system" fn(usize, usize);

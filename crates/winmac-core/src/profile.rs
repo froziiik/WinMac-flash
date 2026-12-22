@@ -87,6 +87,8 @@ pub const SECTIONS: &[&str] = &[
     "stream_budget",
     "subrender",
     "time_step",
+    "upscaler",
+    "virtual_ui",
 ];
 /// The fewest bytes of a function's entry: a detour writes a five-byte jump.
 const ENTRY_MIN: usize = 5;
@@ -389,7 +391,7 @@ pub fn source(switch: Option<OsString>, configured: Option<&Path>, data_dir: &Pa
         {
             Source::Off
         }
-        Some(v) => Source::File(PathBuf::from(v)),
+        Some(v) => Source::File(crate::normalize_host_path(PathBuf::from(v))),
         None => match configured {
             Some(path) => Source::File(path.to_path_buf()),
             None => Source::Search(data_dir.join(DIR)),

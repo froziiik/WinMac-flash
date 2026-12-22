@@ -109,6 +109,13 @@ impl FileId {
             .map_or(0, |d| d.as_nanos() as u64);
         Some(Self::new(name, meta.len(), modified))
     }
+
+    pub(crate) fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&(self.name.len() as u64).to_le_bytes());
+        hasher.update(self.name.as_bytes());
+        hasher.update(&self.size.to_le_bytes());
+        hasher.update(&self.modified.to_le_bytes());
+    }
 }
 
 /// Everything that determines a cached DirectStorage decode output.

@@ -85,10 +85,12 @@ pub fn fault_tracking() -> bool {
     *ON
 }
 
-/// Whether tracking runs under Rosetta, so the stores Rosetta cannot resume
-/// after a fault must be rewritten at load time (`winmac_loader::masked`).
+/// Whether tracking runs under Wine on macOS (Rosetta 2 or native ARM64 Wine +
+/// CrossArch/FEX), where unpatched 256-bit AVX masked stores cannot safely resume
+/// after a `PAGE_READONLY` write fault and must be rewritten at load time
+/// (`winmac_loader::masked`).
 pub fn stores_need_patching() -> bool {
-    fault_tracking() && rosetta()
+    fault_tracking() && wine_darwin()
 }
 
 /// `fault_tracking` from the variable's value and the default.
@@ -100,27 +102,88 @@ fn decide(var: Option<&str>, default: bool) -> bool {
     }
 }
 
-/// Whether x86-64 code here runs under Rosetta: Wine on macOS, whose
-/// x86-64 Wine only runs that way on the Apple silicon Macs D3DMetal needs.
-pub fn rosetta() -> bool {
-    use std::ffi::{CStr, c_char};
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
-    // SAFETY: ntdll is always loaded and both names end with a NUL. Wine's
-    // `wine_get_host_version` (cdecl, two out pointers) sets them to static
-    // strings: the host's `uname` system name and release.
-    unsafe {
-        let Some(f) = GetProcAddress(
-            GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
-            c"wine_get_host_version".as_ptr().cast(),
-        ) else {
+/// Whether this process is running under Wine on macOS (either x86-64 Wine
+/// under Rosetta 2, or native ARM64 Wine + CrossArch/FEX).
+pub fn wine_darwin() -> bool {
+    static DARWIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DARWIN.get_or_init(|| {
+        use std::ffi::{CStr, c_char};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
+        // SAFETY: ntdll is always loaded and both names end with a NUL. Wine's
+        // `wine_get_host_version` (cdecl, two out pointers) sets them to static
+        // strings: the host's `uname` system name and release.
+        unsafe {
+            let Some(f) = GetProcAddress(
+                GetModuleHandleA(c"ntdll.dll".as_ptr().cast()),
+                c"wine_get_host_version".as_ptr().cast(),
+            ) else {
+                return false;
+            };
+            let f: HostVersion = std::mem::transmute(f);
+            let (mut sysname, mut release) = (std::ptr::null(), std::ptr::null());
+            f(&mut sysname, &mut release);
+            !sysname.is_null() && CStr::from_ptr(sysname) == c"Darwin"
+        }
+    })
+}
+
+/// Whether this process is running under native ARM64 Wine on macOS
+/// (Wine 11.23+ / 12.0+ with ARM64EC/CrossArch/FEX) rather than x86-64 Wine under Rosetta 2.
+pub fn native_arm64_wine() -> bool {
+    static ARM64: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARM64.get_or_init(|| {
+        if !wine_darwin() {
             return false;
-        };
-        let f: HostVersion = std::mem::transmute(f);
-        let (mut sysname, mut release) = (std::ptr::null(), std::ptr::null());
-        f(&mut sysname, &mut release);
-        !sysname.is_null() && CStr::from_ptr(sysname) == c"Darwin"
-    }
+        }
+        match std::env::var("WINMAC_WINE_ARM64").ok().as_deref() {
+            Some("1") => return true,
+            Some("0") => return false,
+            _ => {}
+        }
+        if cfg!(target_arch = "arm64ec") {
+            return true;
+        }
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        type IsWow64Process2Fn = unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> i32;
+        const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+        // SAFETY: kernel32 is always loaded; `IsWow64Process2` is queried dynamically
+        // so older Wine builds without it return `false`.
+        unsafe {
+            let Some(f) = GetProcAddress(
+                GetModuleHandleA(c"kernel32.dll".as_ptr().cast()),
+                c"IsWow64Process2".as_ptr().cast(),
+            ) else {
+                return false;
+            };
+            let f: IsWow64Process2Fn = std::mem::transmute(f);
+            let (mut proc_machine, mut native_machine) = (0u16, 0u16);
+            f(-1isize as *mut c_void, &mut proc_machine, &mut native_machine) != 0
+                && native_machine == IMAGE_FILE_MACHINE_ARM64
+        }
+    })
+}
+
+/// Whether x86-64 code here runs under Rosetta 2: Wine on macOS without a
+/// native ARM64 Wine host.
+pub fn rosetta() -> bool {
+    wine_darwin() && !native_arm64_wine()
+}
+
+/// Whether this process is running under Apple's CrossArchitecture.framework
+/// x86-64 translator (`libcrossarchitecture.dll`) inside native ARM64 Wine.
+pub fn crossarch() -> bool {
+    static CROSSARCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CROSSARCH.get_or_init(|| {
+        if !native_arm64_wine() {
+            return false;
+        }
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        // SAFETY: `GetModuleHandleA` with a static NUL-terminated name only
+        // inspects the loaded module list.
+        unsafe { !GetModuleHandleA(c"libcrossarchitecture.dll".as_ptr().cast()).is_null() }
+    })
 }
 
 /// The unit tracked and copied: 64 KiB, the console's page. Finer units
@@ -293,7 +356,7 @@ pub(crate) struct Tracked {
 // A 48-bit byte address has 32 bits of 64 KiB page number. Split them 9/9/14:
 // one root, sparse directories and 2 KiB leaves, each covering 1 GiB.
 // GUARDS supplies synchronization. Single-bit removal retains leaves for
-// re-arming after write faults. Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+// re-arming after write faults. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 const FANOUT: usize = 512;
 const LEAF_PAGES: usize = 1 << 14;
 const DIR_PAGES: usize = FANOUT * LEAF_PAGES;
@@ -3090,6 +3153,134 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
 }
 
+/// Runs `f` under the locks the protection of the blocks of `page`'s stripe
+/// changes under, with a bit for each of its 64 blocks the guards hold. With
+/// the stripes ([`striped`]) that is the stripe's lock, and the guard lock is
+/// held for the look at the tables alone: `f` calls Wine. Without them it is
+/// the guard lock, held across `f`. The caller holds no watch lock.
+fn with_held_blocks<R>(page: usize, f: impl FnOnce(u64) -> R) -> R {
+    let _stripe = stripes().then(|| striped::page_lock(striped::page_stripe(page)));
+    let first = page & !63;
+    let mut held = 0u64;
+    let g = guards();
+    g.protected.for_each(first, first + 64, |p| held |= 1 << (p % 64));
+    let _guard = (!stripes()).then_some(g);
+    f(held)
+}
+
+/// mac: runs `f` with the committed memory of `[at, at + len)` writable,
+/// then gives each part that was not its protection back: for the Metal
+/// backend's wraps of title memory (`metal::memory`), which Wine makes only
+/// of writable pages. The caller holds no watch lock.
+///
+/// Blocks the guards made read-only are opened, and decided on afterwards,
+/// under the locks their protection changes under
+/// ([`with_held_blocks`]): one the guards still hold is read-only
+/// again; one they let go of meanwhile (a fault opened it, its last tracker
+/// went) stays writable. Put back as they were found, outside these locks,
+/// the second kind stayed read-only with no guard of the tables on it, and
+/// the title's next write there was a fault no handler took: the game ended
+/// (two video decoder threads writing a frame into the pager's arena just
+/// after a buffer was made over two of its steps). Memory read-only for
+/// another reason gets its protection back. The trackers see what was
+/// written meanwhile ([`notify_written`]).
+pub(crate) fn writable_while<R>(at: usize, len: usize, f: impl FnOnce() -> R) -> R {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    /// The addresses one stripe's lock covers (64 blocks).
+    const PART: usize = 64 * PAGE;
+    // The committed regions of `[from, to)` that are not writable, each cut
+    // to it, with their protection.
+    let not_writable = |from: usize, to: usize| {
+        let mut found = Vec::new();
+        let mut here = from;
+        while here < to {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a query of our own address space.
+            if unsafe { VirtualQuery(here as *const _, &mut info, size_of_val(&info)) } == 0 {
+                break;
+            }
+            let region_end = (info.BaseAddress as usize + info.RegionSize).min(to);
+            if info.State == MEM_COMMIT && info.Protect != PAGE_READWRITE && info.Protect != PAGE_EXECUTE_READWRITE {
+                found.push((here, region_end, info.Protect));
+            }
+            here = region_end.max(here + 1);
+        }
+        found
+    };
+    let end = at.saturating_add(len);
+    // Most wraps find nothing to open, and take no lock.
+    if not_writable(at, end).is_empty() {
+        return f();
+    }
+    // Each region opened, `[from, to)` and its protection, with a bit for
+    // each of its blocks the guards held then (by its place in the stripe's
+    // 64: a region lies in one part).
+    let mut opened: Vec<(usize, usize, u32, u64)> = Vec::new();
+    let mut part = at / PART * PART;
+    while part < end {
+        let (from, to) = (at.max(part), end.min(part + PART));
+        with_held_blocks(from / PAGE, |held_now| {
+            for (a, b, old) in not_writable(from, to) {
+                let held = (a / PAGE..b.div_ceil(PAGE)).fold(0u64, |m, p| m | (held_now & (1 << (p % 64))));
+                let mut was = 0;
+                // SAFETY: committed memory of the process, given its protection back below.
+                if unsafe { VirtualProtect(a as *const _, b - a, PAGE_READWRITE, &mut was) } != 0 {
+                    opened.push((a, b, old, held));
+                }
+            }
+        });
+        part += PART;
+    }
+    let made = f();
+    for (a, b, old, held) in opened {
+        with_held_blocks(a / PAGE, |held_now| {
+            let seq = OPENED_SEQ.load(Ordering::Acquire);
+            // Runs of `[a, b)` given `old` back: all but the blocks the
+            // guards held and have let go of since.
+            let gone = held & !held_now;
+            let mut run = None;
+            let mut here = a;
+            while here < b {
+                let p = here / PAGE;
+                let stays_open = gone & (1 << (p % 64)) != 0;
+                match (stays_open, run) {
+                    (false, None) => run = Some(here),
+                    (true, Some(from)) => {
+                        let mut was = 0;
+                        // SAFETY: as above.
+                        unsafe { VirtualProtect(from as *const _, here - from, old, &mut was) };
+                        run = None;
+                    }
+                    _ => {}
+                }
+                here = ((p + 1) * PAGE).min(b);
+            }
+            if let Some(from) = run {
+                let mut was = 0;
+                // SAFETY: as above.
+                unsafe { VirtualProtect(from as *const _, b - from, old, &mut was) };
+            }
+            // A fault under a lock opened a block meanwhile without its
+            // stripe ([`open_under_lock`]; only with the stripes, for
+            // without them this holds the one lock): it is leaving the
+            // guard set, and may not stay read-only.
+            if stripes() && OPENED_SEQ.load(Ordering::Acquire) != seq {
+                for p in (a / PAGE..b.div_ceil(PAGE)).filter(|p| (held & held_now) & (1 << (p % 64)) != 0) {
+                    if !guards().protected.contains(&p) {
+                        striped::protect_rw_raw(p, p + 1);
+                    }
+                }
+            }
+        });
+        // A CPU write that landed while it was open did not fault into the guards.
+        notify_written(a, b - a);
+    }
+    made
+}
+
 /// Shaders wrote aliased title memory `[at, at + len)` (`crate::alias`):
 /// every tracker holding its pages (textures' staging, heaps, other host
 /// copies), and the pages showing the same memory elsewhere, sees them
@@ -3731,8 +3922,16 @@ pub(crate) mod tests {
         assert!(decide(None, true));
         assert!(!decide(None, false));
         assert!(!decide(Some("2"), false));
-        // Stores are patched exactly when tracking runs under Rosetta.
-        assert_eq!(stores_need_patching(), fault_tracking() && rosetta());
+        // Stores are patched whenever tracking runs under Wine on macOS.
+        assert_eq!(stores_need_patching(), fault_tracking() && wine_darwin());
+    }
+
+    #[test]
+    fn crossarch_detection_matches_loaded_module() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        // SAFETY: static NUL-terminated module name; read-only PEB lookup.
+        let loaded = unsafe { !GetModuleHandleA(c"libcrossarchitecture.dll".as_ptr().cast()).is_null() };
+        assert_eq!(crossarch(), native_arm64_wine() && loaded);
     }
 
     /// A write-watched allocation of `pages` pages (as the runtime's pools),
@@ -4663,6 +4862,73 @@ pub(crate) mod tests {
         // SAFETY: the second view, guarded for `t`'s page too.
         unsafe { ((b + 4) as *mut u32).write_volatile(7) };
         assert_eq!(t.take(a, a + PAGE), [(a, a + PAGE)]);
+    }
+
+    /// A wrap made with the memory writable gives back only what is still
+    /// to be read-only when it ends: a block the guards let go of meanwhile
+    /// stays writable (put back read-only, the title's next write there was
+    /// a fault no handler took), one they still hold is guarded again, and
+    /// memory read-only for another reason gets that back. What was written
+    /// meanwhile is seen.
+    #[test]
+    fn a_wrap_gives_back_only_the_guards_still_held() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        install();
+        let p = pool(3);
+        let t = track(p, PAGE, true).expect("tracked");
+        let u = track(p + PAGE, PAGE, true).expect("tracked");
+        assert_eq!(t.take(p, p + PAGE), [(p, p + PAGE)]);
+        assert_eq!(u.take(p + PAGE, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)]);
+        assert!(read_only(p) && read_only(p + PAGE));
+        // The third block is read-only, and not the guards'.
+        let mut old = 0;
+        // SAFETY: a block of the test's own allocation.
+        assert_ne!(unsafe { VirtualProtect((p + 2 * PAGE) as *const _, PAGE, PAGE_READONLY, &mut old) }, 0);
+        let made = writable_while(p, 3 * PAGE, || {
+            assert!(writable(p) && writable(p + PAGE) && writable(p + 2 * PAGE));
+            // Its last tracker gone, the guards let go of the first block.
+            drop(t);
+            // SAFETY: the second block, writable for now: the guards do not see it.
+            unsafe { ((p + PAGE + 8) as *mut u32).write_volatile(5) };
+            7
+        });
+        assert_eq!(made, 7);
+        assert!(writable(p), "a block the guards let go of stays writable");
+        // SAFETY: the first block: a plain write, no fault.
+        unsafe { ((p + 8) as *mut u32).write_volatile(1) };
+        assert!(read_only(p + PAGE), "a block still guarded is guarded again");
+        assert!(read_only(p + 2 * PAGE), "other read-only memory is so again");
+        assert_eq!(u.take(p + PAGE, p + 2 * PAGE), [(p + PAGE, p + 2 * PAGE)], "the write meanwhile is seen");
+        drop(u);
+        // SAFETY: as above.
+        assert_ne!(unsafe { VirtualProtect((p + 2 * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) }, 0);
+        free(p);
+    }
+
+    /// `WINMAC_WATCH_SUBPAGES`: of a block with a 4 KiB page left open, a wrap
+    /// guards the others again and leaves that one as it was; the guards
+    /// still take the next write to the tracked bytes.
+    #[test]
+    fn a_wrap_keeps_a_page_left_open() {
+        install();
+        SUBPAGES.with(|s| s.set(Some(true)));
+        let p = pool(1);
+        let first = p / PAGE;
+        let t = track(p + 0x8000, 0x1000, true).expect("tracked");
+        t.take(p + 0x8000, p + 0x9000);
+        // SAFETY: committed pages of ours; the handler gives write access back.
+        unsafe { ((p + 0x1000) as *mut u8).write_volatile(1) };
+        assert_eq!(open_subs(p), 1 << 1);
+        writable_while(p, PAGE, || assert!(writable(p) && writable(p + 0x1000) && writable(p + 0x8000)));
+        assert!(writable(p + 0x1000), "the page left open stays so");
+        assert!(read_only(p) && read_only(p + 0x2000) && read_only(p + 0x8000), "the others are guarded again");
+        t.take(p + 0x8000, p + 0x9000);
+        // SAFETY: as above.
+        unsafe { ((p + 0x8010) as *mut u8).write_volatile(4) };
+        assert!(t.changed(first) && writable(p + 0x8000), "a write to the tracked bytes is seen");
+        drop(t);
+        SUBPAGES.with(|s| s.set(None));
+        free(p);
     }
 
     /// A retake has every copy of the memory, and of its other mappings,

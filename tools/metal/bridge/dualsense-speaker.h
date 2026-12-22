@@ -213,7 +213,6 @@ static bool speaker_attached(void)
     return service && IORegistryEntryInPlane(service, kIOServicePlane);
 }
 
-// USB audio path documented in larpcity/larp PR 3116 (8e3c7ba).
 // Use a modest hardware level. Never set motor, trigger, mic or LED flags.
 static void speaker_report(uint8_t report[48], bool enable)
 {

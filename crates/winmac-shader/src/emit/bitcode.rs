@@ -117,6 +117,7 @@ pub(crate) enum Cast {
     UiToFp = 5,
     SiToFp = 6,
     FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -240,6 +241,13 @@ pub(crate) struct Module {
     /// then taken instead. [`Module::extract`] chooses. Mac
     /// (`lower::pages`).
     pub tails: Map<V, [Option<(V, V)>; 4]>,
+    /// Optional LLVM 3.7 `FastMathMap` flags emitted on floating-point `Op::Bin`
+    /// records (`0` = strict IEEE-754; `0x19` = `UnsafeAlgebra | NoSignedZeros | AllowReciprocal`).
+    pub fast_math_flags: u64,
+    /// Handles of the host's own tables (the page table of title memory, the view-stride table): the host
+    /// writes them between frames and no shader stores into what is loaded through these handles, so a load
+    /// through one reads the same wherever it stands ([`opt::TABLES`]).
+    pub host_tables: Vec<V>,
 }
 
 impl Module {
@@ -1749,7 +1757,14 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let is_fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
+                        if is_fp && self.fast_math_flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_math_flags]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),

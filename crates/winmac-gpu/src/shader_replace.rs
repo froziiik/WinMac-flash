@@ -324,12 +324,22 @@ pub(crate) fn names(hash: &str) -> bool {
     on() && ReplacementHash::parse(hash).is_some_and(|h| chosen().contains(&h))
 }
 
-/// Whether compute program `hash` walks the console's ray-tracing structures: the folder has a
-/// replacement for it that traces (a `.views` file: there is one for each of the title's
-/// programs with a node test). Whatever the switch names; false without the folder.
+/// Whether compute program `hash` walks the console's ray-tracing structures: its code has a node test
+/// ([`note_walks`], said as it is translated), or the folder has a replacement for it that traces (a
+/// `.views` file). Whatever the switch names, and with no folder.
 pub(crate) fn walks(hash: &str) -> bool {
+    if WALKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(hash)) {
+        return true;
+    }
     let Some(hash) = ReplacementHash::parse(hash) else { return false };
     files().is_some_and(|f| f.get(&(hash, "compute")).is_some_and(|file| !file.views.is_empty() || file.heap))
+}
+
+static WALKS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+/// Compute program `hash` has a node test in its console code (`crate::pipeline::tests_nodes`): for [`walks`].
+pub(crate) fn note_walks(hash: &str) {
+    WALKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(hash.to_owned());
 }
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
@@ -379,6 +389,8 @@ fn files() -> Option<&'static HashMap<(ReplacementHash, &'static str), File>> {
 /// the first that exists of [`candidates`].
 fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("WINMAC_SHADER_REPLACE_DIR").as_deref().and_then(named_folder) {
+        #[cfg(any(windows, target_os = "macos"))]
+        let dir = winmac_core::normalize_host_path(dir);
         return Ok(dir);
     }
     let exe = std::env::current_exe()
@@ -852,7 +864,8 @@ pub(crate) enum Positions {
 }
 
 /// [`Positions`] of root UAV `slot` of `host`; `None` for a program with no structure view
-/// (only a replacement has one) and for any other slot.
+/// (a replacement has one, and a translation with its walks as host ray queries, which declares
+/// these as a replacement does: `winmac_shader::emit::queries::SLOT_POOL`) and for any other slot.
 pub(crate) fn positions_view(host: &HostShader, slot: u8) -> Option<Positions> {
     let traces = host.user_data.iter().any(|u| matches!(u.root, RootType::Other(kind) if kind.wrapping_sub(USER_RTAS) < u32::from(RTAS_VIEWS)));
     if !traces || !host.root_uavs.contains(&slot) {
@@ -967,7 +980,9 @@ fn replaced(host: &HostShader, file: &File, layout_words: Option<u32>) -> Result
     let structures = crate::mac_switches::metal_rt();
     #[cfg(windows)]
     let positions = structures && crate::metal::rt::positions_on();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let positions = crate::mac_switches::rt_positions_mb() != 0;
+    #[cfg(not(any(windows, target_os = "macos")))]
     let positions = false;
     replaced_with(host, file, layout_words, structures, positions)
 }

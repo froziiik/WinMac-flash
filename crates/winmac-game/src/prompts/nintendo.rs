@@ -1,4 +1,4 @@
-//! Ported from LARP (github.com/larpcity/larp, GPL-3.0-or-later).
+//! Ported from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! Switch Pro and paired Joy-Con labels for the title's positional Xbox controls. Only the
 //! pictures change: SDL keeps supplying the same south/east/west/north input.

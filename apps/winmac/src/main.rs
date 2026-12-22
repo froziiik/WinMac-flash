@@ -7,6 +7,8 @@ mod census;
 mod gi_ultra;
 #[cfg(windows)]
 mod first_person_fov;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod discovery;
 #[cfg(windows)]
 mod hooks;
 mod inspect;
@@ -14,7 +16,7 @@ mod mods;
 // The title's mip streaming replaced whole (`WINMAC_MIPS_ON_CARD`).
 #[cfg(windows)]
 mod mips;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod prebuild;
 #[cfg(windows)]
 mod rain;
@@ -27,8 +29,9 @@ mod pager;
 mod subrender;
 // Where each patch of the title's code takes its table from: the profile, else built in.
 mod tables;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod translate;
+mod handle_table;
 mod title_fixes;
 #[cfg(windows)]
 mod weather;
@@ -183,6 +186,13 @@ static ALLOC: winmac_gpu::heapprof::HeapProfile = winmac_gpu::heapprof::HeapProf
 
 fn main() -> Result<()> {
     winmac_core::logging::init("info");
+    struct LogShutdown;
+    impl Drop for LogShutdown {
+        fn drop(&mut self) {
+            winmac_core::logging::shutdown();
+        }
+    }
+    let _log_shutdown = LogShutdown;
     winmac_gpu::heapprof::init();
     // The audio recorder `run` starts for `WINMAC_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -226,14 +236,14 @@ fn main() -> Result<()> {
             cache: true,
             ..
         } => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 translate::warm(paths, jobs.map(NonZeroUsize::get), pipelines)
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = (paths, jobs, pipelines);
-                anyhow::bail!("translate needs a Windows host for now")
+                anyhow::bail!("translate needs a Windows or macOS host for now")
             }
         }
         Command::Translate {

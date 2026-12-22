@@ -12,12 +12,14 @@
 //! breakpoints with `WINMAC_CRASH_BREAKPOINTS=1`. Panics of ours go to the
 //! crash log too.
 
+use std::fmt::Write as _;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
 };
+use windows_sys::Win32::Storage::FileSystem::WriteFile;
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
@@ -47,6 +49,78 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
 
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// Pre-opened append handle kept alive for the process lifetime so SEH crash
+/// writes do not have to call `CreateFileW` or allocate heap memory.
+static SEH_LOG_FILE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+static SEH_LOG: AtomicIsize = AtomicIsize::new(0);
+/// Primary unhandled exception code (preserved separately from any secondary
+/// CRT abort triggered while tearing down after the first fatal fault).
+static PRIMARY_EXCEPTION: AtomicU32 = AtomicU32::new(0);
+
+/// Stack-backed fixed buffer for lock-free / allocation-free SEH formatting.
+struct Text<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Text<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> std::fmt::Write for Text<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        let take = bytes.len().min(avail);
+        if take > 0 {
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+        }
+        Ok(())
+    }
+}
+
+/// Writes `bytes` directly to the pre-opened SEH crash log handle without
+/// allocating or acquiring Rust stdio locks.
+fn write_seh_log_raw(bytes: &[u8]) -> bool {
+    let raw = SEH_LOG.load(Ordering::Acquire);
+    if raw == 0 || bytes.is_empty() {
+        return false;
+    }
+    let held = (0..APPEND_TRIES).any(|_| {
+        let won = APPENDING
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok();
+        if !won {
+            std::thread::yield_now();
+        }
+        won
+    });
+    let mut written = 0u32;
+    // SAFETY: `raw` is a live HANDLE owned by `SEH_LOG_FILE` for the process lifetime.
+    let ok = unsafe {
+        WriteFile(
+            raw as *mut std::ffi::c_void,
+            bytes.as_ptr(),
+            bytes.len().min(u32::MAX as usize) as u32,
+            &mut written,
+            null_mut(),
+        ) != 0
+    };
+    if held {
+        APPENDING.store(false, Ordering::Release);
+    }
+    ok && written as usize == bytes.len()
+}
 
 /// Read before installing the exception handler.
 static LOG_FIRST_CHANCE_BREAKPOINTS: AtomicBool = AtomicBool::new(false);
@@ -71,10 +145,22 @@ fn skip_list(value: &str) -> Vec<u32> {
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
-    if LOG.set(file).is_ok() {
+    if LOG.set(file.clone()).is_ok() {
+        if let Ok(opened) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+        {
+            use std::os::windows::io::AsRawHandle;
+            let raw = opened.as_raw_handle() as isize;
+            if SEH_LOG_FILE.set(opened).is_ok() {
+                SEH_LOG.store(raw, Ordering::Release);
+            }
+        }
         let _ = HOST.set(host());
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            winmac_core::logging::flush();
             print(info);
             append_to_log(&format!(
                 "WinMac: panic on thread {:?}: {info}\n{}",
@@ -187,6 +273,7 @@ fn host() -> String {
 }
 
 /// The CPU's brand string, e.g. `AMD Ryzen 7 5700X3D 8-Core Processor`.
+#[cfg(target_arch = "x86_64")]
 fn cpu_name() -> String {
     use std::arch::x86_64::__cpuid;
     if __cpuid(0x8000_0000).eax < 0x8000_0004 {
@@ -202,6 +289,11 @@ fn cpu_name() -> String {
     let padding = |c: char| c == '\0' || c.is_whitespace();
     let name = String::from_utf8_lossy(&bytes);
     name.trim_matches(padding).to_owned()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn cpu_name() -> String {
+    "ARM64EC".into()
 }
 
 /// The running Windows as `major.minor.build`. `RtlGetVersion` gives the
@@ -484,8 +576,22 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
 /// user mode).
 pub(crate) fn read_counter(context: &mut CONTEXT) {
     let known = context.Rcx as u32 <= 1;
-    // SAFETY: rdtsc is on every x86-64 CPU.
-    let cycles = if known { unsafe { std::arch::x86_64::_rdtsc() } } else { 0 };
+    let cycles = if known {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: rdtsc is on every x86-64 CPU.
+        unsafe { std::arch::x86_64::_rdtsc() }
+        #[cfg(target_arch = "arm64ec")]
+        // SAFETY: cntvct_el0 is the user-readable ARMv8 virtual counter.
+        unsafe {
+            let v: u64;
+            std::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack));
+            v
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec")))]
+        0
+    } else {
+        0
+    };
     context.Rax = cycles & 0xffff_ffff;
     context.Rdx = cycles >> 32;
 }
@@ -949,10 +1055,42 @@ unsafe fn thrown(p: &[usize]) -> String {
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+    if to_file {
+        winmac_core::logging::wait_drained_lockfree(150);
+    }
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
+    let primary = if to_file {
+        match PRIMARY_EXCEPTION.compare_exchange(
+            0,
+            code as u32,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => 0,
+            Err(prev) => prev,
+        }
+    } else {
+        0
+    };
+    // Write a lock-free / alloc-free header directly to the pre-opened SEH log
+    // before touching the heap or stderr, so a secondary fault during unwind
+    // or a stalled stderr pipe never loses the primary crash site.
+    if to_file {
+        let mut head = Text::<512>::new();
+        let _ = writeln!(
+            head,
+            "WinMac: {what} {:#010x} at {:#x} (rsp {:#x}, process {}, primary {:#010x})",
+            code as u32,
+            at,
+            context.Rsp,
+            std::process::id(),
+            if primary == 0 { code as u32 } else { primary }
+        );
+        let _ = write_seh_log_raw(head.as_bytes());
+    }
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
         let kind = match p[0] {
@@ -1308,6 +1446,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_arch = "arm64ec",
+        ignore = "self-stack helpers are compiled as ARM64EC rather than x86-64"
+    )]
     fn unwinds_like_the_system_walk() {
         // Asking the system's own walk whether the stack looks right is not
         // reliable: on Windows 10 x64 debug builds `RtlCaptureStackBackTrace`
@@ -1607,6 +1749,7 @@ mod tests {
         println!("{line}");
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn clzero_zeroes_its_line_on_any_cpu() {
         report_crashes();
@@ -1650,15 +1793,23 @@ mod tests {
 
     /// The flags a native `cmp a, b` leaves.
     fn native_compare(a: u64, b: u64) -> u32 {
-        let flags: u64;
-        // SAFETY: compares two registers and reads the flags.
-        unsafe {
-            std::arch::asm!("cmp {a}, {b}", "pushfq", "pop {f}",
-                a = in(reg) a, b = in(reg) b, f = out(reg) flags)
-        };
-        flags as u32 & CMP_FLAGS
+        #[cfg(target_arch = "x86_64")]
+        {
+            let flags: u64;
+            // SAFETY: compares two registers and reads the flags.
+            unsafe {
+                std::arch::asm!("cmp {a}, {b}", "pushfq", "pop {f}",
+                    a = in(reg) a, b = in(reg) b, f = out(reg) flags)
+            };
+            flags as u32 & CMP_FLAGS
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            cmp_flags(a, b) & CMP_FLAGS
+        }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn compare_sets_flags_like_the_cpu() {
         let values = [0, 1, 0x40, 0x7f, 0x80, 0xff, 1 << 63, (1 << 63) - 1, !0, !0 - 0x40];
@@ -1669,6 +1820,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn clzero_loops_end_like_their_last_pass() {
         report_crashes();

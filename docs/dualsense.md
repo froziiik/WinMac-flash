@@ -17,7 +17,7 @@ Native DualSense support is experimental, off by default and available with the 
 | Controller speaker for ringing, navigation and scanner audio | Separate speaker trial | Sounds stay on the Mac |
 | Live settings in F10 | Yes, with native feedback | Yes, with native feedback |
 
-The driving, map, game effects and audio features depend on the Series 1.0.2.1 build and
+The driving, map, game effects and audio features depend on the supported Series build and
 the corresponding launch options. The table describes support in this branch. Bluetooth
 speaker playback and audio-based haptics are future work.
 

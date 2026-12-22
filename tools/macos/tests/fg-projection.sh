@@ -44,6 +44,22 @@ int main(void)
     assert(!fg_composite_pipeline(pass, stream, 0, 11));
     u64 later[17] = {OP(K_BARRIER, 1), OP(K_COPY_TEXTURE, 16)};
     assert(!fg_read_only_tail(later, 0, 17));
+    // Buffer-to-buffer K_COPY (len 6) after K_END_PASS cannot touch the presented texture.
+    u64 with_copy[] = {
+        OP(K_RENDER_PIPELINE, 3), 9, 0,
+        OP(K_DRAW, 6), MTLPrimitiveTypeTriangle, 0, 6, 1, 0,
+        OP(K_END_PASS, 1), OP(K_COPY, 6), 0, 0, 0, 0, 0
+    };
+    assert(fg_composite_pipeline(pass, with_copy, 0, 16) == 9);
+    assert(fg_read_only_tail(with_copy, 10, 16));
+    // Truncated or wrong-length K_COPY must still be rejected.
+    assert(!fg_composite_pipeline(pass, with_copy, 0, 15));
+    assert(!fg_read_only_tail(with_copy, 10, 15));
+    with_copy[10] = OP(K_COPY, 5);
+    assert(!fg_composite_pipeline(pass, with_copy, 0, 15));
+    assert(!fg_read_only_tail(with_copy, 10, 15));
+    u64 disp_same[12] = {OP(K_DISPATCH, 12)};
+    assert(!fg_read_only_tail(disp_same, 0, 12));
     stream[6] = 3;
     assert(!fg_composite_pipeline(pass, stream, 0, 10));
     stream[6] = 6;
@@ -54,6 +70,22 @@ int main(void)
     u64 twice[] = {OP(K_RENDER_PIPELINE, 3), 9, 0, OP(K_DRAW, 6), 3, 0, 6, 1, 0,
                    OP(K_DRAW, 6), 3, 0, 6, 1, 0, OP(K_END_PASS, 1)};
     assert(!fg_composite_pipeline(pass, twice, 0, 16));
+    // Single-plane UI split is decoupled from M5-only projection and is opt-in.
+    assert(!fg_ui_split_env(NO, NULL));
+    assert(!fg_ui_split_env(NO, ""));
+    assert(fg_ui_split_env(NO, "1"));
+    assert(fg_ui_split_env(NO, "on"));
+    assert(!fg_ui_split_env(NO, "0"));
+    assert(!fg_ui_split_env(NO, "off"));
+    assert(!fg_ui_split_env(NO, "false"));
+    assert(fg_ui_split_env(YES, "0"));
+    // Buffer-only tail ops (K_COPY/K_FILL/K_BARRIER) cannot write fg_composite_target;
+    // dispatches and untargeted texture copies still invalidate it.
+    u64 buf_tail[12] = {OP(K_BARRIER, 1), OP(K_COPY, 6), 0, 0, 0, 0, 0, OP(K_FILL, 5), 0, 0, 0, 0};
+    assert(fg_tail_target_write_op(nil, buf_tail, 0, 12) == 0);
+    u64 disp_tail[12] = {OP(K_DISPATCH, 12)};
+    assert(fg_tail_target_write_op(nil, disp_tail, 0, 12) == K_DISPATCH);
+    assert(fg_tail_target_write_op(nil, later, 0, 17) == K_COPY_TEXTURE);
 #if WINMAC_HAVE_MFX_FG
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();

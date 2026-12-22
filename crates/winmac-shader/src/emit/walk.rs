@@ -94,11 +94,28 @@
 //! EXEC (the base the bin's atomic returned) by the console's EXEC as a
 //! ballot and that lane's value.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 use crate::gfx10::Fields;
 use crate::ir::walk::Skip;
-use crate::ir::{EXEC, Reg};
+use crate::ir::{EXEC, Exit, Reg};
+use crate::native::StageIo;
 use crate::structure::{Atom, Bool, Map, Structured};
+
+static GROUP_SKIP_KEPT: AtomicU64 = AtomicU64::new(0);
+static GROUP_SKIP_BRANCHES: AtomicU64 = AtomicU64::new(0);
+static GROUP_SKIP_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+/// Telemetry summary for `Options::halves_group_skip`.
+pub fn group_skip_stats() -> String {
+    format!(
+        "kept={} branches={} fallback={}",
+        GROUP_SKIP_KEPT.load(Ordering::Relaxed),
+        GROUP_SKIP_BRANCHES.load(Ordering::Relaxed),
+        GROUP_SKIP_FALLBACK.load(Ordering::Relaxed),
+    )
+}
 
 /// How often a program is opened further before it is left as it was.
 const ROUNDS: usize = 4;
@@ -125,32 +142,243 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return None;
     }
     let start = (input.p, input.st, input.io, input.res);
-    open(native, start, options.halves_whole_wave, |(p, st, io, res), local| {
+    let (made, opened_ats) =
+        open_with_skips(native, start, options.halves_whole_wave, |(p, st, io, res), local| {
+            let form = EmitInput {
+                c: input.c,
+                native,
+                p,
+                st,
+                io,
+                res,
+            };
+            // Mac (`whole_wave`): the form the walk keeps (translated without
+            // half-local reads) must not leave LDS to race between the halves
+            // either; the one that only finds the places to open (with them,
+            // never kept) may, so that it gets to every place (the module
+            // notes, "Whole-wave code").
+            let race = if options.halves_whole_wave && !options.halves_whole_wave_no_lds {
+                local
+            } else {
+                options.halves_shared_lds
+            };
+            let options = Options {
+                halves_local: local,
+                halves_shared_lds: race,
+                ..options
+            };
+            emit_form(&form, options, None)
+        })?;
+    if options.halves_group_skip && options.halves_whole_wave && !opened_ats.is_empty() {
+        if let Some(gs) = group_skip_exact(input, options, &opened_ats) {
+            return Some(gs);
+        }
+        GROUP_SKIP_FALLBACK.fetch_add(1, Ordering::Relaxed);
+    }
+    Some(made)
+}
+
+/// Whether preserving skip `at` as a threadgroup-uniform lockstep branch
+/// (`GroupCond::AnyTrueUnmasked(EXEC)`, 2 TG barriers + 4B/wave LDS) is likely
+/// to beat executing the flattened body when `EXEC == 0` across the group.
+fn worth_group_skip(
+    p: &ir::Program,
+    at: usize,
+    restored: &crate::structure::Map<ir::Value, ir::Value>,
+) -> bool {
+    let Some((_, inside, join)) = ir::walk::skip(p, at, restored) else {
+        return false;
+    };
+    if join.is_none() {
+        return true;
+    }
+    let mut insts = 0usize;
+    let mut blocks = 0usize;
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !inside[b] {
+            continue;
+        }
+        blocks += 1;
+        insts += block.insts.len();
+        if blocks >= 2 || insts >= 12 {
+            return true;
+        }
+        for inst in &block.insts {
+            if matches!(
+                inst.fields,
+                Fields::Buffer { .. }
+                    | Fields::Image { .. }
+                    | Fields::Flat { .. }
+                    | Fields::Smem { .. }
+                    | Fields::Ds { .. }
+            ) || inst.name() == "s_barrier"
+                || inst.name().starts_with("v_readfirstlane")
+                || inst.name().starts_with("v_readlane")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Re-lowers an exact `walk` shader keeping its non-trivial opened
+/// `s_cbranch_execz` / far `s_cbranch_execnz` skips as threadgroup-uniform
+/// lockstep branches (`GroupCond::AnyTrueUnmasked(EXEC)`), so empty thread
+/// groups (`EXEC == 0` everywhere) skip the body in hardware instead of
+/// executing flattened selects and inner barriers.
+fn group_skip_exact(
+    input: &EmitInput<'_>,
+    options: Options,
+    opened_ats: &[usize],
+) -> Option<HostShader> {
+    let native = input.native;
+    let StageIo::Cs(cs) = &native.io else {
+        return None;
+    };
+    let threads: u32 = cs.threads.iter().product();
+    if threads <= 32 || threads > 1024 {
+        return None;
+    }
+    let n = input.p.blocks.len();
+    let restored = &input.st.restored;
+    let mut gs_set: Vec<usize> = opened_ats
+        .iter()
+        .copied()
+        .filter(|&at| at < n && worth_group_skip(input.p, at, restored))
+        .collect();
+    if gs_set.is_empty() {
+        return None;
+    }
+    for _ in 0..=opened_ats.len() {
+        let mut flatten_flags = vec![false; n];
+        let mut any_flat = false;
+        for &at in opened_ats {
+            if at < n && !gs_set.contains(&at) {
+                flatten_flags[at] = true;
+                any_flat = true;
+            }
+        }
+        let (p_owned, flat_skips) = if any_flat {
+            let (q, skips) = ir::walk::walked_blocks(input.p, &flatten_flags, restored)?;
+            (Some(q), skips)
+        } else {
+            (None, Vec::new())
+        };
+        let p_gs = p_owned.as_ref().unwrap_or(input.p);
+
+        let mut lockstep_branch_flags = vec![false; n];
+        for &at in &gs_set {
+            lockstep_branch_flags[at] = true;
+        }
+        let st_gs = structure::structure_lockstep(p_gs, &lockstep_branch_flags).ok()?;
+
+        let mut kept_skips = Vec::with_capacity(gs_set.len());
+        let mut dropped = false;
+        let mut next_gs = Vec::with_capacity(gs_set.len());
+        for &at in &gs_set {
+            if let Some(s) = ir::walk::kept_skip(p_gs, at, &st_gs.restored) {
+                kept_skips.push(s);
+                next_gs.push(at);
+            } else {
+                dropped = true;
+            }
+        }
+        if dropped {
+            gs_set = next_gs;
+            if gs_set.is_empty() {
+                return None;
+            }
+            continue;
+        }
+
+        let res_gs = resource::track(p_gs, &native.layout, native.stage, Some(&st_gs)).ok()?;
+        let io_gs = io::raise(p_gs, native).ok()?;
+        let (tog_blocks, tog_looped) = lower::together_blocks(
+            p_gs,
+            &st_gs,
+            &io_gs,
+            &res_gs,
+            options.halves_whole_wave,
+            &lockstep_branch_flags,
+        );
+
+        // Every lockstep skip branch executes threadgroup barriers, so every
+        // thread of the group must arrive at `at` together.
+        if !gs_set.iter().all(|&at| tog_blocks[at]) {
+            gs_set.retain(|&at| tog_blocks[at]);
+            if gs_set.is_empty() {
+                return None;
+            }
+            continue;
+        }
+
+        let mut all_skips = kept_skips.clone();
+        all_skips.extend(flat_skips);
+        if !idle(p_gs, &st_gs, &all_skips, options.halves_whole_wave) {
+            return None;
+        }
+
+        let mut branches = Map::default();
+        for s in &kept_skips {
+            let Exit::Branch { taken, not_taken } = p_gs.blocks[s.at].exit else {
+                return None;
+            };
+            let last = p_gs.blocks[s.at].insts.last()?;
+            let (stay, exit) = if last.name() == "s_cbranch_execnz" {
+                (taken, not_taken)
+            } else {
+                (not_taken, taken)
+            };
+            let &exec = st_gs.masks.get(&s.exec)?;
+            let cond = if exec == Bool::TRUE {
+                lockstep::GroupCond::Const(true)
+            } else if exec == Bool::FALSE {
+                lockstep::GroupCond::Const(false)
+            } else {
+                lockstep::GroupCond::AnyTrueUnmasked(exec)
+            };
+            branches.insert(
+                s.at,
+                lockstep::GroupBranch {
+                    exec: Bool::TRUE,
+                    cond,
+                    stay,
+                    exit,
+                },
+            );
+        }
+        let n_branches = branches.len() as u64;
+        let plan = lockstep::Plan {
+            blocks: tog_blocks,
+            looped: tog_looped,
+            branches,
+            barriers: Default::default(),
+            syncs_lds: false,
+        };
+        let strict = Options {
+            halves_local: false,
+            halves_shared_lds: if !options.halves_whole_wave_no_lds {
+                false
+            } else {
+                options.halves_shared_lds
+            },
+            ..options
+        };
         let form = EmitInput {
             c: input.c,
             native,
-            p,
-            st,
-            io,
-            res,
+            p: p_gs,
+            st: &st_gs,
+            io: &io_gs,
+            res: &res_gs,
         };
-        // Mac (`whole_wave`): the form the walk keeps (translated without
-        // half-local reads) must not leave LDS to race between the halves
-        // either; the one that only finds the places to open (with them,
-        // never kept) may, so that it gets to every place (the module
-        // notes, "Whole-wave code").
-        let race = if options.halves_whole_wave && !options.halves_whole_wave_no_lds {
-            local
-        } else {
-            options.halves_shared_lds
-        };
-        let options = Options {
-            halves_local: local,
-            halves_shared_lds: race,
-            ..options
-        };
-        emit_form(&form, options, None)
-    })
+        let shader = emit_form_with(&form, strict, None, Some(&plan)).ok()?;
+        GROUP_SKIP_KEPT.fetch_add(1, Ordering::Relaxed);
+        GROUP_SKIP_BRANCHES.fetch_add(n_branches, Ordering::Relaxed);
+        return Some(shader);
+    }
+    None
 }
 
 /// A program as the stages before the emitter leave it.
@@ -166,13 +394,24 @@ pub(super) type Stages<'a> = (
 ///
 /// With `whole_wave` (`Options::halves_whole_wave`) it also opens a region
 /// whose whole-wave code runs in lanes outside the tested EXEC ([`idle`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn open<T>(
     native: &NativeProgram,
     start: Stages<'_>,
     whole_wave: bool,
-    mut lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
+    lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
 ) -> Option<T> {
+    open_with_skips(native, start, whole_wave, lower).map(|(made, _)| made)
+}
+
+fn open_with_skips<T>(
+    native: &NativeProgram,
+    start: Stages<'_>,
+    whole_wave: bool,
+    mut lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
+) -> Option<(T, Vec<usize>)> {
     let mut form: Option<Form> = None;
+    let mut opened_ats: Vec<usize> = Vec::new();
     for round in 0..ROUNDS {
         let next = {
             let cur = match &form {
@@ -212,10 +451,15 @@ pub(super) fn open<T>(
             }
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
             let io = io::raise(&p, native).ok()?;
+            for s in &skips {
+                if !opened_ats.contains(&s.at) {
+                    opened_ats.push(s.at);
+                }
+            }
             Form { p, st, io, res }
         };
         match lower((&next.p, &next.st, &next.io, &next.res), false) {
-            Ok(made) => return Some(made),
+            Ok(made) => return Some((made, opened_ats)),
             Err(e) => note_why(format!("walk round {round}: opened form still refused: {e}")),
         }
         form = Some(next);

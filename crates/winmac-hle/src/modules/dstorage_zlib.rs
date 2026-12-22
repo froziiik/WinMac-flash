@@ -1,5 +1,5 @@
-//! DirectStorage RFC 1950 zlib inflation with opt-in `zlib-rs` + SIMD
-//! Adler-32 (`WINMAC_DSTORAGE_ZLIB=1` or `zlib-rs`, default `miniz_oxide`).
+//! DirectStorage RFC 1950 zlib inflation using `zlib-rs` + SIMD Adler-32 by
+//! default (`WINMAC_DSTORAGE_ZLIB=0` or `miniz` falls back to `miniz_oxide`).
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::RefCell;
@@ -8,21 +8,25 @@ use std::sync::OnceLock;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: i32 = 0x8007_000D_u32 as i32;
 
-/// Whether DirectStorage zlib inflation uses `zlib-rs` with SIMD Adler-32
-/// (`WINMAC_DSTORAGE_ZLIB=1` or `zlib-rs`). Off by default (`miniz_oxide`).
+/// Whether DirectStorage zlib inflation uses `zlib-rs` with SIMD Adler-32.
+/// On by default; set `WINMAC_DSTORAGE_ZLIB=0` or `miniz` to fall back to `miniz_oxide`.
 pub(crate) fn use_zlib_rs_inflate() -> bool {
     static ZLIB_RS: OnceLock<bool> = OnceLock::new();
     *ZLIB_RS.get_or_init(|| {
-        let on = std::env::var("WINMAC_DSTORAGE_ZLIB").is_ok_and(|v| {
+        let off = std::env::var("WINMAC_DSTORAGE_ZLIB").is_ok_and(|v| {
             let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("zlib-rs") || v.eq_ignore_ascii_case("zlib_rs")
+            v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("miniz")
+                || v.eq_ignore_ascii_case("miniz_oxide")
         });
-        if on {
+        if off {
             tracing::info!(
-                "WINMAC_DSTORAGE_ZLIB=zlib-rs: DirectStorage zlib inflation uses zlib-rs with SIMD Adler-32"
+                "WINMAC_DSTORAGE_ZLIB=miniz: DirectStorage zlib inflation uses miniz_oxide fallback"
             );
         }
-        on
+        !off
     })
 }
 

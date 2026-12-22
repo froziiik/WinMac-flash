@@ -2,8 +2,8 @@
 //! preferred base `0x140000000`; the image's BLAKE3 hash is checked): whether the player is at the wheel of a car,
 //! boat or bike, whether the weapon wheel is up, and a direct 1:1 mouse camera.
 //!
-//! Ported (reduced) from LARP (github.com/larpcity/larp, `crates/larp-hle/src/vehicle.rs` and `mousehook.rs`,
-//! GPL-3.0-or-later), which ported them from Darner (GPL-3.0, TrustNo1).
+//! Ported (reduced) from earlier GPL-3.0-or-later projects (see NOTICE), which ported them from
+//! Darner (GPL-3.0, TrustNo1).
 //!
 //! On any other build nothing is read or hooked: the keys act as on foot and the mouse drives the right stick.
 //! It also sees whether the map is open and can keep a vehicle's camera from re-centring.
@@ -24,14 +24,14 @@ pub(crate) struct Title {
     pub playing: bool,
 }
 
-/// Turns the reads and the mouse look hook on, if the executable hash matches.
+/// Turns the reads and the mouse look hook on, if the image is the supported build's.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 #[cfg(windows)]
-pub unsafe fn install(blake3_hex: &str, base: usize) {
+pub unsafe fn install(base: usize) {
     // SAFETY: the caller's promise.
-    unsafe { image::install(blake3_hex, base) }
+    unsafe { image::install(base) }
 }
 
 #[cfg(windows)]
@@ -56,9 +56,6 @@ mod image {
 
     use super::Title;
 
-    /// The first 16 hex digits of the supported executable's BLAKE3 hash.
-    const CONTROLS_HASH_PREFIX: &str = "b99f876b74d4a77f";
-
     const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
     const USER_PAUSE: usize = 0x0abb_e2e0;
     const MENU_PAUSE: usize = 0x0abb_e2e1;
@@ -72,7 +69,7 @@ mod image {
     const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 
     /// The call that makes the main viewport from a camera frame (`rdx`), and its target; the frame's vertical
-    /// field of view in degrees. From LARP's `fov.rs`.
+    /// field of view in degrees.
     const VIEWPORT_CALL_SITE: usize = 0x04a2_4896;
     const VIEWPORT_FROM_FRAME: usize = 0x0087_4e80;
     const FRAME_FOV: usize = 0x50;
@@ -184,8 +181,13 @@ mod image {
 
     /// # Safety
     /// `base` is the mapped title image and no title thread runs yet.
-    pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
-        if !blake3_hex.to_ascii_lowercase().starts_with(CONTROLS_HASH_PREFIX) {
+    pub(super) unsafe fn install(base: usize) {
+        // The map update's first bytes say whether the addresses here are this image's.
+        let known = MAP_UPDATE_ENTRY + MAP_UPDATE_PROLOGUE.len() <= image_size(base)
+            // SAFETY: inside the mapped image, checked on the line above.
+            && unsafe { std::slice::from_raw_parts((base + MAP_UPDATE_ENTRY) as *const u8, MAP_UPDATE_PROLOGUE.len()) }
+                == MAP_UPDATE_PROLOGUE;
+        if !known {
             tracing::warn!("controls: unrecognized executable, skipping driving keys and direct mouse look");
             return;
         }

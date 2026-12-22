@@ -79,7 +79,25 @@ enum Job {
 pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     let started = Instant::now();
     let metal = std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
-    pipeline::use_pipeline_cache(winmac_core::Config::load()?.cache_subdir("pipelines")?);
+    let cfg = winmac_core::Config::load()?;
+    if metal {
+        pipeline::enable_prebuild_mode();
+        winmac_gpu::use_metal_cache(cfg.cache_subdir("metal")?);
+    }
+    pipeline::use_pipeline_cache(cfg.cache_subdir("pipelines")?);
+    eprintln!(
+        "{}",
+        if recent {
+            "Indexing recent shader pack pipelines..."
+        } else {
+            "Indexing shader pack pipelines..."
+        }
+    );
+    let paths: Vec<PathBuf> = paths
+        .iter()
+        .cloned()
+        .map(winmac_core::normalize_host_path)
+        .collect();
     // The files that hold shaders (or the pack itself).
     let files: Vec<(PathBuf, Vec<u8>)> = paths
         .iter()
@@ -89,6 +107,7 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
                 .filter_map(Result::ok)
         })
         .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
+        .filter(|e| crate::discovery::has_shader_or_pack(e.path()).unwrap_or(false))
         .filter_map(|e| Some((e.path().to_owned(), std::fs::read(e.path()).ok()?)))
         .filter(|(_, d)| d.starts_with(shaderpack::MAGIC) || !sources(d).is_empty())
         .collect();
@@ -268,13 +287,20 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         Ok(p) if keys_only.is_some() => {
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
         }
-        Ok(p) if !metal && pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
         Ok(p) => {
             let key = p.key();
             let early = pipeline::wanted_early(&key);
-            if !recent || (early && lock(&selected).insert(key)) {
-                lock(&todo).push((!early, job));
+            if recent && !early {
+                return;
             }
+            if recent && !lock(&selected).insert(key.clone()) {
+                return;
+            }
+            if pipeline::prebuilt(&key) {
+                listed.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            lock(&todo).push((!early, job));
         }
         Err(why) => {
             if keys_only.is_some() {
@@ -292,16 +318,23 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     if recent {
         let unmatched: usize = lock(&skipped).values().sum();
         println!(
-            "Recent pipelines: {} unique matches from {} pack records ({unmatched} unkeyed)",
-            todo.len(),
+            "Recent pipelines: {} unique matches from {} pack records ({unmatched} unkeyed, {listed} already cached)",
+            todo.len() + listed,
             jobs.len()
         );
         // Report build failures only for the selected subset below.
         lock(&skipped).clear();
         if todo.is_empty() {
-            println!("No matching history. Play once with this cache before preparing recent pipelines.");
+            if listed > 0 {
+                println!("Metal pipelines: all {listed} recent pipelines already cached");
+            } else {
+                println!("No matching history. Play once with this cache before preparing recent pipelines.");
+            }
             return Ok(());
         }
+    } else if metal && todo.is_empty() && listed > 0 {
+        println!("Metal pipelines: all {listed} pipelines already cached");
+        return Ok(());
     }
     todo.sort_by_key(|&(later, _)| later);
     let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
@@ -337,15 +370,32 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         });
     });
     if metal {
+        pipeline::save_pipeline_cache();
         let [hits, added, failed, saved] = pipeline::finish_metal_prebuild()
             .ok_or_else(|| anyhow::anyhow!("Metal prebuild did not create a device"))?;
-        let done = resolved.into_inner();
-        let total = if recent { todo.len() } else { jobs.len() };
-        println!("Metal pipelines: {done} of {} resolved, {} skipped, {hits} archive hits, {added} added, {failed} write failures, saved={saved}", total, total - done);
+        let shards_loaded = pipeline::metal_archive_shards_loaded();
+        let done = resolved.into_inner() + listed;
+        let total = if recent { todo.len() + listed } else { jobs.len() };
+        let skipped_n = total.saturating_sub(done);
+        if listed > 0 {
+            println!(
+                "Metal pipelines: {done} of {total} resolved ({listed} already cached), {skipped_n} skipped, {hits} archive hits, {added} added, {failed} write failures, saved={saved}"
+            );
+        } else {
+            println!(
+                "Metal pipelines: {done} of {total} resolved, {skipped_n} skipped, {hits} archive hits, {added} added, {failed} write failures, saved={saved}"
+            );
+        }
+        if let Some(summary) = pipeline::metal_archive_summary() {
+            println!("metal_archive    {summary}");
+        }
         for (why, n) in lock(&skipped).iter() {
             println!("  {n:>7}  skipped: {why}");
         }
-        anyhow::ensure!(saved == 1 && hits + added > 0, "no usable Metal archive persisted");
+        anyhow::ensure!(
+            metal_archive_usable(saved, hits, added, failed, listed, shards_loaded),
+            "no usable Metal archive persisted"
+        );
         return Ok(());
     }
     pipeline::save_pipeline_cache();
@@ -418,6 +468,25 @@ fn program_ids(bytes: &[u8]) -> Vec<(ProgramId, HwStage)> {
         .unwrap_or_default()
 }
 
+/// Whether the Metal pipeline archive is usable after a prebuild pass.
+///
+/// Succeeds when this pass persisted or hit an archive (`saved == 1` with at
+/// least one resolved or pre-listed pipeline), or when pre-cached pipelines
+/// already exist in loaded archive shards (`listed > 0 && shards_loaded > 0`)
+/// with zero archive write failures even if the few remaining uncached jobs
+/// produced no new shard writes.
+fn metal_archive_usable(
+    saved: u64,
+    hits: u64,
+    added: u64,
+    failed: u64,
+    listed: usize,
+    shards_loaded: u64,
+) -> bool {
+    (saved == 1 && (hits + added > 0 || listed > 0))
+        || (listed > 0 && shards_loaded > 0 && failed == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +507,22 @@ mod tests {
             assert_eq!(index.get(program, None, &[HwStage::Ps]), Some(pixel));
             assert_eq!(index.get(program, Some(9), &[HwStage::Cs]), None);
         }
+    }
+
+    #[test]
+    fn metal_archive_usability_accepts_loaded_warm_cache_without_new_writes() {
+        // Cold first build and incremental archive reuse.
+        assert!(metal_archive_usable(1, 0, 10, 0, 0, 0));
+        assert!(metal_archive_usable(1, 5, 0, 0, 0, 2));
+        // Warm cache already loaded with zero write failures, only failing XPC leftovers remained.
+        assert!(metal_archive_usable(0, 0, 0, 0, 28126, 175));
+        // Real write failures still fail.
+        assert!(!metal_archive_usable(0, 0, 0, 1, 28126, 175));
+        // Missing/unloaded archive shards still fail even if a stale prebuilt list exists.
+        assert!(!metal_archive_usable(0, 0, 0, 0, 28126, 0));
+        // Cold run with nothing resolved or cached still fails.
+        assert!(!metal_archive_usable(0, 0, 0, 0, 0, 0));
+        // Loaded shards alone without any resolved or listed pipelines still fails.
+        assert!(!metal_archive_usable(0, 0, 0, 0, 0, 175));
     }
 }

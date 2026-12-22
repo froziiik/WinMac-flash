@@ -49,6 +49,8 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -57,6 +59,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use winmac_game::subrender::{Act, By, Fill, Subrender, Table};
 
+#[cfg(target_arch = "x86_64")]
 #[path = "subrender_lpt.rs"]
 mod lpt;
 
@@ -179,7 +182,7 @@ thread_local! {
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-/// Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPTY }; SHARDS];
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
@@ -250,6 +253,7 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     view
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn winmac_shadow_view_r12();
     fn winmac_shadow_view_r15();
@@ -267,6 +271,7 @@ unsafe extern "C" {
 // the slot and the kind on the stack, returns the cell in rax and keeps
 // every other register and the flags; the two that clear keep the flags
 // themselves, the others stand before a `test` or a `cmp`.
+#[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
     "
     .globl winmac_track_cell
@@ -499,6 +504,7 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 /// arrays marked so become copies of the build's last one (which no thread
 /// has had for its own yet), their wait semaphores are made, and the
 /// setters start to run for them too.
+#[cfg(target_arch = "x86_64")]
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
@@ -736,7 +742,8 @@ fn asked(most: usize) -> Option<usize> {
 /// image's code. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
-pub fn recording_threads(blake3_hex: &str, base: usize) {
+#[cfg(target_arch = "x86_64")]
+pub fn recording_threads(base: usize) {
     let (s, origin) = match crate::tables::subrender(None) {
         Ok(found) => found,
         Err(e) => {
@@ -756,7 +763,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(winmac_loader::MAX_ADDED)).min(8)) else {
-        lpt::install_lpt_scheduler(blake3_hex, s, base, BUILT, run_phases as *const () as usize, &RUN_PHASES);
+        lpt::install_lpt_scheduler(s, base, BUILT, run_phases as *const () as usize, &RUN_PHASES);
         return;
     };
     let added = &s.added[..threads - BUILT];
@@ -793,12 +800,19 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => {
-            lpt::install_lpt_scheduler(blake3_hex, s, base, threads, run_phases as *const () as usize, &RUN_PHASES);
+            lpt::install_lpt_scheduler(s, base, threads, run_phases as *const () as usize, &RUN_PHASES);
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off ({origin})"
             );
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn recording_threads(_base: usize) {
+    if std::env::var("WINMAC_SUBRENDER_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n > BUILT) {
+        tracing::warn!("recording threads: extra workers require x86_64 thunks; keeping the title's {BUILT} on ARM64EC");
     }
 }
 
@@ -863,6 +877,7 @@ fn table_matches(s: &winmac_game::subrender::Subrender, base: usize) -> Result<(
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
+#[cfg(target_arch = "x86_64")]
 fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
     // SAFETY (every call below): the image matches the table
     // (`table_matches`), mapped at `base`; each patch compares the bytes it replaces,

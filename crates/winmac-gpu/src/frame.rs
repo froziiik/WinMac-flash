@@ -48,6 +48,69 @@ pub(crate) fn timing_tests() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A frame-rate limit the player chose (F10's `frame_rate`, `WINMAC_FRAME_RATE`): the layer writes it into the
+/// title's own frame-rate setting, from which the title makes both the interval it asks for and the least step
+/// of its game clock, so the world keeps its speed at any limit. The clock takes the limit at once, and for
+/// [`CAP_WINDOW`] frames after a change it ignores what the title asks (it reads its old value just before it
+/// takes the new one). After that, the title's 60 Hz request (a display commit) keeps the limit; any other
+/// request (a cutscene's own rate) is the title's.
+#[derive(Clone, Copy)]
+struct Cap {
+    interval: Duration,
+    /// The last frame of the window after a change.
+    until: u64,
+}
+
+/// Frames after a change of limit in which the title's requests are its old value.
+const CAP_WINDOW: u64 = 4;
+
+static CAP: Mutex<Option<Cap>> = Mutex::new(None);
+
+fn cap() -> std::sync::MutexGuard<'static, Option<Cap>> {
+    CAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The interval of a limit of `fps` frames a second (> 0), to the nearest microsecond.
+fn interval_of(fps: u32) -> Duration {
+    Duration::from_micros((1_000_000 + u64::from(fps) / 2) / u64::from(fps))
+}
+
+/// The interval the clock runs at when the title asks for `requested` at `frame`.
+fn capped_interval(cap: Option<Cap>, requested: Duration, frame: u64) -> Duration {
+    match cap {
+        Some(c) if frame <= c.until || requested == SIXTIETH => c.interval,
+        _ => requested,
+    }
+}
+
+/// Sets (or with `None` clears) the player's frame-rate limit, effective at once. Limits the title's
+/// own setting cannot hold (outside 10 to 240) are refused.
+pub fn set_cap(fps: Option<u32>) {
+    let fps = fps.filter(|f| (10..=240).contains(f));
+    let new = fps.map(|f| Cap { interval: interval_of(f), until: current() + CAP_WINDOW });
+    *cap() = new;
+    if let Some(c) = new {
+        let mut clock = clock();
+        if clock.is_some() {
+            restart(&mut clock, c.interval);
+        }
+        tracing::info!(fps = fps.unwrap_or(0), interval = ?c.interval, "frame interval: frame-rate limit");
+    } else {
+        tracing::info!("frame interval: no frame-rate limit (the title's own)");
+    }
+}
+
+/// The player's frame-rate limit, if one is set.
+pub fn cap_fps() -> Option<u32> {
+    cap().map(|c| (1_000_000 / c.interval.as_micros().max(1)) as u32)
+}
+
+/// Starts the clock at `interval` from now, after the last tick handed out.
+fn restart(clock: &mut Option<Clock>, interval: Duration) {
+    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    *clock = Some(Clock { start: Instant::now(), interval, first });
+}
+
 /// `WINMAC_FRAME_HZ=<n>` gives the frame clock
 /// `n` ticks a second whatever interval the title asks for, in every build
 /// (it was the diagnostics build's alone). Unset, the title's interval.
@@ -72,23 +135,15 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    let interval = test_interval(requested, std::env::var("WINMAC_FRAME_HZ").ok().as_deref());
+    let capped = capped_interval(*cap(), requested, current());
+    let interval = test_interval(capped, std::env::var("WINMAC_FRAME_HZ").ok().as_deref());
     if interval != requested {
         tracing::info!(?interval, ?requested, "frame interval override");
     } else {
         tracing::info!(?interval, "frame interval");
     }
     // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    restart(&mut clock(), interval);
     S_OK
 }
 
@@ -246,6 +301,21 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_rate_limit_holds_against_stale_and_60_hz_requests_only() {
+        let thirtieth = Duration::from_micros(33_333);
+        let cap = Some(Cap { interval: interval_of(45), until: 10 });
+        assert_eq!(interval_of(45), Duration::from_micros(22_222));
+        assert_eq!(interval_of(120), Duration::from_micros(8_333));
+        // In the window after a change, every request is the title's old value.
+        assert_eq!(capped_interval(cap, thirtieth, 10), interval_of(45));
+        // After it, a 60 Hz display commit keeps the limit; a cutscene's 30 is the title's.
+        assert_eq!(capped_interval(cap, SIXTIETH, 11), interval_of(45));
+        assert_eq!(capped_interval(cap, thirtieth, 11), thirtieth);
+        // No limit: the title's request.
+        assert_eq!(capped_interval(None, SIXTIETH, 0), SIXTIETH);
+    }
 
     #[test]
     fn a_test_frame_rate_changes_the_interval_only_when_valid() {

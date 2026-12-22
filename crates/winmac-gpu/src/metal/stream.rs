@@ -90,6 +90,10 @@ pub(crate) enum Kind {
     Resolve = 43,
     /// `ClearRenderTargetView` of a rectangle, drawn ([`Stream::clear_rect`]).
     ClearRect = 44,
+    /// `WINMAC_WIRE_OVERLAY`: darkens an upscaled output by a wire coverage target ([`Stream::wire_resolve`]).
+    WireResolve = 45,
+    /// `WINMAC_RAIN_LAYER`: puts the layer of the raindrops over an upscaled output ([`Stream::rain_resolve`]).
+    RainResolve = 48,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -99,6 +103,12 @@ pub(crate) enum RtPass {
     Indices = 0,
     /// Vertex format 16 as packed float3: 12 bytes a vertex.
     Positions = 1,
+    /// Plain 16-bit indices (format 57) clamped to `most`: 12 bytes a pair of triangles.
+    PlainIndices16 = 2,
+    /// Plain 32-bit indices (format 42) clamped to `most`: 12 bytes a triangle.
+    PlainIndices32 = 3,
+    /// Plain Float3 vertices (format 6) sanitized to qNaN when non-finite or out of range: 12 bytes a vertex.
+    Float3Positions = 4,
 }
 
 /// One geometry of a bottom level as the library reads it ([`Stream::build_bottom`]): vertex
@@ -118,6 +128,7 @@ pub(crate) const RT_REFIT: u64 = 0x100;
 pub(crate) const RT_GEOMETRY: usize = 13;
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
+#[derive(Clone, Copy)]
 pub(crate) enum Indirect<'a> {
     Draw { primitive: u64 },
     Indexed { primitive: u64, wide: bool, index: (Handle, u64) },
@@ -145,6 +156,45 @@ impl Attachment {
     fn actions(&self) -> u64 {
         u64::from(self.load) | u64::from(self.store) << 8
     }
+}
+
+/// [`Stream::rain_resolve`]: `dst` (an upscaler's output, float or RGB9E5 packed in R32Uint, of `size`) times the alpha
+/// of `layer` (what lets the picture through) plus its colour. An output pixel is at `(p + 0.5) * scale + jitter` in it.
+pub(crate) struct RainResolve {
+    pub(crate) layer: Handle,
+    pub(crate) dst: Handle,
+    pub(crate) size: [u32; 2],
+    /// The upscaler's jitter (pixels of the layer).
+    pub(crate) jitter: [f32; 2],
+    /// The layer's size over the output's.
+    pub(crate) scale: [f32; 2],
+    /// The near plane and where the layer grows faint, in metres (0: nowhere), by the scene depth.
+    pub(crate) near: f32,
+    pub(crate) edge: f32,
+    pub(crate) depth_resource_id: u64,
+    /// How much of what the layer makes brighter, and of what it makes darker, counts (1: all).
+    pub(crate) look: [f32; 2],
+}
+
+/// [`Stream::wire_resolve`]: what darkens `dst` (an upscaler's output, float or RGB9E5 packed in R32Uint, of
+/// `size`) toward `color` (linear) by the `R16Float` `coverage` times `gain`, where the wire at `wire_depth`
+/// (`R32Float`; 1 - depth unless `reversed`) is not behind the scene depth, `bias` allowed.
+pub(crate) struct WireResolve {
+    pub(crate) coverage: Handle,
+    pub(crate) wire_depth: Handle,
+    pub(crate) dst: Handle,
+    pub(crate) size: [u32; 2],
+    pub(crate) gain: f32,
+    pub(crate) bias: f32,
+    pub(crate) color: [f32; 3],
+    pub(crate) reversed: bool,
+    /// Where an output pixel is in the coverage, in output pixels from itself.
+    pub(crate) shift: [f32; 2],
+    /// Where it is in the scene depth, likewise.
+    pub(crate) look: [f32; 2],
+    /// Scene depth texels per output pixel.
+    pub(crate) scale: [f32; 2],
+    pub(crate) depth_resource_id: u64,
 }
 
 /// A Metal shader stage of a render pipeline.
@@ -235,6 +285,17 @@ pub(crate) struct Stream {
     last_kept: usize,
     /// Whether the most recently pushed command was a barrier (deduplicates consecutive barriers).
     last_barrier: bool,
+    /// The word index of the last command when it is a held barrier ([`Stream::barrier_held`]).
+    held: Option<usize>,
+    /// Title memory (`[start, end)`) the dispatches recorded since the last point of order may read, and may
+    /// write ([`Stream::run_touch`]). A point of order: a barrier between dispatches that stays in the
+    /// stream, a render pass's start or end.
+    run_reads: Vec<(u64, u64)>,
+    run_writes: Vec<(u64, u64)>,
+    /// Whether everything recorded since then is in them. Not so at a stream's start (streams are
+    /// joined at submission with no order between them), after any other command, after a dispatch whose reach
+    /// is not known, with more ranges than are kept.
+    run_known: bool,
 }
 
 impl Stream {
@@ -242,7 +303,25 @@ impl Stream {
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
-        self.last_barrier = matches!(kind, Kind::Barrier);
+        self.last_barrier = matches!(kind, Kind::Barrier) && operands.is_empty();
+        // A held barrier with something recorded after it stays where it is.
+        if let Some(at) = self.held.take()
+            && self.words[at + 1] & 1 != 0
+            && self.words[at + 1] & 16 != 0
+        {
+            self.run_clear();
+        }
+        match kind {
+            Kind::Dispatch => {}
+            Kind::Pass | Kind::EndPass => self.run_clear(),
+            Kind::Barrier => {
+                // One between dispatches (unscoped, or scoped from dispatches to dispatches).
+                if operands.first().is_none_or(|f| f & 1 != 0 && f & 16 != 0) {
+                    self.run_clear();
+                }
+            }
+            _ => self.run_known = false,
+        }
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
         self.words.push(kind as u64 | len << 16);
@@ -426,10 +505,126 @@ impl Stream {
         );
     }
 
+    #[track_caller]
     pub(crate) fn barrier(&mut self) {
         if !self.last_barrier {
+            barrier_census(std::panic::Location::caller(), None);
             self.push(Kind::Barrier, &[]);
         }
+    }
+
+    /// Stage- and visibility-scoped barrier (2-word `K_BARRIER`):
+    /// bits 0..3 = before stages (1=dispatch, 2=blit, 4=accel, 8=render),
+    /// bits 4..7 = after stages, bit 8 = device cache visibility (1=Device, 0=None).
+    #[track_caller]
+    pub(crate) fn barrier_scoped(&mut self, flags: u64) {
+        if !self.last_barrier {
+            barrier_census(std::panic::Location::caller(), Some(flags));
+            self.push(Kind::Barrier, &[flags]);
+        }
+    }
+
+    /// A scoped barrier ([`Stream::barrier_scoped`]) that is held while it is the last command: one the
+    /// recorder may take out again ([`Stream::take_held_barrier`]) for a command that does not need it to go
+    /// first, and put back after that command. Any other command recorded after it leaves it where it is.
+    pub(crate) fn barrier_held(&mut self, flags: u64) {
+        if let Some(at) = self.held {
+            // The one held also covers these stages and this visibility.
+            self.words[at + 1] |= flags;
+            return;
+        }
+        // Recorded as [`Stream::push`] does, without ending the run: it may be taken out again.
+        let at = self.words.len();
+        self.last_barrier = false;
+        self.last_op = at + 1;
+        self.words.push(Kind::Barrier as u64 | 2 << 16);
+        self.words.push(flags);
+        self.commands += 1;
+        self.held = Some(at);
+    }
+
+    fn run_clear(&mut self) {
+        self.run_reads.clear();
+        self.run_writes.clear();
+        self.run_known = true;
+    }
+
+    /// The dispatch just recorded may read `reads` and write `writes` of title memory.
+    pub(crate) fn run_touch(&mut self, reads: &[(u64, u64)], writes: &[(u64, u64)]) {
+        for (kept, new) in [(&mut self.run_reads, reads), (&mut self.run_writes, writes)] {
+            for r in new {
+                if !kept.contains(r) {
+                    kept.push(*r);
+                }
+            }
+        }
+        if self.run_reads.len() + self.run_writes.len() > 1024 {
+            self.run_known = false;
+        }
+    }
+
+    /// The dispatch just recorded may touch memory that cannot be told.
+    pub(crate) fn run_poison(&mut self) {
+        self.run_known = false;
+    }
+
+    /// Whether a dispatch that may read `reads` and write `writes` has to come after something recorded since
+    /// the last point of order: it writes what one of them may read or write, or reads what one may write, or
+    /// what they touched is not all known.
+    pub(crate) fn run_conflicts(&self, reads: &[(u64, u64)], writes: &[(u64, u64)]) -> bool {
+        let hit = |these: &[(u64, u64)], those: &[(u64, u64)]| these.iter().any(|&(s, e)| those.iter().any(|&(a, b)| s < b && a < e));
+        !self.run_known || hit(writes, &self.run_reads) || hit(writes, &self.run_writes) || hit(reads, &self.run_writes)
+    }
+
+    /// A diagnostic of [`Stream::run_conflicts`]: 0 not all known, 1 with a range of `span` bytes (a root
+    /// view), 2 a write of what was written, 3 a read of what was written, 4 a write of what was read; 5 none.
+    pub(crate) fn run_conflict_why(&self, reads: &[(u64, u64)], writes: &[(u64, u64)], span: u64) -> usize {
+        if !self.run_known {
+            return 0;
+        }
+        let hit = |these: &[(u64, u64)], those: &[(u64, u64)]| -> Option<bool> {
+            let mut found = None;
+            for &(s, e) in these {
+                for &(a, b) in those {
+                    if s < b && a < e {
+                        let root = e - s == span || b - a == span;
+                        if !root {
+                            return Some(false);
+                        }
+                        found = Some(true);
+                    }
+                }
+            }
+            found
+        };
+        let (ww, rw, wr) = (hit(writes, &self.run_writes), hit(reads, &self.run_writes), hit(writes, &self.run_reads));
+        if ww == Some(false) {
+            2
+        } else if rw == Some(false) {
+            3
+        } else if wr == Some(false) {
+            4
+        } else if ww.is_some() || rw.is_some() || wr.is_some() {
+            1
+        } else {
+            5
+        }
+    }
+
+    /// Whether the last command is a held barrier.
+    pub(crate) fn holds_barrier(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Takes the held barrier out of the stream: its scope, to give [`Stream::barrier_held`] after the command
+    /// that goes ahead of it. `None`: the last command is no held barrier.
+    pub(crate) fn take_held_barrier(&mut self) -> Option<u64> {
+        let at = self.held.take()?;
+        debug_assert_eq!(at + 2, self.words.len());
+        let flags = self.words[at + 1];
+        self.words.truncate(at);
+        self.commands -= 1;
+        Some(flags)
     }
 
     pub(crate) fn copy(&mut self, from: (Handle, u64), to: (Handle, u64), bytes: u64) {
@@ -562,6 +757,12 @@ impl Stream {
         self.push(Kind::EndPass, &[]);
     }
 
+    /// Ends a pass whose programs may have written title memory (buffers, unordered access views): what they wrote
+    /// is made visible at its other GPU addresses for the compute work behind it.
+    pub(crate) fn end_pass_written(&mut self) {
+        self.push(Kind::EndPass, &[1]);
+    }
+
     pub(crate) fn render_pipeline(&mut self, pipeline: Handle, depth_stencil: Handle) {
         self.push(Kind::RenderPipeline, &[pipeline, depth_stencil]);
     }
@@ -631,6 +832,60 @@ impl Stream {
                 pair(values[2], values[3]),
             ],
         );
+    }
+
+    /// `WINMAC_WIRE_OVERLAY`: darkens an upscaler's output by a wire coverage target ([`WireResolve`]).
+    /// Outside a render pass.
+    pub(crate) fn wire_resolve(&mut self, r: &WireResolve) {
+        self.push(
+            Kind::WireResolve,
+            &[
+                r.coverage,
+                r.wire_depth,
+                r.dst,
+                u64::from(r.size[0]) | u64::from(r.size[1]) << 32,
+                pair(r.gain, r.bias),
+                pair(r.color[0], r.color[1]),
+                u64::from(r.color[2].to_bits()) | u64::from(r.reversed) << 32,
+                pair(r.shift[0], r.shift[1]),
+                pair(r.scale[0], r.scale[1]),
+                r.depth_resource_id,
+                pair(r.look[0], r.look[1]),
+            ],
+        );
+    }
+
+    /// `WINMAC_RAIN_LAYER`: puts the layer of the raindrops over an upscaler's output ([`RainResolve`]). Outside a render pass.
+    pub(crate) fn rain_resolve(&mut self, r: &RainResolve) {
+        let size = u64::from(r.size[0]) | u64::from(r.size[1]) << 32;
+        self.push(Kind::RainResolve, &[r.layer, r.dst, size, pair(r.jitter[0], r.jitter[1]), pair(r.scale[0], r.scale[1]), pair(r.near, r.edge), r.depth_resource_id, pair(r.look[0], r.look[1])]);
+    }
+
+    /// `other`'s commands after this stream's, with its argument bytes and title-address fixups.
+    pub(crate) fn append(&mut self, other: &Stream) {
+        if other.commands == 0 {
+            return;
+        }
+        let (w, u) = (self.words.len(), self.bytes.len());
+        self.words.extend_from_slice(&other.words);
+        self.bytes.extend_from_slice(&other.bytes);
+        self.patches.extend(other.patches.iter().map(|&(word, at)| (word + w, at + u)));
+        self.fixups.extend(other.fixups.iter().map(|f| Fixup {
+            fix: match f.fix {
+                Fix::Place { handle, offset } => Fix::Place { handle: handle + w, offset: offset + w },
+                Fix::Gpu { word } => Fix::Gpu { word: word + w },
+                Fix::Bytes { unit, byte } => Fix::Bytes { unit: unit + u, byte },
+                Fix::PairIndex { unit, byte, first, uav } => Fix::PairIndex { unit: unit + u, byte, first, uav },
+                Fix::WrapOffset { unit, byte } => Fix::WrapOffset { unit: unit + u, byte },
+            },
+            ..*f
+        }));
+        self.commands += other.commands;
+        self.last_op = other.last_op + w;
+        self.last_kept = other.last_kept + u;
+        self.last_barrier = other.last_barrier;
+        self.held = None;
+        self.run_known = false;
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
@@ -1102,5 +1357,37 @@ mod tests {
         assert_eq!(w[49], 32 | 10 << 16);
         assert_eq!(&w[50..59], &[1, 7, 48, 60, 256, 100, 8, 0, 77]);
         assert_eq!(s.fixups[1].fix, Fix::Place { handle: 51, offset: 52 }, "the pass's source");
+    }
+}
+
+/// `WINMAC_BARRIER_CENSUS=1` (a diagnostic): which places of the layer put barriers into the stream, counted by
+/// source line (and scope word, for a scoped one) and logged every 20,000 barriers.
+fn barrier_census(at: &'static std::panic::Location<'static>, scope: Option<u64>) {
+    use std::sync::{Mutex, OnceLock};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("WINMAC_BARRIER_CENSUS")) {
+        return;
+    }
+    static SEEN: Mutex<(u64, Vec<((&'static str, u32, u64), u64)>)> = Mutex::new((0, Vec::new()));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (at.file(), at.line(), scope.unwrap_or(u64::MAX));
+    match seen.1.iter_mut().find(|e| e.0 == key) {
+        Some(e) => e.1 += 1,
+        None => seen.1.push((key, 1)),
+    }
+    seen.0 += 1;
+    if seen.0 % 20_000 == 0 {
+        seen.1.sort_by(|a, b| b.1.cmp(&a.1));
+        let text: Vec<String> = seen
+            .1
+            .iter()
+            .take(16)
+            .map(|((file, line, scope), n)| {
+                let file = file.rsplit('/').next().unwrap_or(file);
+                if *scope == u64::MAX { format!("{file}:{line} {n}") } else { format!("{file}:{line} scope {scope:#x} {n}") }
+            })
+            .collect();
+        tracing::info!(frame = crate::frame::current(), "barrier census: {}", text.join("; "));
+        seen.1.clear();
     }
 }

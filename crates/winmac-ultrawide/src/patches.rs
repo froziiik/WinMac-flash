@@ -1,4 +1,4 @@
-//! The v1.0.2.1 ultrawide and arbitrary-resolution patches. Each group is one function returning
+//! The ultrawide and arbitrary-resolution patches for the supported build. Each group is one function returning
 //! (rva, expected bytes, new bytes) edits; `patch_list` collects the groups the options ask for and
 //! checks every expected byte first (a different title build, or an already-patched image, changes
 //! nothing). To add a fix: write a group function, call it from `patch_list` under its option, add
@@ -504,7 +504,13 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
 const UI_SIZE: usize = 0x92D7924;
 const HUD_UPDATE: usize = 0x590C90; // per-wrapper update (rcx = wrapper): viewport re-apply, Advance, display
 const HUD_HASHES: [u32; 2] = [0x944FA9D9, 0x3D88F3F5]; // joaat("hud"), joaat("minimap") at [[wrapper+0xb0]]
-pub const HUD_MEM: usize = 0x2000;
+pub const HUD_MEM: usize = 0x8000;
+/// Where the HUD stub page's code starts, a 16 KiB host page past its data. The stubs write a thread id into the
+/// data on every hud/minimap update. With both on one page that is code changing its own page: Rosetta 2 retranslates
+/// the page on each write and, with several threads in the stubs, stops the process ("assertion failed
+/// [found_x86_offset]: no instruction entry found for jit breakpoint", the picture stands still). Seen on Apple
+/// family 10 (M5 Pro) at 1728x1080 within minutes of play.
+const HUD_CODE: usize = 0x4000;
 /// Bytes for the moved page array of the page pool (its qword per 64 KB page; 0x20000 pages = 8 GB).
 pub const PAGES_MEM: usize = 0x100000;
 // Every instruction that loads UI_SIZE (+0 or +4) through a rip-relative operand, with its bytes.
@@ -564,14 +570,14 @@ impl Asm {
 
 /// The HUD stub page at RVA `at`: (its bytes, the jumps into it). Page layout: 8 thread ids (threads inside a
 /// hud/minimap update), the scaled UI size (+0x20), the switch byte (+0x28, 0 unless changed live with
-/// notes/tools/vp.py), then code. Switch 0: every read of the UI size returns the scaled size; the game then sizes
+/// notes/tools/vp.py); the code is at +HUD_CODE, on a page of its own. Switch 0: every read of the UI size returns the scaled size; the game then sizes
 /// every movie's render target and viewport for it and draws it back over the screen. 1: everything native.
 /// 2: like 0, but only threads inside a hud/minimap update.
 fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     let (tids, gs, off) = (at, at + 0x20, at + 0x28);
     let r = |v: f64| v.round() as u32;
     let mut a = Asm { at, c: vec![0; 0x20], labels: vec![], fix: vec![] };
-    a.d(r(w as f64 * k)).d(r(h as f64 * k)).c.resize(0x80, 0);
+    a.d(r(w as f64 * k)).d(r(h as f64 * k)).c.resize(HUD_CODE, 0);
     // chk: ZF = the current thread is in a hud/minimap update. Keeps every register but the flags.
     a.l("chk").b("50").b("658b042548000000"); // push rax; mov eax, gs:[0x48] (thread id)
     for i in 0..8 { a.b("3b05").to(tids + 4 * i).j("0f84", "chk_y"); }
@@ -922,8 +928,8 @@ fn offsets(v: &[usize]) -> String {
 }
 
 // ---- game version ----
-/// Game builds the offsets here are for: (PE TimeDateStamp, SizeOfImage) of the mapped game image, version.
-const BUILDS: [(u32, u32, &str); 1] = [(0x6AF783D4, 0xB06D000, "1.0.2.1")];
+/// Game builds the offsets here are for: (PE TimeDateStamp, SizeOfImage) of the mapped game image.
+const BUILDS: [(u32, u32); 1] = [(0x6AF783D4, 0xB06D000)];
 /// The title image is far larger than helper executables.
 const GAME_MIN_SIZE: u32 = 0x4000000;
 
@@ -937,7 +943,7 @@ fn image_id(read: Read) -> Option<(u32, u32)> {
 
 /// True if the mapped PE image is a game executable rather than a large host/driver DLL (e.g. nvgpucomp64.dll).
 fn is_game_image(id: (u32, u32), read: Read) -> bool {
-    if BUILDS.iter().any(|b| (b.0, b.1) == id) {
+    if BUILDS.contains(&id) {
         return true;
     }
     let Some(pe) = read(0x3c, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return false };
@@ -977,16 +983,15 @@ fn identity_version(t: &str) -> Option<String> {
 
 /// Logs the game version; false = leave the game alone (not a supported build and ignore_gamever off).
 fn version_ok(o: &Options, id: (u32, u32)) -> bool {
-    if let Some(b) = BUILDS.iter().find(|b| (b.0, b.1) == id) {
-        eprintln!("uw: game version {}", b.2);
+    if BUILDS.contains(&id) {
+        eprintln!("uw: supported game build");
         return true;
     }
-    let supported = BUILDS.iter().map(|b| b.2).collect::<Vec<_>>().join(", ");
     let v = format!("{} (build {:08x}-{:x})", config_version().as_deref().unwrap_or("unknown"), id.0, id.1);
     if o.ignore_gamever {
-        eprintln!("uw: game version {v} is not supported (supported: {supported}); ignore_gamever = true, patching anyway");
+        eprintln!("uw: game version {v} is not the supported build; ignore_gamever = true, patching anyway");
     } else {
-        eprintln!("uw: invalid game version {v}, supported versions are {supported}; no ultrawide patches (ignore_gamever = true patches anyway)");
+        eprintln!("uw: game version {v} is not the supported build; no ultrawide patches (ignore_gamever = true patches anyway)");
     }
     o.ignore_gamever
 }
@@ -1117,8 +1122,8 @@ mod tests {
         img[0xd0..0xd4].copy_from_slice(&0xB06D000u32.to_le_bytes());
         let read = |rva: usize, n: usize| img.get(rva..rva + n).map(|b| b.to_vec());
         assert_eq!(super::image_id(&read), Some((super::BUILDS[0].0, super::BUILDS[0].1)));
-        let cfg = r#"<Game><Identity Name="x" Publisher="CN=y" Version="1.0.2.1" /><ExecutableList Version="9"/>"#;
-        assert_eq!(super::identity_version(cfg).as_deref(), Some("1.0.2.1"));
+        let cfg = r#"<Game><Identity Name="x" Publisher="CN=y" Version="1.2.3.4" /><ExecutableList Version="9"/>"#;
+        assert_eq!(super::identity_version(cfg).as_deref(), Some("1.2.3.4"));
         assert_eq!(super::offsets(&(1..=10).collect::<Vec<_>>()), "0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8 and 2 more");
     }
 
@@ -1426,4 +1431,14 @@ mod pool_tests {
         // The resolution and aspect patches are still made.
         assert!(hosted.iter().any(|p| p.0 == 0x224352b) && hosted.iter().any(|p| p.0 == super::FALLBACK));
     }
+    #[test]
+    fn the_hud_stubs_code_is_a_host_page_past_the_slots_it_writes() {
+        // Code that writes its own page stops Rosetta 2 (see HUD_CODE).
+        let (bytes, _) = super::hud_stubs(1728, 1080, 1.25, 0x1000_0000);
+        assert_eq!(super::HUD_CODE % 0x4000, 0);
+        assert!(bytes[0x28..super::HUD_CODE].iter().all(|&b| b == 0));
+        assert_eq!(bytes[super::HUD_CODE..super::HUD_CODE + 9], super::hex("50658b042548000000")[..]);
+        assert!(bytes.len() <= super::HUD_MEM);
+    }
+
 }

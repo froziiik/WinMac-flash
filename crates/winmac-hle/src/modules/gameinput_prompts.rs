@@ -176,10 +176,14 @@ mod tests {
         let pc_keys = |control, mouse| {
             super::super::prompt_keys(&bindings, false, mouse).into_iter().find(|p| p.0 == control).unwrap().1
         };
-        assert_eq!(pc_keys(Y, false), [b'F', b'E']);
-        assert_eq!(pc_keys(RightStick, false)[0], b'N');
-        assert_eq!(pc_keys(LeftTrigger, false), [b'Z']);
-        assert_eq!(pc_keys(LeftTrigger, true), [2, b'Z']);
+        assert_eq!(pc_keys(Y, false), [b'F']);
+        assert_eq!(pc_keys(Right, false), [0x27, b'E']);
+        assert_eq!(pc_keys(RightStick, false)[0], b'C');
+        assert_eq!(pc_keys(RightStick, true)[..2], [b'C', 4]);
+        assert!(pc_keys(LeftTrigger, false).is_empty());
+        assert_eq!(pc_keys(LeftTrigger, true), [2]);
+        // B (melee / climb) comes before the left button, which presses X only unarmed.
+        assert_eq!(pc_keys(X, true), [b'B', 1]);
         assert!(pc_keys(RightTrigger, false).is_empty());
         assert_eq!(pc_keys(RightTrigger, true), [1]);
         for (control, key) in [

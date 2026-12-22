@@ -1,4 +1,4 @@
-//! Ported from LARP (github.com/larpcity/larp, GPL-3.0-or-later).
+//! Ported from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! Hands the redrawn icon movie to the title.
 //!
@@ -231,6 +231,8 @@ pub enum Refused {
     NotATitlePointer,
     #[error("the hook is already placed")]
     AlreadyPlaced,
+    #[error("the image is not the build the offsets are for")]
+    OtherBuild,
     #[error(transparent)]
     Slot(#[from] SlotError),
 }
@@ -252,6 +254,14 @@ pub unsafe fn install(
     pick: Pick,
 ) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
+    // The lookup's first bytes say whether the offsets are this image's, before anything is written.
+    let entry = offsets.class_lookup_entry;
+    let lookup_at = image.code_address(offsets.class_lookup.0)?;
+    image.code_address(offsets.class_lookup.0 + entry.len() as u32 - 1)?;
+    // SAFETY: both ends of the range lie in the image's code sections.
+    if unsafe { std::slice::from_raw_parts(lookup_at as *const u8, entry.len()) } != entry {
+        return Err(Refused::OtherBuild);
+    }
     let slot = offsets.movie_address_builder.0;
     // SAFETY: no title thread runs, per the caller.
     let build_address = unsafe { image.read_pointer(slot) }?;

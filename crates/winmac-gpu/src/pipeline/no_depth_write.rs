@@ -17,7 +17,12 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::{
+    D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_WRITE_MASK, D3D12_DEPTH_WRITE_MASK_ZERO,
+};
+#[cfg(target_os = "macos")]
+use super::d3d12_types::{
     D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_WRITE_MASK, D3D12_DEPTH_WRITE_MASK_ZERO,
 };
 
@@ -156,7 +161,14 @@ pub(crate) fn zero_write_mask(kind: i32, data: &mut [u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        D3D12_DEPTH_STENCILOP_DESC, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_STENCIL_OP_KEEP,
+        D3D12_STENCIL_OP_REPLACE,
+    };
+    #[cfg(target_os = "macos")]
+    use super::super::d3d12_types::{
         D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_GREATER_EQUAL,
         D3D12_DEPTH_STENCILOP_DESC, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_STENCIL_OP_KEEP,
         D3D12_STENCIL_OP_REPLACE,

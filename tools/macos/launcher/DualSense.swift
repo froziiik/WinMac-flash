@@ -135,7 +135,7 @@ struct PadPanel: View {
 
     private var advanced: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Experimental · Series 1.0.2.1").font(.headline).foregroundStyle(mint)
+            Text("Experimental · supported Series build").font(.headline).foregroundStyle(mint)
             Text("Driving, game effects, map gestures, USB audio and prompt replacement need a supported build. Default follows the launch environment.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ForEach(PadOptions.advanced, id: \.title) { section in

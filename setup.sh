@@ -10,6 +10,7 @@
 set -eu
 ROOT="${0:A:h}"
 cd "$ROOT"
+[[ -f $ROOT/tools/macos/host-banner.sh ]] && sh "$ROOT/tools/macos/host-banner.sh" "$ROOT" >&2 || true
 say() { print -P "%F{cyan}==>%f $*"; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
 
@@ -138,18 +139,24 @@ version_out=$(tools/macos/winmac.sh --version) || {
   [[ -n "$version_out" ]] && print -r -- "$version_out" >&2
   die "WinMac failed to build or start under Wine. Run tools/macos/winmac.sh --version to see why"
 }
+# Native ARM64 CLI for zero-Wine offline shader warming and pipeline prebuilding.
+cargo build --quiet --release -p winmac || echo "Native ARM64 prebuilder build failed; offline prebuild will fall back to Wine." >&2
 
 # 8. The native Metal bridge includes the controller implementation.
 # Track both halves of the bridge and exclude the separate test fixtures.
 bridge_needs_build() {
   local dll=$1/x86_64-windows/winmac_metal.dll
   local so=$1/x86_64-unix/winmac_metal.so
+  local arm64=$1/arm64-unix/winmac_metal.dylib
+  local dir=$1
   shift
   local input
   [[ -s $dll && -s $so ]] || return 0
+  [[ $dir != target/metal || -s $arm64 ]] || return 0
   for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense*.m \
-               tools/metal/bridge/*.h tools/metal/fg-projection/projected.h tools/metal/frame-replay/*capture.h "$@"; do
-    [[ $input -nt $so || $input -nt $dll ]] && return 0
+               tools/metal/bridge/*.h tools/metal/bridge/msc-worker.c \
+               tools/metal/fg-projection/projected.h tools/metal/frame-replay/*capture.h "$@"; do
+    [[ $input -nt $so || $input -nt $dll || ( $dir == target/metal && $input -nt $arm64 ) ]] && return 0
   done
   return 1
 }

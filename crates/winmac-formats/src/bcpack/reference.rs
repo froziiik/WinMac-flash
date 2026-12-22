@@ -320,7 +320,7 @@ impl Tables {
     }
 }
 
-/// `LARP_BCPACK_OLD_BC7=1`: read the BC7 dictionary's indices as before the
+/// The old reading: read the BC7 dictionary's indices as before the
 /// fix (skip the word after the widths, 31 indices), for an A/B. Off by
 /// default: that reading differs from the console's decoder.
 pub fn old_bc7_reading() -> bool {

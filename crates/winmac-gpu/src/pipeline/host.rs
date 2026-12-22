@@ -6,15 +6,25 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::ffi::{CStr, CString};
+#[cfg(windows)]
 use std::sync::Arc;
 
+#[cfg(windows)]
 use winmac_shader::emit::root::{ParamKind, RootLayout, Visibility};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::*;
+#[cfg(windows)]
 use windows::core::{Interface, PCSTR};
+#[cfg(target_os = "macos")]
+use super::d3d12_types::*;
 
+#[cfg(windows)]
 use super::{Shader, Translated};
+#[cfg(windows)]
 use crate::host::host;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
@@ -123,6 +133,7 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// first stage (vertex or mesh), the pixel stage and, when the pipeline has a
 /// geometry shader `gs`, its stage: by their ids. With `gs` the vertex stage is
 /// converted for geometry emulation (as an object function).
+#[cfg(windows)]
 fn native_stages(
     stages: &[(&std::sync::Arc<super::Shader>, D3D12_SHADER_VISIBILITY)],
     params: &[D3D12_ROOT_PARAMETER1],
@@ -298,6 +309,7 @@ impl GraphicsState {
         )
     }
 
+    #[cfg(windows)]
     fn depth_with_bounds(&self, host: &crate::host::Host) -> Option<D3D12_DEPTH_STENCIL_DESC1> {
         if !self.depth_bounds {
             return None;
@@ -382,6 +394,7 @@ pub(super) const RECTANGLES: i32 = 19;
 pub(super) const QUADS: i32 = 32;
 
 /// One stage of a host pipeline and where its bindings go.
+#[cfg(windows)]
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
@@ -398,6 +411,7 @@ pub(crate) struct Stage {
     pub(crate) view_addresses: Option<u32>,
 }
 
+#[cfg(windows)]
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         self.shader
@@ -406,6 +420,7 @@ impl Stage {
     }
 }
 
+#[cfg(windows)]
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -448,6 +463,7 @@ pub(crate) struct HostPipeline {
 /// mesh pipeline over the output mark, the one made for the pair
 /// (`super::translate_linked`, with `WINMAC_MERGE_MESH_ROWS` as this run
 /// has it); and whether it is one made for the pipeline alone.
+#[cfg(windows)]
 pub(crate) fn retranslated(stages: &[(&'static str, &[u8])]) -> Vec<(Result<Vec<u8>, String>, bool)> {
     let shaders: Vec<Arc<Shader>> = stages
         .iter()
@@ -480,6 +496,7 @@ pub(crate) fn retranslated(stages: &[(&'static str, &[u8])]) -> Vec<(Result<Vec<
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
+#[cfg(windows)]
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -490,6 +507,7 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+#[cfg(windows)]
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
@@ -949,6 +967,7 @@ impl HostPipeline {
 
 /// The host's topology type: the console's rectangle and quad types draw
 /// as triangles on the host (see `draw`).
+#[cfg(windows)]
 fn host_topology(g: &GraphicsState) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
     match g.topology.0 {
         RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -957,11 +976,13 @@ fn host_topology(g: &GraphicsState) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
 }
 
 /// A stream subobject: its type, then its description, pointer-aligned.
+#[cfg(windows)]
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
 /// What a vertex pipeline's stream has in place of the mesh shader (the
 /// geometry shader is the rectangle lists' one, or empty).
+#[cfg(windows)]
 #[repr(C)]
 struct VertexStream {
     vs: Sub<D3D12_SHADER_BYTECODE>,
@@ -971,6 +992,7 @@ struct VertexStream {
 }
 
 /// The stream form used by mesh pipelines and vertex pipelines with depth bounds.
+#[cfg(windows)]
 fn stream_pipeline<S, D>(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1026,6 +1048,7 @@ fn stream_pipeline<S, D>(
 }
 
 /// The bytes of shader code (none for an absent stage).
+#[cfg(windows)]
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();
@@ -1036,6 +1059,7 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
 }
 
 /// A [`RootLayout`]'s D3D12 parameters and static samplers.
+#[cfg(windows)]
 fn d3d12_root(layout: &RootLayout) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<D3D12_STATIC_SAMPLER_DESC>) {
     let params = layout
         .params
@@ -1095,6 +1119,7 @@ fn d3d12_root(layout: &RootLayout) -> (Vec<D3D12_ROOT_PARAMETER1>, Vec<D3D12_STA
     (params, samplers)
 }
 
+#[cfg(windows)]
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1146,6 +1171,7 @@ fn root_signature(
 /// (measured on D3DMetal): per vertex, clip/cull distances, position, then
 /// remaining outputs in signature order, aligned to own size; same for
 /// primitives; multiplied by declared max counts.
+#[cfg(windows)]
 pub(crate) fn metal_mesh_bytes(dxil: &[u8]) -> Option<u32> {
     let u32_at = |b: &[u8], at: usize| {
         b.get(at..at + 4)
@@ -1315,5 +1341,50 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    /// Ensures `GraphicsState::describe()` (and therefore `early-pipelines.txt`
+    /// and `prebuilt-metal-pipelines.txt` keys) matches byte-for-byte between
+    /// `windows` (`windows 0.62.2`) and native macOS (`d3d12_types`).
+    #[test]
+    fn graphics_state_describe_matches_windows_golden() {
+        let mut g = GraphicsState::default();
+        g.blend.IndependentBlendEnable = true.into();
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        g.blend.RenderTarget[0].RenderTargetWriteMask = 0x7;
+        g.sample_mask = 0x00ff_ffff;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.rasterizer.SlopeScaledDepthBias = 1.75;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        g.depth.StencilEnable = true.into();
+        g.depth_bounds = true;
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        g.samples = DXGI_SAMPLE_DESC { Count: 4, Quality: 1 };
+        let name = CString::new("TEXCOORD").unwrap();
+        let elem = D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(name.as_ptr().cast()),
+            SemanticIndex: 2,
+            Format: DXGI_FORMAT_R32G32_FLOAT,
+            InputSlot: 1,
+            AlignedByteOffset: 8,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+            InstanceDataStepRate: 3,
+        };
+        g.names = vec![name];
+        g.inputs = vec![elem];
+
+        let desc = g.describe();
+        let digest = blake3::hash(desc.as_bytes()).to_hex().to_string();
+        assert_eq!(
+            digest,
+            "64a0d9ed6e1939fd439be637c70ed336dd7fa8251dc80f3c64d4e8ade1dbcc7a",
+            "describe() mismatch; actual={desc}"
+        );
     }
 }

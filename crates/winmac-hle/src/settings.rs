@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use options::{MotionBlur, SETTINGS, ScreenEffect, Setting, Target};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, raw_keys};
 
 /// An option's value: one of its choices, or `None`, its default (what its
 /// environment variable says).
@@ -84,6 +84,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
+        Target::FrameRate => env("WINMAC_FRAME_RATE")?,
         Target::FirstPerson => env("WINMAC_FIRST_PERSON")?,
         Target::FirstPersonFov => env("WINMAC_FIRST_PERSON_FOV")?,
         Target::ScreenEffect(e) => env(screen_effect_env(e))?,
@@ -182,6 +183,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
+        Target::FrameRate => {
+            let fps = number.or_else(frame_rate_env).filter(|f| (10..=240).contains(f));
+            FRAME_RATE.store(fps.unwrap_or(0), Ordering::Release);
+            TITLE_DIRTY.store(true, Ordering::Release);
+            winmac_gpu::frame::set_cap(fps);
+        }
         Target::FirstPerson => {
             let on = match number {
                 Some(v) => v != 0,
@@ -231,7 +238,7 @@ fn ours(target: Target, value: Option<f64>) {
                     MOTION_BLUR_SCALE.store(bits, Ordering::Release);
                 }
             }
-            MOTION_BLUR_DIRTY.store(true, Ordering::Release);
+            TITLE_DIRTY.store(true, Ordering::Release);
         }
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
         Target::StickSensitivity(stick) => {
@@ -271,6 +278,12 @@ fn ours_status(target: Target) -> String {
             Some((1, _)) => "Linear.".to_owned(),
             Some((_, _)) => "MetalFX spatial, where the window is larger than the picture.".to_owned(),
             None => String::new(),
+        },
+        Target::FrameRate => match (FRAME_RATE.load(Ordering::Acquire), TITLE_FRAME_RATE.load(Ordering::Acquire)) {
+            (0, 0) => "The title's own limit.".to_owned(),
+            (0, own) => format!("The title's own limit ({own})."),
+            (fps, 0) => format!("{fps} frames a second (given to the title at its next settings check)."),
+            (fps, own) => format!("{fps} frames a second (the title's own: {own})."),
         },
         Target::FirstPerson => if crate::firstperson::on() {
             "On (press F7 to toggle).".to_owned()
@@ -593,7 +606,54 @@ static MOTION_BLUR_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::Ato
 static MOTION_BLUR_LIMIT: AtomicU32 = AtomicU32::new(0);
 /// f32 bits, or 0 for title default.
 static MOTION_BLUR_SCALE: AtomicU32 = AtomicU32::new(0);
-static MOTION_BLUR_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A setting the title keeps in its settings block changed (motion blur, frame-rate limit): written at
+/// the title's next `needs_update`.
+static TITLE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The frame-rate limit asked for (frames a second), 0 for the title's own.
+static FRAME_RATE: AtomicU32 = AtomicU32::new(0);
+/// The title's own frame-rate limit, read before the first one of ours replaced it (0 before then).
+static TITLE_FRAME_RATE: AtomicU32 = AtomicU32::new(0);
+/// Offset of `video.frameRateLimit` (u32, frames a second) in the title's settings block. The title makes
+/// its frame interval and its game clock's least step from it at every apply.
+const FRAME_RATE_AT: usize = 0x660;
+
+/// `WINMAC_FRAME_RATE`: a whole number of frames a second.
+fn frame_rate_env() -> Option<u32> {
+    std::env::var("WINMAC_FRAME_RATE").ok().and_then(|v| v.trim().parse::<u32>().ok())
+}
+
+/// Writes the frame-rate limit into the title's settings block, or puts the title's own back.
+///
+/// # Safety
+/// `settings` must point to the title's writable settings block.
+unsafe fn apply_frame_rate(settings: *mut u8) {
+    // SAFETY: the caller's block; FRAME_RATE_AT + 4 is inside its 0x6F8 bytes.
+    let at = unsafe { settings.add(FRAME_RATE_AT) }.cast::<u32>();
+    let held = unsafe { at.read_unaligned() };
+    // The title's own values are small whole rates: anything else means another layout.
+    if !(1..=1000).contains(&held) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(held, "frame-rate limit: the settings block does not hold a rate where expected; left alone"));
+        return;
+    }
+    let fps = FRAME_RATE.load(Ordering::Acquire);
+    if fps != 0 {
+        let _ = TITLE_FRAME_RATE.compare_exchange(0, held, Ordering::AcqRel, Ordering::Acquire);
+        if held != fps {
+            // SAFETY: as above.
+            unsafe { at.write_unaligned(fps) };
+            let own = TITLE_FRAME_RATE.load(Ordering::Acquire);
+            tracing::info!(fps, was = held, title_own = own, "frame-rate limit given to the title's settings");
+        }
+    } else {
+        let own = TITLE_FRAME_RATE.swap(0, Ordering::AcqRel);
+        if own != 0 && held != own {
+            // SAFETY: as above.
+            unsafe { at.write_unaligned(own) };
+            tracing::info!(fps = own, "frame-rate limit: the title's own put back");
+        }
+    }
+}
 static SETTINGS_MGR: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
 
 fn publish_postfx_strips() {
@@ -623,7 +683,7 @@ pub fn hook_manager(current_at: usize, pending_flag_at: usize) {
     let _ = SETTINGS_MGR.set((current_at, pending_flag_at));
 }
 
-/// Applies configured motion blur overrides into the title's 0x6F8-byte settings block.
+/// Applies configured motion blur and frame-rate limit overrides into the title's 0x6F8-byte settings block.
 ///
 /// # Safety
 /// `settings` must point to the title's writable settings block on the applying thread.
@@ -631,6 +691,10 @@ pub unsafe fn applying(settings: *mut u8) {
     if settings.is_null() {
         return;
     }
+    // SAFETY: the caller's block.
+    unsafe { apply_frame_rate(settings) };
+    // SAFETY: the caller's block.
+    unsafe { crate::title_fields::applying(settings) };
     let enabled = match MOTION_BLUR_ENABLED.load(Ordering::Acquire) {
         1 => Some(false),
         2 => Some(true),
@@ -662,14 +726,14 @@ pub unsafe fn applying(settings: *mut u8) {
     }
 }
 
-/// Called from `frame_settings_mgr_needs_update(manager)`: if live motion blur
-/// settings changed, writes them into the manager's current block and marks an
+/// Called from `frame_settings_mgr_needs_update(manager)`: if live motion blur or
+/// frame-rate limit settings changed, writes them into the manager's current block and marks an
 /// update pending.
 ///
 /// # Safety
 /// `manager` must be a valid pointer to the title's frame settings manager.
 pub unsafe fn asking(manager: usize) {
-    if manager == 0 || !MOTION_BLUR_DIRTY.swap(false, Ordering::AcqRel) {
+    if manager == 0 || !TITLE_DIRTY.swap(false, Ordering::AcqRel) {
         return;
     }
     let Some(&(current_at, pending_flag_at)) = SETTINGS_MGR.get() else {

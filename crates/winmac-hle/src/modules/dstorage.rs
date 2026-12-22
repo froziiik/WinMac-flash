@@ -142,7 +142,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let cache_id = if super::dscache::any_on() {
+    let cache_id = if super::dscache::any_on() || super::dsstore::on() {
         super::dscache::FileId::from_file(&name, &file)
     } else {
         None
@@ -1847,6 +1847,54 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
         None
     };
 
+    let store_target = if options & MEMORY_SOURCE == 0 {
+        super::dsstore::global().and_then(|store| {
+            let kind = if bc != 0 {
+                super::dsstore::Kind::BcPack
+            } else if options & ZLIB != 0 {
+                super::dsstore::Kind::Zlib
+            } else {
+                return None;
+            };
+            // SAFETY: file-backed request source is an `Instance<File>` we created.
+            let id = unsafe { &*request.source.cast::<Instance<File>>() }
+                .state
+                .cache_id
+                .as_ref()?;
+            let key = super::dsstore::make_key(
+                kind,
+                id,
+                request.offset,
+                [
+                    request.source_size,
+                    request.intermediate_size,
+                    request.destination_size,
+                ],
+                options & (ZLIB | BCPACK),
+            );
+            Some((store, kind, key))
+        })
+    } else {
+        None
+    };
+    if let Some((store, _, ref key)) = store_target
+        && !super::dscache::check_on()
+        && store.contains(key)
+    {
+        let mut hit_len = None;
+        into_destination(request, size, |out| {
+            if let Some(n) = store.read_into(key, out) {
+                hit_len = Some(n);
+                Ok(n)
+            } else {
+                Ok(0)
+            }
+        })?;
+        if hit_len.is_some() {
+            return Ok(());
+        }
+    }
+
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
@@ -1885,6 +1933,9 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
             } else {
                 pool.insert(key, &out[..written]);
             }
+        }
+        if let Some((store, kind, key)) = store_target {
+            store.put(key, kind, &out[..written]);
         }
         Ok(written)
     })?;

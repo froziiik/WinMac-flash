@@ -1,9 +1,10 @@
-//! Optional adaptive speed limiter for the Series 1.0.2.1 driving routine.
-//! ABI, call sites and control flow adapted from Chris346logo/dualsense-ps5-parity
-//! b6f261739eca16390b3cd9b363324d51f6c1f2c7 (GPL-3.0), source-files/crates/
-//! larp-hle/src/modules/gameinput/dualsense/limiter.rs. The title owns the
+//! Optional adaptive speed limiter for the supported Series build's driving routine.
+//! ABI, call sites and control flow adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+//! The title owns the
 //! road target, pedal calculation and re-arm timer. WinMac additionally
 //! requires a foreground DualSense accelerating in the same vehicle.
+
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -45,10 +46,15 @@ fn gas(accel: f32, requested: f32, bounded: bool) -> f32 {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) use title::install;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+pub(super) unsafe fn install(_image: &winmac_loader::LoadedImage, _trace: bool) -> anyhow::Result<()> {
+    anyhow::bail!("vehicle speed limiter requires x86_64 guest thunks")
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod title {
     use super::{Gate, decide, gas};
     use std::sync::{
@@ -101,7 +107,7 @@ mod title {
     }
 
     /// # Safety
-    /// Only during startup, after checking the full Series 1.0.2.1 image hash.
+    /// Only during startup, after the vehicle observer has verified its call site.
     pub(crate) unsafe fn install(image: &LoadedImage, trace: bool) -> anyhow::Result<()> {
         let site = image.code_address(SITE)?;
         let after = image.code_address(AFTER)?;

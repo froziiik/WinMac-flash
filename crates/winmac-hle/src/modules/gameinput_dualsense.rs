@@ -18,7 +18,7 @@ pub(super) fn feedback_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("WINMAC_DUALSENSE_FEEDBACK").as_deref() != Ok("0"))
 }
 
-// Like LarpCity's full_press_short_of_end, allow for a physical stop just
+// Allow for a physical stop just
 // short of full travel. Keep every value below the threshold analog.
 fn trigger(value: f64) -> f32 {
     match value {

@@ -228,7 +228,7 @@ impl Roots {
 ///
 /// A scalar the region moves through other registers and puts back, or parks
 /// in a VGPR lane and reads back (`restored`), is not changed by it.
-fn skip(
+pub(crate) fn skip(
     p: &Program,
     b: usize,
     restored: &crate::structure::Map<Value, Value>,
@@ -316,15 +316,31 @@ pub(crate) fn walked_with(
     wanted: &[bool],
     restored: &crate::structure::Map<Value, Value>,
 ) -> Option<(Program, Vec<Skip>)> {
+    let open: Vec<bool> = (0..p.blocks.len())
+        .map(|b| {
+            skip(p, b, restored)
+                .is_some_and(|(_, inside, _)| inside.iter().zip(wanted).any(|(i, w)| *i && *w))
+        })
+        .collect();
+    walked_blocks(p, &open, restored)
+}
+
+/// `p` with only the skips at blocks where `open[b]` holds left out; `None` if
+/// none is opened or the resulting CFG would require block duplication.
+pub(crate) fn walked_blocks(
+    p: &Program,
+    open: &[bool],
+    restored: &crate::structure::Map<Value, Value>,
+) -> Option<(Program, Vec<Skip>)> {
     let n = p.blocks.len();
     let mut blocks = p.blocks.clone();
     let mut left = Vec::new();
-    for b in 0..n {
-        if let Some((next, inside, join)) = skip(p, b, restored)
-            && inside.iter().zip(wanted).any(|(i, w)| *i && *w)
+    for (b, block) in blocks.iter_mut().enumerate() {
+        if open.get(b).copied().unwrap_or(false)
+            && let Some((next, inside, join)) = skip(p, b, restored)
         {
             // (the branch instruction stays until its EXEC has its new name)
-            blocks[b].exit = Exit::Jump(next);
+            block.exit = Exit::Jump(next);
             left.push((b, inside, join));
         }
     }
@@ -386,6 +402,34 @@ pub(crate) fn walked_with(
         });
     }
     Some((q, skips))
+}
+
+/// Builds a [`Skip`] descriptor for an **unflattened** skip branch at `at`
+/// still present in `p` (for group-uniform lockstep skip lowering).
+pub(crate) fn kept_skip(
+    p: &Program,
+    at: usize,
+    restored: &crate::structure::Map<Value, Value>,
+) -> Option<Skip> {
+    let (_, inside, join) = skip(p, at, restored)?;
+    let exec = p.blocks[at].insts.last()?.read(Reg::S(EXEC))?;
+    let order = reverse_postorder(&p.blocks);
+    let (live_in, _) = liveness(&p.blocks, &order);
+    let mut leaves = Vec::new();
+    if let Some(j) = join
+        && contains(&live_in[j], Reg::S(EXEC))
+    {
+        for &x in p.blocks[j].preds.iter().filter(|x| inside[**x]) {
+            leaves.push((x, exec_at_end(p, x)?));
+        }
+    }
+    Some(Skip {
+        at,
+        inside,
+        exec,
+        leaves,
+        join,
+    })
 }
 
 /// EXEC's low dword at the end of block `b`, where it is live: the block's

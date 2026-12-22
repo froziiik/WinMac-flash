@@ -1,4 +1,4 @@
-//! Ported from LARP (github.com/larpcity/larp, GPL-3.0-or-later).
+//! Ported from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! Vector mouse prompt icons with HUD-accent magenta-pink (`#FF3EA5`)
 //! active-button and directional-motion highlighting.

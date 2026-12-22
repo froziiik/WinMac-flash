@@ -489,14 +489,8 @@ fn record(stream: &mut Stream, ops: impl IntoIterator<Item = Op>) -> Vec<Staging
                 });
                 // Outside the registry's lock: a making takes its heap's
                 // stripe lock, then the registry's ([`shown`], [`slot_made`]).
-                let mut stale = Vec::new();
-                for ((heap, index), (key, resource, desc)) in slots {
-                    if crate::descriptor::metal::remake_mip(heap, index, key, &resource, &desc) {
-                        remade += 1;
-                    } else {
-                        stale.push((heap, index));
-                    }
-                }
+                let (made_now, stale) = crate::descriptor::metal::remake_mip_batch(&slots);
+                remade += made_now;
                 if !stale.is_empty() {
                     with_registry(|r| {
                         if let Some(e) = r.get_mut(&handle) {

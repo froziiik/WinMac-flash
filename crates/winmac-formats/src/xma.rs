@@ -196,26 +196,83 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
 
 struct Bits<'a> {
     data: &'a [u8],
-    pos: usize,
+    // The input is virtually zero-padded past EOF. Counting those bytes too
+    // keeps consumed() exact even for repeated reads beyond a truncated frame.
+    byte_pos: usize,
+    cache: u64,
+    avail: u32,
+    // Logical frame limit, independent of the bytes visible to peek32().
     end: usize,
 }
 
-impl Bits<'_> {
-    fn peek32(&self) -> u32 {
-        let mut v = 0u64;
-        let byte = self.pos / 8;
-        for i in 0..5 {
-            v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
+impl<'a> Bits<'a> {
+    fn new(data: &'a [u8], end: usize) -> Self {
+        Self {
+            data,
+            byte_pos: 0,
+            cache: 0,
+            avail: 0,
+            end,
         }
-        (v << (24 + self.pos % 8) >> 32) as u32
     }
 
+    #[inline(always)]
+    fn refill(&mut self) {
+        debug_assert!(self.avail <= 32);
+        let word = match self.data.get(self.byte_pos..self.byte_pos + 4) {
+            Some(bytes) => u32::from_be_bytes(bytes.try_into().unwrap()),
+            None => self.tail(),
+        };
+        // Unread bits occupy the high end, with zeros below them.
+        self.cache |= u64::from(word) << (32 - self.avail);
+        self.byte_pos += 4;
+        self.avail += 32;
+    }
+
+    #[cold]
+    fn tail(&self) -> u32 {
+        let bytes = self.data.get(self.byte_pos..).unwrap_or_default();
+        let mut word = [0; 4];
+        word[..bytes.len()].copy_from_slice(bytes);
+        u32::from_be_bytes(word)
+    }
+
+    #[inline(always)]
+    fn peek32(&mut self) -> u32 {
+        if self.avail < 32 {
+            self.refill();
+        }
+        (self.cache >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        debug_assert!(n <= 32 && n <= self.avail);
+        self.cache <<= n;
+        self.avail -= n;
+    }
+
+    fn skip(&mut self, n: usize) {
+        let pos = self.consumed() + n;
+        self.byte_pos = pos / 8;
+        self.cache = 0;
+        self.avail = 0;
+        if !pos.is_multiple_of(8) {
+            self.refill();
+            self.consume((pos % 8) as u32);
+        }
+    }
+
+    #[inline(always)]
     fn read(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }
-        let v = self.peek32() >> (32 - n);
-        self.pos += n as usize;
+        if self.avail < n {
+            self.refill();
+        }
+        let v = (self.cache >> (64 - n)) as u32;
+        self.consume(n);
         v
     }
 
@@ -228,44 +285,26 @@ impl Bits<'_> {
     }
 
     fn consumed(&self) -> usize {
-        self.pos
+        self.byte_pos * 8 - self.avail as usize
     }
 
     fn overread(&self) -> bool {
-        self.pos > self.end
+        self.consumed() > self.end
     }
 }
 
-/// One entry of a [`Vlc`]'s lookup table.
-#[derive(Clone, Copy)]
-struct Entry {
-    /// A code's symbol (stored as `i32 as u32`), or the index of the first
-    /// entry of a sub-table.
-    value: u32,
-    /// A code's length, 0 where the primary table holds a sub-table (or an
-    /// unpopulated slot in an incomplete table).
-    len: u8,
-    /// A sub-table's width in bits, 0 for a code or an empty slot.
-    bits: u8,
-}
+/// First-level VLC lookup width in bits (2048 entries x 4 bytes = 8 KiB/table).
+const VLC_PRIMARY_BITS: usize = 11;
+const VLC_SUBTABLE_FLAG: u32 = 0x8000_0000;
+const VLC_SYM_BIAS: i32 = 128;
 
-impl Entry {
-    const EMPTY: Entry = Entry {
-        value: 0,
-        len: 0,
-        bits: 0,
-    };
-}
-
-/// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
-/// handed out in table order, each the next free one of its length. Decoding
-/// is an O(1) 2-level lookup: the top `bits` bits of the stream index the
-/// primary table, and longer codes index a secondary sub-table.
+/// A two-level O(1) prefix code table built like FFmpeg's `ff_vlc_init_from_lengths`:
+/// codes are handed out in table order, each the next free one of its length.
 struct Vlc {
-    /// The 2^`bits` entries of the primary table, then each sub-table.
-    table: Vec<Entry>,
-    /// The primary table's width in bits.
-    bits: u32,
+    /// Packed primary entries: leaf `(len << 24) | ((sym + VLC_SYM_BIAS) & 0x00ff_ffff)`,
+    /// or subtable `VLC_SUBTABLE_FLAG | (sub_bits << 24) | (base & 0x00ff_ffff)`.
+    primary: [u32; 1 << VLC_PRIMARY_BITS],
+    sub: Vec<u32>,
     #[cfg(test)]
     codes: Vec<(u32, u8, i32)>,
 }
@@ -278,94 +317,92 @@ impl Vlc {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        let longest = u32::from(codes.iter().map(|c| c.1).max().unwrap_or(1));
-        let bits = (1..=longest)
-            .min_by_key(|&bits| entry_count(&codes, bits) + (1usize << bits))
-            .unwrap_or(1);
+        let mut primary = [0u32; 1 << VLC_PRIMARY_BITS];
+        let mut sub = Vec::new();
+        let pack_leaf = |sym: i32, len: u8| -> u32 {
+            debug_assert!(len > 0 && len < 64);
+            let biased = sym + VLC_SYM_BIAS;
+            debug_assert!((0..0x0100_0000).contains(&biased));
+            (u32::from(len) << 24) | (biased as u32)
+        };
+        let n = codes.len();
+        let bucket_shift = 32 - VLC_PRIMARY_BITS;
+        let mut idx = 0usize;
+        for (p, slot) in primary.iter_mut().enumerate() {
+            let lo = (p as u64) << bucket_shift;
+            let hi = ((p + 1) as u64) << bucket_shift;
+            while idx + 1 < n && u64::from(codes[idx + 1].0) <= lo {
+                idx += 1;
+            }
+            let next_start = if idx + 1 < n {
+                u64::from(codes[idx + 1].0)
+            } else {
+                1u64 << 32
+            };
+            if next_start >= hi {
+                *slot = pack_leaf(codes[idx].2, codes[idx].1);
+                continue;
+            }
+            let mut j = idx;
+            let mut max_len = 0u8;
+            while j < n && u64::from(codes[j].0) < hi {
+                max_len = max_len.max(codes[j].1);
+                j += 1;
+            }
+            let sub_bits = usize::from(max_len) - VLC_PRIMARY_BITS;
+            let sub_len = 1usize << sub_bits;
+            let base = sub.len();
+            sub.resize(base + sub_len, 0);
+            let sub_shift = 32 - usize::from(max_len);
+            let mut k = idx;
+            while k < j {
+                let start = u64::from(codes[k].0).max(lo);
+                let end = if k + 1 < n {
+                    u64::from(codes[k + 1].0)
+                } else {
+                    1u64 << 32
+                }
+                .min(hi);
+                let a = ((start - lo) >> sub_shift) as usize;
+                let b = ((end - lo) >> sub_shift) as usize;
+                let entry = pack_leaf(codes[k].2, codes[k].1);
+                sub[base + a..base + b].fill(entry);
+                k += 1;
+            }
+            *slot = VLC_SUBTABLE_FLAG | ((sub_bits as u32) << 24) | (base as u32);
+        }
         Vlc {
-            table: lookup_table(&codes, bits),
-            bits,
+            primary,
+            sub,
             #[cfg(test)]
             codes,
         }
     }
 
+    #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
-        let mut e = self.table[(v >> (32 - self.bits)) as usize];
-        if e.len == 0 && e.bits > 0 {
-            let shift = 32 - self.bits - u32::from(e.bits);
-            let index = (v >> shift) & ((1 << e.bits) - 1);
-            e = self.table[e.value as usize + index as usize];
+        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
+        let mut e = self.primary[p];
+        if e & VLC_SUBTABLE_FLAG != 0 {
+            let sub_bits = (e >> 24) & 0x7f;
+            let base = (e & 0x00ff_ffff) as usize;
+            let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
+            e = self.sub[base + idx];
         }
-        if e.len == 0 {
-            bits.pos = bits.end.saturating_add(1);
-            return 0;
-        }
-        bits.pos += usize::from(e.len);
-        e.value as i32
+        bits.consume(e >> 24);
+        (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
     }
 }
 
-fn sub_tables(codes: &[(u32, u8, i32)], bits: u32) -> Vec<(usize, u8)> {
-    let mut roots: Vec<(usize, u8)> = Vec::new();
-    for &(code, len, _) in codes {
-        if u32::from(len) <= bits {
-            continue;
-        }
-        let index = (code >> (32 - bits)) as usize;
-        match roots.last_mut() {
-            Some(root) if root.0 == index => root.1 = root.1.max(len),
-            _ => roots.push((index, len)),
-        }
-    }
-    roots
-}
+const QUANT_MIN: i32 = -64;
+const QUANT_LEN: usize = 320;
 
-fn entry_count(codes: &[(u32, u8, i32)], bits: u32) -> usize {
-    (1usize << bits)
-        + sub_tables(codes, bits)
-            .iter()
-            .map(|&(_, longest)| 1usize << (u32::from(longest) - bits))
-            .sum::<usize>()
-}
-
-fn lookup_table(codes: &[(u32, u8, i32)], bits: u32) -> Vec<Entry> {
-    let answer = |v: u64| codes.partition_point(|c| u64::from(c.0) <= v) - 1;
-    let entry = |i: usize| Entry {
-        value: codes[i].2 as u32,
-        len: codes[i].1,
-        bits: 0,
-    };
-    let mut table = vec![Entry::EMPTY; 1usize << bits];
-    let width = 32 - bits;
-    let mut roots = sub_tables(codes, bits).into_iter().peekable();
-    for index in 0..1usize << bits {
-        let start = (index as u64) << width;
-        let sub_width = match roots.peek().copied() {
-            Some((root, longest)) if root == index => {
-                roots.next();
-                u32::from(longest) - bits
-            }
-            _ => {
-                debug_assert_eq!(answer(start), answer(start + (1u64 << width) - 1));
-                table[index] = entry(answer(start));
-                continue;
-            }
-        };
-        let at = table.len();
-        let base = u32::try_from(at).expect("sub-table index overflows u32");
-        table[index] = Entry {
-            value: base,
-            len: 0,
-            bits: sub_width as u8,
-        };
-        table.resize(at + (1usize << sub_width), Entry::EMPTY);
-        for sub in 0..1usize << sub_width {
-            table[at + sub] = entry(answer(start + ((sub as u64) << (width - sub_width))));
-        }
-    }
-    table
+fn quant_table() -> &'static [f32; QUANT_LEN] {
+    static QUANT: OnceLock<[f32; QUANT_LEN]> = OnceLock::new();
+    QUANT.get_or_init(|| {
+        std::array::from_fn(|i| 10f32.powf((i as i32 + QUANT_MIN) as f32 / 20.0))
+    })
 }
 
 struct Codes {
@@ -636,7 +673,7 @@ fn butterfly_block(
 
 /// Select once per process and keep the choice with the decoder. Only
 /// `select` can construct the accelerated variant, including in tests.
-/// Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 mod kernels {
     use super::{OnceLock, Rotations};
     #[cfg(target_arch = "x86_64")]
@@ -646,20 +683,65 @@ mod kernels {
     pub(super) struct Kernels {
         #[cfg(target_arch = "x86_64")]
         avx2_fma: bool,
+        #[cfg(target_arch = "x86_64")]
+        pcm: Pcm,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Pcm {
+        Scalar,
+        Sse2,
+        Avx2,
     }
 
     impl Kernels {
+        /// Whether synthesis runs the AVX2+FMA kernels (tests only).
+        #[cfg(all(test, target_arch = "x86_64"))]
+        pub(super) fn synthesis_simd(self) -> bool {
+            self.avx2_fma
+        }
+
         pub(super) fn configured() -> Self {
             static KERNELS: OnceLock<Kernels> = OnceLock::new();
             *KERNELS.get_or_init(|| Self::select(std::env::var("WINMAC_XMA_SIMD").ok().as_deref()))
         }
 
         pub(super) fn select(_setting: Option<&str>) -> Self {
+            #[cfg(target_arch = "x86_64")]
+            let pcm = if _setting.map(str::trim) == Some("0") {
+                Pcm::Scalar
+            } else if is_x86_feature_detected!("avx2") {
+                Pcm::Avx2
+            } else {
+                Pcm::Sse2
+            };
             Self {
                 #[cfg(target_arch = "x86_64")]
-                avx2_fma: _setting.map(str::trim) != Some("0")
-                    && is_x86_feature_detected!("avx2")
-                    && is_x86_feature_detected!("fma"),
+                avx2_fma: pcm == Pcm::Avx2 && is_x86_feature_detected!("fma"),
+                #[cfg(target_arch = "x86_64")]
+                pcm,
+            }
+        }
+
+        pub(super) fn pcm(self, left: &[f32], right: Option<&[f32]>, out: &mut [i16]) {
+            let channels = if right.is_some() { 2 } else { 1 };
+            assert_eq!(out.len(), left.len() * channels);
+            assert!(right.is_none_or(|r| r.len() == left.len()));
+            #[cfg(target_arch = "x86_64")]
+            let done = match self.pcm {
+                Pcm::Scalar => 0,
+                Pcm::Sse2 => pcm_blocks(left, right, out, pack_sse2),
+                // SAFETY: select checked AVX2, which needs no FMA here.
+                Pcm::Avx2 => unsafe { pcm_avx2(left, right, out) },
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let done = 0;
+            for (i, dst) in out.chunks_exact_mut(channels).enumerate().skip(done) {
+                dst[0] = super::to_i16(left[i]);
+                if let Some(r) = right {
+                    dst[1] = super::to_i16(r[i]);
+                }
             }
         }
 
@@ -680,6 +762,85 @@ mod kernels {
             }
             super::window_overlap(block, window);
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn pcm_blocks(
+        left: &[f32],
+        right: Option<&[f32]>,
+        out: &mut [i16],
+        pack: impl Fn(&[f32; 8]) -> __m128i,
+    ) -> usize {
+        let (left, _) = left.as_chunks::<8>();
+        if let Some(right) = right {
+            for ((l, r), dst) in left
+                .iter()
+                .zip(right.as_chunks::<8>().0)
+                .zip(out.as_chunks_mut::<16>().0)
+            {
+                let (l, r) = (pack(l), pack(r));
+                // SAFETY: the two unaligned stores cover exactly 16 samples.
+                unsafe {
+                    _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_unpacklo_epi16(l, r));
+                    _mm_storeu_si128(dst.as_mut_ptr().add(8).cast(), _mm_unpackhi_epi16(l, r));
+                }
+            }
+        } else {
+            for (src, dst) in left.iter().zip(out.as_chunks_mut::<8>().0) {
+                // SAFETY: dst contains eight samples, no alignment required.
+                unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), pack(src)) };
+            }
+        }
+        left.len() * 8
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn pack_sse2(src: &[f32; 8]) -> __m128i {
+        // SAFETY: SSE2 is baseline and both loads fit in the eight floats.
+        unsafe {
+            let round = |x| {
+                let abs = _mm_andnot_ps(_mm_set1_ps(-0.0), x);
+                let scaled = _mm_mul_ps(abs, _mm_set1_ps(32768.0));
+                let v = _mm_min_ps(_mm_max_ps(scaled, _mm_setzero_ps()), _mm_set1_ps(32768.0));
+                let whole = _mm_cvttps_epi32(v);
+                let frac = _mm_sub_ps(v, _mm_cvtepi32_ps(whole));
+                let up = _mm_castps_si128(_mm_cmpge_ps(frac, _mm_set1_ps(0.5)));
+                let rounded = _mm_sub_epi32(whole, up);
+                let sign = _mm_srai_epi32::<31>(_mm_castps_si128(x));
+                _mm_sub_epi32(_mm_xor_si128(rounded, sign), sign)
+            };
+            _mm_packs_epi32(
+                round(_mm_loadu_ps(src.as_ptr())),
+                round(_mm_loadu_ps(src.as_ptr().add(4))),
+            )
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn pcm_avx2(left: &[f32], right: Option<&[f32]>, out: &mut [i16]) -> usize {
+        pcm_blocks(left, right, out, |src| {
+            // SAFETY: src contains eight floats, no alignment required.
+            let x = unsafe { _mm256_loadu_ps(src.as_ptr()) };
+            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), x);
+            let scaled = _mm256_mul_ps(abs, _mm256_set1_ps(32768.0));
+            let v = _mm256_min_ps(
+                _mm256_max_ps(scaled, _mm256_setzero_ps()),
+                _mm256_set1_ps(32768.0),
+            );
+            let whole = _mm256_cvttps_epi32(v);
+            let frac = _mm256_sub_ps(v, _mm256_cvtepi32_ps(whole));
+            let up = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(frac, _mm256_set1_ps(0.5)));
+            let rounded = _mm256_sub_epi32(whole, up);
+            let sign = _mm256_srai_epi32::<31>(_mm256_castps_si256(x));
+            let signed = _mm256_sub_epi32(_mm256_xor_si256(rounded, sign), sign);
+            _mm_packs_epi32(
+                _mm256_castsi256_si128(signed),
+                _mm256_extracti128_si256::<1>(signed),
+            )
+        })
     }
 
     // Enter the target-feature function once for all stages. From stage
@@ -952,14 +1113,7 @@ impl Decoder {
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
     /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
-        let mut b = Bits {
-            data,
-            pos: 0,
-            // Past the data there are only zeros to read. A count beyond it
-            // would never let a stereo tile header overread, and its loop
-            // takes no subframe on zero bits, so it would spin for good.
-            end: bits.min(data.len().saturating_mul(8)),
-        };
+        let mut b = Bits::new(data, bits.min(data.len().saturating_mul(8)));
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
         if result.is_err() {
@@ -968,11 +1122,11 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        let start = out.len();
+        out.resize(start + FRAME_SAMPLES * self.channels, 0);
+        let right = (self.channels == 2).then(|| &self.ch[1].out[..FRAME_SAMPLES]);
+        self.kernels
+            .pcm(&self.ch[0].out[..FRAME_SAMPLES], right, &mut out[start..]);
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
@@ -982,11 +1136,11 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        let start = out.len();
+        out.resize(start + (FRAME_SAMPLES / 2) * self.channels, 0);
+        let right = (self.channels == 2).then(|| &self.ch[1].out[..FRAME_SAMPLES / 2]);
+        self.kernels
+            .pcm(&self.ch[0].out[..FRAME_SAMPLES / 2], right, &mut out[start..]);
         self.reset();
     }
 
@@ -1315,7 +1469,7 @@ impl Decoder {
                 let len = b.read(4);
                 fill = b.read(len) as usize + 1;
             }
-            b.pos += fill;
+            b.skip(fill);
         }
         if b.bit() {
             return Err(Error("reserved bit"));
@@ -1382,7 +1536,7 @@ impl Decoder {
 
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
-            if self.ch[c].transmit_coefs && b.pos < b.end {
+            if self.ch[c].transmit_coefs && b.consumed() < b.end {
                 self.coefficients(b, c)?;
             } else {
                 self.ch[c].coeffs[..subframe_len].fill(0.0);
@@ -1400,11 +1554,15 @@ impl Decoder {
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
                 let sf = ch.saved_scale_factors[ch.scale_factors];
+                let qtable = quant_table();
                 for band in 0..self.num_bands {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = qtable
+                        .get((exp - QUANT_MIN) as usize)
+                        .copied()
+                        .unwrap_or_else(|| 10f32.powf(exp as f32 / 20.0));
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])
@@ -2171,11 +2329,17 @@ mod tests {
         let auto = Kernels::select(None);
         assert_eq!(auto, Kernels::select(Some("1")));
         assert_eq!(scalar, Kernels::select(Some(" 0 ")));
+        // Synthesis needs AVX2 and FMA; PCM packing is SSE2 at least on x86-64, so the
+        // automatic choice always differs from the scalar opt-out there.
         #[cfg(target_arch = "x86_64")]
-        assert_eq!(
-            auto != scalar,
-            is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
-        );
+        {
+            assert!(!scalar.synthesis_simd());
+            assert_eq!(
+                auto.synthesis_simd(),
+                is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+            );
+            assert_ne!(auto, scalar);
+        }
         #[cfg(not(target_arch = "x86_64"))]
         assert_eq!(auto, scalar);
         assert_eq!(

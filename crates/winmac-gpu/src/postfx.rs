@@ -1,6 +1,5 @@
-//! Screen effects left out of the title's post-processing at the switches' request, as
-//! VODKA's screen-effect rows (github.com/skuza-oss/vodka v0.7.5, `larp-gpu`'s
-//! `shader_cache`, GPL-3.0-or-later): `WINMAC_DEPTH_OF_FIELD=0`, `WINMAC_VIGNETTE=0`,
+//! Screen effects left out of the title's post-processing at the switches' request, after
+//! earlier GPL-3.0-or-later projects (see NOTICE): `WINMAC_DEPTH_OF_FIELD=0`, `WINMAC_VIGNETTE=0`,
 //! `WINMAC_DARK_EDGES=0` and `WINMAC_HEAT_HAZE=0`. Each effect is kept unless its switch is
 //! `0` (or `off`, `false`, `no`). The translator patches only the programs of exactly the
 //! shapes it looks for (`winmac_shader::emit::postfx_strips_for`): in the cache of the

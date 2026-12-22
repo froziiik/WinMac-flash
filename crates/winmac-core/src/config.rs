@@ -86,26 +86,36 @@ impl Config {
         source: Option<PathBuf>,
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
-        let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let env_path = |k: &str| {
+            env(k)
+                .filter(|v| !v.is_empty())
+                .map(|v| normalize_host_path(PathBuf::from(v)))
+        };
         let test_titles = match env("WINMAC_TEST_TITLES") {
             Some(v) if !v.is_empty() => std::env::split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
+                .map(normalize_host_path)
                 .collect(),
-            _ => file.test_titles,
+            _ => file
+                .test_titles
+                .into_iter()
+                .map(normalize_host_path)
+                .collect(),
         };
         let cache_dir = env_path("WINMAC_CACHE_DIR")
-            .or(file.cache_dir)
+            .or_else(|| file.cache_dir.map(normalize_host_path))
             .map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("WINMAC_DATA_DIR")
-            .or(file.data_dir)
+            .or_else(|| file.data_dir.map(normalize_host_path))
             .map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config {
-            game_dir: env_path("WINMAC_GAME_DIR").or(file.game_dir),
+            game_dir: env_path("WINMAC_GAME_DIR").or_else(|| file.game_dir.map(normalize_host_path)),
             cache_dir,
             data_dir,
             test_titles,
-            fidelityfx_dir: env_path("WINMAC_FIDELITYFX_DIR").or(file.fidelityfx_dir),
-            title_profile: file.title_profile,
+            fidelityfx_dir: env_path("WINMAC_FIDELITYFX_DIR")
+                .or_else(|| file.fidelityfx_dir.map(normalize_host_path)),
+            title_profile: file.title_profile.map(normalize_host_path),
             source,
         })
     }
@@ -121,12 +131,48 @@ impl Config {
     }
 }
 
+/// Translates Wine drive paths (`Z:\...` and `C:\...` when `WINEPREFIX` is
+/// set) into native macOS POSIX paths so native macOS tools share the exact
+/// same config files and environment variables as Wine `winmac.exe`.
+pub fn normalize_host_path(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        normalize_host_path_with(path, std::env::var_os("WINEPREFIX").as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        path
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn normalize_host_path_with(path: PathBuf, wineprefix: Option<&std::ffi::OsStr>) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() >= 3 && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/') {
+        let drive = bytes[0].to_ascii_lowercase();
+        let rest = text[2..].replace('\\', "/");
+        if drive == b'z' {
+            return PathBuf::from(rest);
+        }
+        if drive == b'c'
+            && let Some(prefix) = wineprefix.filter(|v| !v.is_empty())
+        {
+            let trimmed = rest.trim_start_matches('/');
+            return PathBuf::from(prefix).join("drive_c").join(trimmed);
+        }
+    }
+    path
+}
+
 /// The config file explicitly named by the environment, if any. An empty
 /// `WINMAC_CONFIG` means unset, like the other path variables.
 fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     env("WINMAC_CONFIG")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+        .map(|v| normalize_host_path(PathBuf::from(v)))
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -136,12 +182,43 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/winmac/<name>` (elsewhere the XDG or home cache).
+/// `%LOCALAPPDATA%/winmac/<name>` (on macOS with `WINEPREFIX`, matches Wine's
+/// `drive_c/users/<crossover|$USER>/AppData/Local/winmac/<name>`; elsewhere
+/// the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+    default_dir_with(name, |k| std::env::var_os(k))
+}
+
+fn default_dir_with(
+    name: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    if let Some(local) = env("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Ok(normalize_host_path(PathBuf::from(local)).join("winmac").join(name));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(prefix) = env("WINEPREFIX").filter(|v| !v.is_empty()) {
+        let users = PathBuf::from(prefix).join("drive_c").join("users");
+        let crossover = users.join("crossover");
+        let user_dir = if crossover.is_dir() {
+            crossover
+        } else if let Some(u) = env("USER").filter(|v| !v.is_empty())
+            && users.join(&u).is_dir()
+        {
+            users.join(u)
+        } else {
+            crossover
+        };
+        return Ok(user_dir
+            .join("AppData")
+            .join("Local")
+            .join("winmac")
+            .join(name));
+    }
+    let base = env("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set WINMAC_CACHE_DIR and WINMAC_DATA_DIR")?;
     Ok(base.join("winmac").join(name))
 }
@@ -234,5 +311,35 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.data_subdir("x").is_err());
+    }
+
+    #[test]
+    fn wine_drive_paths_normalize_to_posix() {
+        assert_eq!(
+            normalize_host_path_with(PathBuf::from(r"Z:\Users\alice\Game"), None),
+            PathBuf::from("/Users/alice/Game")
+        );
+        assert_eq!(
+            normalize_host_path_with(
+                PathBuf::from(r"C:\users\crossover\AppData\Local\winmac\cache"),
+                Some(std::ffi::OsStr::new("/tmp/pfx"))
+            ),
+            PathBuf::from("/tmp/pfx/drive_c/users/crossover/AppData/Local/winmac/cache")
+        );
+        assert_eq!(
+            normalize_host_path_with(PathBuf::from("/Users/alice/Game"), None),
+            PathBuf::from("/Users/alice/Game")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn default_dir_uses_wineprefix_crossover_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let crossover = dir.path().join("drive_c/users/crossover");
+        std::fs::create_dir_all(&crossover).unwrap();
+        let pfx = dir.path().as_os_str().to_os_string();
+        let got = default_dir_with("cache", |k| (k == "WINEPREFIX").then(|| pfx.clone())).unwrap();
+        assert_eq!(got, crossover.join("AppData/Local/winmac/cache"));
     }
 }

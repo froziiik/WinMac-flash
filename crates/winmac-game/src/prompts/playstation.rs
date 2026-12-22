@@ -1,4 +1,4 @@
-//! Ported from LARP (github.com/larpcity/larp, GPL-3.0-or-later).
+//! Ported from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! PlayStation prompts in place of the title's Xbox button pictures, drawn
 //! here from lines and arcs into the shapes each icon already has (the hook

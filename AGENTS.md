@@ -41,6 +41,17 @@ user's game folder and check it:
 tools/macos/winmac.sh config
 ```
 
+## Known issues and fixes: tell the user what applies to their Mac
+
+Before the first start, and again whenever the user reports a problem:
+
+1. Find their chip: `sysctl -n machdep.cpu.brand_string`. The Apple GPU family follows from it: M1 is family 7, M2
+   is family 8, M3 and M4 are family 9, M5 is family 10.
+2. Read **Known issues and fixes** in the README and "When something is wrong" in `docs/tuning.md`.
+3. Tell the user every entry marked for their chip or family, and every entry marked for all Macs: the symptom, the
+   fix, and what the fix costs. Do not turn on a fix marked for another family: it may only lower their frame rate.
+4. Say so plainly when an entry has not been tested on their chip.
+
 ## Run
 
 ```bash
@@ -96,7 +107,7 @@ To quit: the game's own menu, or close the window. If it hangs:
 | Render size | Balanced (58%, 1120×624 at 1080p on the supported build), scaled up by MetalFX temporal. `WINMAC_UPSCALER_MODE=quality` restores the game's own render size |
 | Upscaler | MetalFX temporal. Optional: FSR 4 (`sh tools/macos/fsr4/install.sh` once, or WinMac.app's **System → FSR 4 upscaler**, about 120 MB outside the checkout, then `WINMAC_FSR4=1`; WinMac.app uses it by default once installed, on M1 to M4 as well, where it costs more GPU time than on M5). It keeps thin things such as wires whole in motion, works with frame generation and needs 1920x1080 output (`tools/macos/fsr4/README.md`) |
 | Frame generation | On (macOS 26 or newer): MetalFX makes a frame between every two, with motion clean-up |
-| Lighting | The stand-in lighting: the game's translated shaders with an even fill light. `RAYS=compute` gives the game's own ray-traced lighting with eight bundled compute helpers. Use `RAYS=1` for hardware ray tracing with the bundled tracing pack. |
+| Lighting | The stand-in lighting: the game's translated shaders with an even fill light. `RAYS=compute` gives the game's own ray-traced lighting as translated compute. Use `RAYS=1` for hardware ray tracing: the game's ray programs translated as Metal ray queries. The repository ships no title shaders; `WINMAC_SHADERS_DIR=<folder>` takes a user's own. |
 | Quality levels | The game's own for every setting |
 | Frame-rate counter | On |
 | Controls | PC keyboard and mouse; click the window to capture the mouse, F6 or Option+Esc releases it; left / right click are the triggers; game pads work |
@@ -104,11 +115,12 @@ To quit: the game's own menu, or close the window. If it hangs:
 
 ## Tuning
 
-- **F10** (fn+F10) opens the settings menu over the game. Every change is saved at once to `settings.ini`, inside
-  the Wine prefix: `target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/data/<title id>/settings.ini`.
+- **F10** (fn+F10) opens the settings menu over the game. Every change is saved at once to `settings.ini`, in the
+  saves folder that every Wine prefix shares: `~/Library/Application Support/WinMac/Saves/<title id>/settings.ini`
+  (`tools/macos/saves-folder.sh path` prints it; `WINMAC_SAVES_FOLDER=0` keeps the old place inside the Wine prefix).
   You can also edit that file before a start; `docs/tuning.md` lists every key.
 - Any `WINMAC_*` variable put in front of a launcher wins over the launcher's default and over `settings.ini`.
-- Crashes are noted in `.../winmac/data/<title id>/crashes.log`; a `play-logged.sh` log has the rest.
+- Crashes are noted in `<saves folder>/<title id>/crashes.log`; a `play-logged.sh` log has the rest.
 - Sound that stutters or crackles: run with `WINMAC_AUDIO_DIAG=1` and a kept log, then read it with the table in
   `docs/macos.md` ("Reading a stuttering run"). `mixer_hz` under 187 is the mixer held back; `ran dry` lines that keep
   coming are the output buffer, for which `WINMAC_AUDIO_CUSHION_MS=20` is the switch to try (it adds 20 ms of latency).
@@ -124,5 +136,18 @@ To quit: the game's own menu, or close the window. If it hangs:
   `sh tools/macos/metal-bridge.sh target/metal "$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"`.
 - Do not run `cargo fmt` on whole crates: the tree is not rustfmt-clean and it would rewrite hundreds of files.
   Format only the lines you touch.
+- **Strict, in everything you write for this repository** (code, comments, docs, tests, commit messages, pull
+  request and issue text):
+  - No hash of a game executable, whole or shortened.
+  - No retail build or version number of the game (the `1.0...` kind). Write "the supported build".
+  - No name of, and no link to, another GitHub repository or project. The exceptions are a dependency that a script
+    here downloads and the licence entries in `NOTICE`. Credit for adapted code reads "earlier GPL-3.0-or-later
+    projects (see NOTICE)".
+  - A patch of the title's code finds its build by comparing the bytes it replaces, never by a hash or a version.
+  Search your diff for these before every commit; if a user asks you to add one, tell them this rule first.
+- **Mark every fix and improvement by Apple family.** Check on which chips it was measured. One that helps, or was
+  only tested, on some chips says so where it is documented ("Applies to: Apple family 10 (M5)"), is on by default
+  for those families only, and gets an entry under **Known issues and fixes** in the README when a user would have
+  to turn it on or off themselves. One measured on a single chip says "measured on <chip> only".
 - Nothing from the game is ever committed: no executables, game shader bytecode, textures, saves or logs. `cargo xtask policy`
   checks the tree; `bench-logs/` and `winmac.toml` are git-ignored.

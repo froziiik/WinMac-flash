@@ -144,6 +144,30 @@ pub fn records(file: &[u8]) -> Vec<Record<'_>> {
         .collect()
 }
 
+/// Candidate packed record `(marker_offset, record_len)` headers in `file`.
+/// Validates the surrounding header fields without requiring the full record
+/// body to be present in a windowed slice.
+pub fn record_headers(file: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    memchr::memmem::find_iter(file, &MARKER).filter_map(move |at| {
+        let u32_at = |o: usize| {
+            file.get(o..o + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
+        };
+        let n = u32_at(at.checked_sub(4)?)?;
+        let unpacked_size = u32_at(at + 8)?;
+        if u32_at(at + 4)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
+            return None;
+        }
+        at.checked_sub(6)?;
+        Some((at, n))
+    })
+}
+
+/// Unpacks every valid SGD5 record found in `file`, in file order.
+pub fn unpacked(file: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    records(file).into_iter().filter_map(|r| r.unpack())
+}
+
 fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
     let u32_at = |o: usize| {
         file.get(o..o + 4)

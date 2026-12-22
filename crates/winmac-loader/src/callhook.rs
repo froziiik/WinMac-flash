@@ -1,4 +1,4 @@
-//! Ported from LARP (github.com/larpcity/larp, crates/larp-loader/src/callhook.rs, GPL-3.0-or-later), which ported it
+//! Ported from earlier GPL-3.0-or-later projects (see NOTICE), which ported it
 //! from Darner (GPL-3.0, TrustNo1). Used by the direct mouse look (`winmac_hle::title_controls`).
 //!
 //! Small hooks in the title's code: a `call rel32` redirected to a thunk

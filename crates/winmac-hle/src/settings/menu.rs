@@ -64,6 +64,13 @@ pub(super) struct Menu {
     repeat: Option<(u32, Instant)>,
     /// A line for the next panel (a refused change).
     note: Option<String>,
+    /// The Keys page's bindings, read when the menu opens; empty outside the PC layout (the page is a list then).
+    binds: Vec<crate::modules::gameinput::KeyBinding>,
+    /// Waiting for the key or mouse button to bind to the selected action.
+    capture: bool,
+    /// The keys and mouse buttons down at the last poll, and those pressed since the one before.
+    raw: Vec<u8>,
+    fresh: Vec<u8>,
 }
 
 // Every per-page array is sized by this list (the cursor and the first row shown), so a page added here has its slots.
@@ -96,22 +103,25 @@ const KEY_LINES: &[(&str, &str)] = &[
     ("W A S D", "move; in a car W / S gas and brake, A / D steer"),
     ("Mouse", "look and aim; in a car the camera"),
     ("Left mouse", "shoot; with fists: punch, smash a window (as B)"),
-    ("Right mouse / Z", "aim"),
+    ("Right mouse", "aim"),
     ("Space", "jump; in a car the handbrake"),
     ("B", "melee, climb, smash a window"),
     ("Shift", "sprint"),
     ("Ctrl", "crouch / reload on foot"),
-    ("F / E", "get in or out of a vehicle"),
-    ("Q / Middle mouse", "take cover"),
+    ("F", "get in or out of a vehicle"),
+    ("E", "interact (the d-pad's right)"),
+    ("Q / Mouse 5", "take cover"),
     ("Tab / 1-9", "weapon wheel"),
     ("Scroll wheel", "next or last weapon"),
-    ("N", "look behind"),
-    ("X / Caps Lock", "both sticks in (the prompts' Shift + N)"),
-    ("V, held", "hotwire: both sticks pushed together"),
+    ("C / Middle mouse", "look behind"),
+    ("X / Caps Lock", "both sticks in (the prompts' Shift + C)"),
+    ("V, held", "hotwire; + mouse: turn right stick (break-in)"),
     ("M", "the map"),
-    ("T / Up arrow", "the phone"),
-    ("U O Y / arrows", "the d-pad's other ways"),
-    ("G", "walk; in a car the horn"),
+    ("Up arrow", "the phone"),
+    ("Arrows", "the d-pad's other ways"),
+    ("G", "walk"),
+    ("N in a car", "horn"),
+    ("O, held", "half pressure on the triggers (safe dials, minigames)"),
     ("H", "headlights"),
     ("Z / Q in a car", "radio wheel"),
     ("Arrows in a car", "navigate the phone while WASD drives"),
@@ -140,6 +150,72 @@ const XBOX_KEYS: &[(&str, &str)] = &[
     ("F8 / Option+Esc", "release mouse"),
     ("F10", "this menu"),
 ];
+
+/// The Keys page's name for an action (the title's Default scheme, as the launcher's editor).
+fn action_label(action: &str) -> String {
+    let known = match action {
+        "sprint" => "Jump (A)",
+        "jump" => "Melee / climb (X)",
+        "crouch" => "Sprint (L3)",
+        "reload" => "Crouch / reload (B)",
+        "confirm" => "Confirm (A)",
+        "cancel" => "Back / cancel (B)",
+        "enter_vehicle" => "Enter / exit vehicle (Y)",
+        "interact" => "Interact (d-pad right)",
+        "focus" => "Both sticks in",
+        "spin" => "Hotwire (held)",
+        "shoot_key" => "Shoot",
+        "aim_key" => "Aim",
+        "right_stick_mouse" => "Mouse as right stick",
+        "soft_trigger" => "Half trigger pressure",
+        "look_behind" => "Look behind (R3)",
+        "cover" => "Cover (RB)",
+        "weapon_wheel" => "Weapon wheel (LB)",
+        "view" => "Map / view",
+        "menu" => "Pause / back",
+        _ => {
+            let words = action.replace('_', " ");
+            let mut chars = words.chars();
+            return chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect());
+        }
+    };
+    known.to_owned()
+}
+
+/// The keys of a binding as the page shows them.
+fn keys_text(keys: &str) -> String {
+    if keys.eq_ignore_ascii_case("none") { "unbound".into() } else { keys.to_owned() }
+}
+
+/// The keys and mouse buttons down at this poll (`crate::modules::gameinput`, before [`input`]), for the key editor.
+pub fn raw_keys(down: &[u8]) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let fresh: Vec<u8> = down.iter().copied().filter(|vk| !s.menu.raw.contains(vk)).collect();
+    s.menu.fresh = fresh;
+    s.menu.raw.clear();
+    s.menu.raw.extend_from_slice(down);
+}
+
+/// Binds the Keys page's selected action to `keys` (`None`: its default), with a line saying so.
+fn bind_selected(s: &mut State, keys: Option<&str>) {
+    let at = s.menu.cursor[KEYS_PAGE].min(s.menu.binds.len().saturating_sub(1));
+    let Some(bind) = s.menu.binds.get(at).cloned() else { return };
+    let label = action_label(bind.action);
+    s.menu.note = Some(match crate::modules::gameinput::set_key_binding(bind.action, keys) {
+        Ok(()) => {
+            let now = keys.unwrap_or(bind.default);
+            format!("{label}: {}. In use when you close this menu.", keys_text(&now.to_ascii_uppercase()))
+        }
+        Err(e) => format!("{label} not changed: controls.ini not written ({e})."),
+    });
+    s.menu.binds = crate::modules::gameinput::key_bindings().unwrap_or_default();
+}
+
+/// The Keys page edits bindings (the PC layout) rather than listing keys.
+fn keys_editable(s: &State) -> bool {
+    !s.menu.binds.is_empty()
+}
 
 fn key_lines() -> &'static [(&'static str, &'static str)] {
     if crate::modules::gameinput::xbox_layout() { XBOX_KEYS } else { KEY_LINES }
@@ -224,17 +300,50 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
             return true;
         }
     }
+    let fresh = std::mem::take(&mut s.menu.fresh);
     if pressed & TOGGLE != 0 {
         if s.menu.open {
             close(s);
         } else {
             s.menu.open = true;
+            s.menu.binds = crate::modules::gameinput::key_bindings().unwrap_or_default();
             show(s);
         }
         return true;
     }
     if !s.menu.open {
         return false;
+    }
+    if s.menu.capture {
+        // The first key or button pressed after Enter binds; Esc (or a pad's B) cancels. F10 is the menu's.
+        if let Some(name) = fresh
+            .iter()
+            .filter(|vk| !matches!(vk, 0x1B | 0x79))
+            .find_map(|&vk| crate::modules::gameinput::key_name(vk))
+        {
+            s.menu.capture = false;
+            bind_selected(s, Some(name));
+            show(s);
+        } else if pressed & BACK != 0 {
+            s.menu.capture = false;
+            s.menu.note = None;
+            show(s);
+        }
+        s.menu.repeat = None;
+        return true;
+    }
+    if s.menu.page == KEYS_PAGE && keys_editable(s) {
+        // Backspace puts the selected action back to its default; Delete unbinds it.
+        if fresh.contains(&0x08) {
+            bind_selected(s, None);
+            show(s);
+            return true;
+        }
+        if fresh.contains(&0x2E) {
+            bind_selected(s, Some("NONE"));
+            show(s);
+            return true;
+        }
     }
     let now = Instant::now();
     let mut act = pressed;
@@ -272,6 +381,7 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
 
 fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.capture = false;
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
@@ -287,6 +397,33 @@ fn inactive(target: Target) -> bool {
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == KEYS_PAGE && keys_editable(s) {
+        let n = s.menu.binds.len();
+        let at = s.menu.cursor[page].min(n - 1);
+        s.menu.note = None;
+        if act & UP != 0 {
+            s.menu.cursor[page] = (at + n - 1) % n;
+        } else if act & DOWN != 0 {
+            s.menu.cursor[page] = (at + 1) % n;
+        } else if act & (LEFT | PREV_PAGE) != 0 {
+            s.menu.page = page - 1;
+        } else if act & (RIGHT | NEXT_PAGE) != 0 {
+            s.menu.page = (page + 1) % s.menu.pages().len();
+        } else if act & CONFIRM != 0 {
+            s.menu.capture = true;
+        } else if act & BACK != 0 {
+            close(s);
+            return;
+        }
+        let at = s.menu.cursor[page];
+        let top = &mut s.menu.top[page];
+        if at < *top {
+            *top = at;
+        } else if at >= *top + VISIBLE {
+            *top = at + 1 - VISIBLE;
+        }
+        return;
+    }
     if page == KEYS_PAGE {
         let last_top = key_lines().len().saturating_sub(VISIBLE);
         let top = &mut s.menu.top[page];
@@ -448,9 +585,12 @@ fn show(s: &State) {
             s.menu.usb,
             std::env::var("WINMAC_DUALSENSE_USB_VOLUME").as_deref() == Ok("1"),
         ),
+        None if keys_editable(s) => ("Your keys. Enter rebinds; a change works when you close this menu.", Tone::Dim),
         None => ("Default keys; controls.ini in the save folder changes them.", Tone::Dim),
     };
-    let count = if page == KEYS_PAGE {
+    let count = if page == KEYS_PAGE && keys_editable(s) {
+        format!("{}/{}", at.min(s.menu.binds.len() - 1) + 1, s.menu.binds.len())
+    } else if page == KEYS_PAGE {
         format!("{}/{}", (top + VISIBLE).min(key_lines().len()), key_lines().len())
     } else {
         format!("{}/{}", at + 1, list.len())
@@ -458,6 +598,10 @@ fn show(s: &State) {
     rows.push(row(Band::Plain, vec![span(1, about_page, tone), span(WHEN_AT + 6, count, Tone::Dim)]));
     rows.push(row(Band::Plain, vec![span(1, DONT_TOUCH, Tone::Later)]));
     rows.push(rule());
+    if page == KEYS_PAGE && keys_editable(s) {
+        show_bindings(s, rows);
+        return;
+    }
     if page == KEYS_PAGE {
         for slot in 0..VISIBLE {
             let spans = key_lines().get(top + slot).map_or_else(Vec::new, |(key, what)| {
@@ -541,6 +685,48 @@ fn show(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+/// The Keys page as an editor: each action, its keys, and "yours" where the player set them.
+fn show_bindings(s: &State, mut rows: Vec<Row>) {
+    let binds = &s.menu.binds;
+    let at = s.menu.cursor[KEYS_PAGE].min(binds.len() - 1);
+    let top = s.menu.top[KEYS_PAGE];
+    for slot in 0..VISIBLE {
+        let Some(bind) = binds.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = top + slot == at;
+        let value = if selected && s.menu.capture { "< press a key >".to_owned() } else { keys_text(&bind.keys) };
+        let mut spans = vec![
+            span(LABEL_AT, action_label(bind.action), if selected { Tone::Heading } else { Tone::Text }),
+            span(value_at(Page::Controls), value, Tone::Value),
+        ];
+        if bind.own {
+            spans.push(span(WHEN_AT, "yours", Tone::Later));
+        }
+        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+    }
+    rows.push(rule());
+    let bind = &binds[at];
+    let mut about = vec![format!("Default: {}.", keys_text(&bind.default.to_ascii_uppercase()))];
+    about.push("On-screen button prompts show changed keys from the next start.".into());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    for _ in 0..EFFECT_ROWS {
+        rows.push(row(Band::Plain, Vec::new()));
+    }
+    rows.push(row(Band::Plain, vec![span(1, s.menu.note.clone().unwrap_or_default(), Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.capture {
+        "Press the new key or mouse button   Esc/B cancel"
+    } else {
+        "Up/Down move   Enter rebind   Backspace default   Delete unbind   Esc close"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
 }
 
 #[cfg(test)]

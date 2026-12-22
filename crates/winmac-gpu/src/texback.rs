@@ -745,9 +745,44 @@ impl MetalTarget {
 }
 
 /// Pooled Metal read-back buffers (64 KiB-aligned so they suballocate from
-/// `buf_heaps` without dirtying `MTLResidencySet`): `(alloc_bytes, handle, cpu)`.
+/// `buf_heaps` without dirtying `MTLResidencySet`): `(alloc_bytes, handle, cpu, idle_since)`.
 #[cfg(windows)]
-static METAL_FREE: Mutex<Vec<(usize, crate::metal::Handle, usize)>> = Mutex::new(Vec::new());
+static METAL_FREE: Mutex<Vec<(usize, crate::metal::Handle, usize, u64)>> = Mutex::new(Vec::new());
+
+#[cfg(any(windows, test))]
+fn drain_idle_metal_free<T>(
+    pool: &mut Vec<(usize, T, usize, u64)>,
+    frame: u64,
+    keep: usize,
+    min_idle: u64,
+    max_drop: usize,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    while pool.len() > keep && out.len() < max_drop {
+        let Some(idx) = pool.iter().position(|(_, _, _, since)| frame.saturating_sub(*since) >= min_idle) else {
+            break;
+        };
+        out.push(pool.remove(idx).1);
+    }
+    out
+}
+
+/// Under governor pressure, trims idle Metal read-back buffers above a warm
+/// floor (oldest first, paced per pass) and buries them outside the lock.
+#[cfg(windows)]
+pub(crate) fn trim_metal_free(frame: u64) {
+    const METAL_FREE_PRESSURE_KEEP: usize = 4;
+    const METAL_FREE_IDLE_FRAMES: u64 = 60;
+    const METAL_FREE_TRIM_PER_PASS: usize = 2;
+
+    let dropped = {
+        let mut free = METAL_FREE.lock().unwrap_or_else(|e| e.into_inner());
+        drain_idle_metal_free(&mut free, frame, METAL_FREE_PRESSURE_KEEP, METAL_FREE_IDLE_FRAMES, METAL_FREE_TRIM_PER_PASS)
+    };
+    for handle in dropped {
+        crate::metal::memory::bury(handle);
+    }
+}
 
 /// Recorded Metal GPU->CPU texture copy-back awaiting GPU completion.
 #[cfg(windows)]
@@ -774,7 +809,7 @@ impl Drop for MetalBack {
         if self.buffer != 0 {
             let mut free = METAL_FREE.lock().unwrap_or_else(|e| e.into_inner());
             if free.len() < 32 {
-                free.push((self.alloc_bytes, self.buffer, self.data));
+                free.push((self.alloc_bytes, self.buffer, self.data, crate::frame::current()));
             } else {
                 drop(free);
                 crate::metal::memory::bury(self.buffer);
@@ -832,8 +867,8 @@ pub(crate) fn record_metal(
     let alloc_bytes = bytes.next_multiple_of(65536);
     let (buf_handle, buf_cpu) = {
         let mut free = METAL_FREE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = free.iter().position(|&(cap, _, _)| cap == alloc_bytes) {
-            let (_, h, c) = free.swap_remove(i);
+        if let Some(i) = free.iter().rposition(|&(cap, _, _, _)| cap == alloc_bytes) {
+            let (_, h, c, _) = free.remove(i);
             (h, c)
         } else {
             drop(free);
@@ -1108,5 +1143,27 @@ mod tests {
         assert!(copy.changed(p / PAGE) && copy.changed(p / PAGE + 1), "the copy takes both pages again");
         drop(copy);
         free(p);
+    }
+
+    #[test]
+    fn drain_idle_metal_free_respects_warm_floor_idle_age_and_pacing() {
+        let mut pool = vec![
+            (65536, 10u64, 0, 100),
+            (131072, 20, 0, 110),
+            (65536, 30, 0, 120),
+            (262144, 40, 0, 180),
+            (65536, 50, 0, 190),
+        ];
+        // Too young: nothing drained.
+        assert!(drain_idle_metal_free(&mut pool, 150, 2, 60, 2).is_empty());
+        assert_eq!(pool.len(), 5);
+        // Paced at max_drop=2, oldest first.
+        assert_eq!(drain_idle_metal_free(&mut pool, 180, 2, 60, 2), vec![10, 20]);
+        assert_eq!(pool.len(), 3);
+        // Next pass drains entry 30, then stops at warm floor keep=2.
+        assert_eq!(drain_idle_metal_free(&mut pool, 300, 2, 60, 2), vec![30]);
+        assert_eq!(pool.len(), 2);
+        assert!(drain_idle_metal_free(&mut pool, 400, 2, 60, 2).is_empty());
+        assert_eq!(pool.iter().map(|e| e.1).collect::<Vec<_>>(), vec![40, 50]);
     }
 }

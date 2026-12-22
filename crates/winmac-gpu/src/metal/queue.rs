@@ -114,6 +114,7 @@ enum SubmitJob {
         seq: u64,
         stream: super::Stream,
         staging: Vec<super::texture::Staging>,
+        coalesce_hint: bool,
     },
     Signal {
         fence: usize,
@@ -124,6 +125,7 @@ enum SubmitJob {
         frame: u64,
         size: Option<(u32, u32)>,
         texture: Option<Arc<super::texture::MetalTexture>>,
+        pq: bool,
         overlay: Option<Arc<super::texture::MetalTexture>>,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
@@ -252,49 +254,67 @@ fn note_present_on_submit(frame: u64) {
         return;
     }
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
+    let t = stats_timing_on().then(std::time::Instant::now);
     super::memory::reap(frame, last);
+    if let Some(t) = t {
+        REAP_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Enqueues a present onto the async Metal submit worker so `PresentX` never
 /// stalls the title's render thread waiting for command-buffer encoding or
 /// drawable acquisition; runs synchronously only when attaching or refitting
 /// the window layer (`macdrv->on_main_thread`). `WINMAC_METAL_PRESENT_DEPTH`
-/// presents may be in flight at once (1 unless set).
+/// presents may be in flight at once (1 unless set). `pq`: `texture` is the
+/// title's HDR10 plane (`WINMAC_HDR`).
 pub(crate) fn present(
     frame: u64,
     size: Option<(u32, u32)>,
     texture: Option<Arc<super::texture::MetalTexture>>,
+    pq: bool,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
-    // mac: the auto-exposure's step (`WINMAC_EXPOSURE_REALTIME`).
-    crate::exposure_rate::presented();
+    super::rain_layer::presented();
+    // `WINMAC_WIRE_OVERLAY`: coverage no upscale used this frame goes, unless work held behind a wait may
+    // still bring its upscale.
+    if super::wire_overlay::on()
+        && let Some(s) = try_state()
+        && s.held.is_empty()
+    {
+        super::wire_overlay::presented();
+    }
     let Some(m) = super::metal() else {
         return;
     };
     if !m.has_layer() || frame.is_multiple_of(super::REFIT) {
         flush_submits();
         note_present_on_submit(frame);
-        capture_photo_if_pending(m, texture.as_deref());
+        capture_photo_if_pending(m, texture.as_deref(), pq);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
         let t0 = std::time::Instant::now();
-        m.present(frame, size, tex_h, ov_h);
+        m.present(frame, size, tex_h, pq, ov_h);
         crate::advisor::record_frame(frame, t0.elapsed().as_secs_f64() * 1000.0);
         return;
     }
     {
         let depth = present_depth();
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let wait_start = (*pending >= depth && stats_timing_on()).then(std::time::Instant::now);
         while *pending >= depth {
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
         }
+        if let Some(t) = wait_start {
+            PRESENT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         *pending += 1;
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+    enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay });
 }
 
-/// One-shot full-resolution texture readback for photo mode PNG export.
-fn capture_photo_if_pending(m: &super::Metal, texture: Option<&super::texture::MetalTexture>) {
+/// One-shot full-resolution texture readback for photo mode PNG export. `pq`:
+/// the texture is the title's HDR10 plane, mapped back to SDR at the paper white.
+fn capture_photo_if_pending(m: &super::Metal, texture: Option<&super::texture::MetalTexture>, pq: bool) {
     let Some(sender) = crate::photo::claim_pending() else {
         return;
     };
@@ -342,7 +362,7 @@ fn capture_photo_if_pending(m: &super::Metal, texture: Option<&super::texture::M
                 height: h,
                 pitch: bytes_per_row,
                 format,
-                hdr_paper_white: None,
+                hdr_paper_white: if pq { crate::hdr::paper_white() } else { None },
                 data,
             });
         }
@@ -420,6 +440,7 @@ pub(crate) fn flush_submits() {
 /// anything was finished.
 fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
+    let started = stats_timing_on().then(std::time::Instant::now);
     advance_finished_tokens();
     let done = m.completed();
     let finished: Vec<Owed> = {
@@ -431,10 +452,16 @@ fn complete() -> bool {
         out
     };
     if finished.is_empty() {
+        if let Some(t) = started {
+            COMPLETE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         return false;
     }
     for owed in finished {
         pay(owed);
+    }
+    if let Some(t) = started {
+        COMPLETE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     true
 }
@@ -503,6 +530,10 @@ fn pump(s: &mut State) -> u32 {
                 if !prelude.is_empty() {
                     batch_words.stream(prelude);
                 }
+                // `WINMAC_WIRE_OVERLAY`: the frame's first wire coverage starts from none.
+                if let Some(clear) = segment.wire_cover.and_then(super::wire_overlay::submitted) {
+                    batch_words.stream(clear);
+                }
                 // The title addresses it names, where they are mapped now;
                 // skip re-resolution when no active mapping changed since recording
                 // (segment.pins already holds every wrap resolved at recording time).
@@ -512,11 +543,16 @@ fn pump(s: &mut State) -> u32 {
                 {
                     None
                 } else {
+                    let t = stats_timing_on().then(std::time::Instant::now);
                     let (res, resolved_pins) = super::memory::collecting(|| {
                         segment.stream.resolved(|va, len, root_view| {
                             if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
                         })
                     });
+                    if let Some(t) = t {
+                        RESOLVE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        RESOLVE_SEGS.fetch_add(1, Ordering::Relaxed);
+                    }
                     o.pins.extend_from(resolved_pins);
                     res
                 };
@@ -529,11 +565,34 @@ fn pump(s: &mut State) -> u32 {
                 }
                 any_commands = true;
             }
+            // `WINMAC_WIRE_OVERLAY`: the frame's wire coverage, over the output of the upscale this segment
+            // ends with.
+            if let Some(resolve) = segment.wire_resolve.as_ref().and_then(super::wire_overlay::resolve) {
+                batch_words.stream(resolve);
+                any_commands = true;
+            }
             o.segments.push(segment);
         }
         if !o.writes.is_empty() {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
+        }
+        // Drain any GPU-ordered page-table or deferred-forget descriptor patches
+        // queued after `upload_viewed()` (or before a held segment became ready)
+        // directly onto the front of this batch while holding `BUILDING.read()`.
+        let want_pages = super::pages::has_pending_gpu_patches();
+        let want_late = !crate::descriptor::metal::late_entries() && crate::descriptor::metal::has_late();
+        if want_pages || want_late {
+            let mut patch_stream = super::Stream::default();
+            if want_late {
+                o.staging.extend(crate::descriptor::metal::take_late(&mut patch_stream));
+            }
+            if want_pages {
+                o.staging.extend(super::pages::take_gpu_patches(&mut patch_stream));
+            }
+            if !patch_stream.is_empty() {
+                batch_words = batch_words.prepend(patch_stream);
+            }
         }
         enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
     };
@@ -631,17 +690,46 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
+    let timed = stats_timing_on();
+    if timed {
+        EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
+    let t_bm = timed.then(std::time::Instant::now);
     super::pages::drain_bitmap();
+    if let Some(t) = t_bm {
+        BITMAP_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
+    let t_sub = timed.then(std::time::Instant::now);
     let _ = super::memory::drain_subsumed_wraps();
-    crate::descriptor::sync_heaps();
-    if super::memory::drain_subsumed_wraps() {
-        crate::descriptor::sync_heaps();
+    if let Some(t) = t_sub {
+        SUB_DRAIN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+    let t_sync = timed.then(std::time::Instant::now);
+    crate::descriptor::sync_heaps();
+    if let Some(t) = t_sync {
+        SYNC_HEAPS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let t_sub2 = timed.then(std::time::Instant::now);
+    let need_resync = super::memory::drain_subsumed_wraps();
+    if let Some(t) = t_sub2 {
+        SUB_DRAIN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    if need_resync {
+        let t_sync2 = timed.then(std::time::Instant::now);
+        crate::descriptor::sync_heaps();
+        if let Some(t) = t_sync2 {
+            SYNC_HEAPS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+    let t_shadow = timed.then(std::time::Instant::now);
     crate::descriptor::metal::refresh_shadow_typed();
+    if let Some(t) = t_shadow {
+        SHADOW_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     upload_viewed();
     complete();
     let mut s = state();
@@ -659,6 +747,64 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
 pub(crate) fn stats_timing_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("WINMAC_METAL_STATS").is_some_and(|v| v != "0"))
+}
+
+/// Per-phase CPU time and count accumulators gated behind [`stats_timing_on`].
+static EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
+static BITMAP_NS: AtomicU64 = AtomicU64::new(0);
+static SYNC_HEAPS_NS: AtomicU64 = AtomicU64::new(0);
+static SUB_DRAIN_NS: AtomicU64 = AtomicU64::new(0);
+static SHADOW_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_FULL_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_UNTRIED_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_UNTRIED_CALLS: AtomicU64 = AtomicU64::new(0);
+static RESOLVE_NS: AtomicU64 = AtomicU64::new(0);
+static RESOLVE_SEGS: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_NS: AtomicU64 = AtomicU64::new(0);
+static REAP_NS: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Per-frame Rust-side Metal queue phase breakdown reported every 5 s when
+/// `WINMAC_METAL_STATS=1` is set.
+pub(crate) struct PhaseStats {
+    pub(crate) exec: f64,
+    pub(crate) bitmap_ms: f64,
+    pub(crate) sync_ms: f64,
+    pub(crate) sub_ms: f64,
+    pub(crate) shadow_ms: f64,
+    pub(crate) up_full_ms: f64,
+    pub(crate) up_un_ms: f64,
+    pub(crate) up_un_calls: f64,
+    pub(crate) resolve_ms: f64,
+    pub(crate) resolve_segs: f64,
+    pub(crate) comp_ms: f64,
+    pub(crate) reap_ms: f64,
+    pub(crate) sub_wait_ms: f64,
+    pub(crate) present_wait_ms: f64,
+}
+
+/// Drains the phase accumulators and returns per-frame averages over `frames`.
+pub(crate) fn take_phase_stats(frames: f64) -> PhaseStats {
+    let f = frames.max(1.0);
+    let ms = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let cnt = |c: &AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / f;
+    PhaseStats {
+        exec: cnt(&EXEC_CALLS),
+        bitmap_ms: ms(&BITMAP_NS),
+        sync_ms: ms(&SYNC_HEAPS_NS),
+        sub_ms: ms(&SUB_DRAIN_NS),
+        shadow_ms: ms(&SHADOW_NS),
+        up_full_ms: ms(&UPLOAD_FULL_NS),
+        up_un_ms: ms(&UPLOAD_UNTRIED_NS),
+        up_un_calls: cnt(&UPLOAD_UNTRIED_CALLS),
+        resolve_ms: ms(&RESOLVE_NS),
+        resolve_segs: cnt(&RESOLVE_SEGS),
+        comp_ms: ms(&COMPLETE_NS),
+        reap_ms: ms(&REAP_NS),
+        sub_wait_ms: ms(&SUBMIT_WAIT_NS),
+        present_wait_ms: ms(&PRESENT_WAIT_NS),
+    }
 }
 
 /// CPU time in [`upload_viewed`] (ns).
@@ -692,7 +838,12 @@ fn upload_viewed() {
             true
         }
     };
-    if !full && !super::texture::has_untried() && !crate::descriptor::metal::has_late() && !crate::mips::has_ops() {
+    if !full
+        && !super::texture::has_untried()
+        && !crate::descriptor::metal::has_late()
+        && !super::pages::has_pending_gpu_patches()
+        && !crate::mips::has_ops()
+    {
         return;
     }
     if super::metal().is_none() {
@@ -710,14 +861,28 @@ fn upload_viewed() {
     if crate::mips::on() {
         staging.extend(super::mipcard::drain(&mut uploads));
     }
-    // `WINMAC_METAL_LATE_ENTRIES`: after the uploads, the entries of slots that waited for them.
-    staging.extend(crate::descriptor::metal::take_late(&mut uploads));
-    UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    UPLOAD_ALL_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    // `WINMAC_METAL_LATE_ENTRIES` and deferred-forget descriptor patches: after the uploads, the entries
+    // of slots that waited for them, followed by any GPU-ordered page-table patches.
+    let late_staging = crate::descriptor::metal::take_late(&mut uploads);
+    let page_staging = super::pages::take_gpu_patches(&mut uploads);
+    let coalesce_hint = late_staging.is_some() || page_staging.is_some() || crate::descriptor::metal::late_entries();
+    staging.extend(late_staging);
+    staging.extend(page_staging);
+    let elapsed = started.elapsed().as_nanos() as u64;
+    UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
+    UPLOAD_ALL_NS.fetch_add(elapsed, Ordering::Relaxed);
+    if stats_timing_on() {
+        if full {
+            UPLOAD_FULL_NS.fetch_add(elapsed, Ordering::Relaxed);
+        } else {
+            UPLOAD_UNTRIED_NS.fetch_add(elapsed, Ordering::Relaxed);
+            UPLOAD_UNTRIED_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if uploads.is_empty() {
         return;
     }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging, coalesce_hint });
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was
@@ -800,13 +965,17 @@ fn workers() {
             loop {
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+                    let wait_start = (q.is_empty() && stats_timing_on()).then(std::time::Instant::now);
                     while q.is_empty() {
                         q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
+                    if let Some(t) = wait_start {
+                        SUBMIT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
                     let first = q.pop_front().unwrap();
-                    // `WINMAC_METAL_LATE_ENTRIES`: `execute` enqueues its batch right after
-                    // its uploads: wait for it rather than commit the uploads alone.
-                    if matches!(first, SubmitJob::Uploads { .. }) && q.is_empty() && crate::descriptor::metal::late_entries() {
+                    // When uploads carry GPU-ordered patches (or `WINMAC_METAL_LATE_ENTRIES`),
+                    // `execute` enqueues its batch right after: wait briefly to commit them together.
+                    if matches!(first, SubmitJob::Uploads { coalesce_hint: true, .. }) && q.is_empty() {
                         q = SUBMIT_CV.wait_timeout(q, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     let limit = merge_window(&q, wider);
@@ -814,7 +983,7 @@ fn workers() {
                     // and coalesce back-to-back queued non-empty Batches within the window so
                     // steady-state CB count stays low while an idle queue still commits immediately.
                     let mut job = match first {
-                        SubmitJob::Uploads { seq: up_seq, stream, staging }
+                        SubmitJob::Uploads { seq: up_seq, stream, staging, .. }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
                         {
                             let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
@@ -911,7 +1080,7 @@ fn workers() {
                         };
                         record_committed_token(seq, s);
                     }
-                    SubmitJob::Uploads { seq, mut stream, staging } => {
+                    SubmitJob::Uploads { seq, mut stream, staging, .. } => {
                         let res = m.submit(&mut stream);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -952,13 +1121,13 @@ fn workers() {
                             finish_pending(&[pending_id]);
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, overlay } => {
+                    SubmitJob::Present { frame, size, texture, pq, overlay } => {
                         note_present_on_submit(frame);
-                        capture_photo_if_pending(m, texture.as_deref());
+                        capture_photo_if_pending(m, texture.as_deref(), pq);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
                         let t0 = std::time::Instant::now();
-                        m.present(frame, size, tex_h, ov_h);
+                        m.present(frame, size, tex_h, pq, ov_h);
                         crate::advisor::record_frame(frame, t0.elapsed().as_secs_f64() * 1000.0);
                         drop(texture);
                         drop(overlay);

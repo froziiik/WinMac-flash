@@ -33,7 +33,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
 /// by `read` into this thread's scratch ([`with_records_scratch`]). Records
 /// that cannot be read, whatever part of them `read` wrote before it failed,
 /// are not used: the furthest placement is then the format's furthest.
-/// Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 fn packed_len_read(d0: u32, d1: u32, read: impl FnOnce(&mut [u8]) -> bool) -> u64 {
     let len = (u64::from(d0 & 0x1FFFF) * 16) as usize;
     with_records_scratch(len, |records| {

@@ -1,9 +1,7 @@
 //! The title sends L2 effects on changes, independently of the per-frame
 //! vehicle producer. The slot, effect layout and VEH_BRAKE_HEAVY signature
-//! follow larpcity/larp (GPL-3.0-or-later), 096c1b7e79d50c9a46555b6433cdfea43e3a35c3,
-//! crates/larp-hle/src/modules/gameinput/{playstation,ps5_trigger}.rs.
-//! The additional brake shape follows the labelled capture in
-//! Chris346logo/dualsense-ps5-parity b6f2617. Only named L2 effects can
+//! follow earlier GPL-3.0-or-later projects (see NOTICE).
+//! The additional brake shape follows a labelled capture from the same sources. Only named L2 effects can
 //! sustain a brake stop, and only for the vehicle token observed with them.
 
 use winmac_gpu::dualsense::BrakeHint;
@@ -79,7 +77,7 @@ unsafe fn effects(
     if list.is_null() {
         return clear;
     }
-    // SAFETY: the Series 1.0.2.1 list starts with a pointer and a u32 count.
+    // SAFETY: the supported build's list starts with a pointer and a u32 count.
     let (objects, count) = unsafe {
         (
             list.cast::<*const *const u8>().read_unaligned(),
@@ -229,8 +227,8 @@ mod title {
     }
 
     /// # Safety
-    /// Called only after the Series 1.0.2.1 vehicle observer has verified
-    /// the original hash and call site, before any title thread starts.
+    /// Called only after the vehicle observer has verified its call site,
+    /// before any title thread starts.
     pub(crate) unsafe fn install(
         image: &LoadedImage,
         trace: bool,

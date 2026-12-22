@@ -72,31 +72,33 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 
 ### PC layout (`WINMAC_KEYMAP=pc`, set by the launcher)
 
-After LARP's "Classic PC" profile, for the title's **Default** controller scheme. Click the window to capture the mouse; F6 or Option+Esc gives the cursor back.
+After the "Classic PC" profile of earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)), for the title's **Default** controller scheme. Click the window to capture the mouse; F6 or Option+Esc gives the cursor back.
 
 | Input | On foot |
 |---|---|
 | W A S D, G (held) | Move, walk |
 | Mouse | Camera (direct on supported builds) |
-| Left / right button, or Z for aim | Shoot / aim (RT / LT) |
+| Left / right button | Shoot / aim (RT / LT) |
 | 1 to 8 (top row or keypad) | Weapon wheel slot |
-| Tab (held) + mouse | Weapon wheel; middle click or Q turns its page |
+| Tab (held) + mouse | Weapon wheel; Q or Mouse5 turns its page |
 | Scroll wheel | Cycle weapons (d-pad left / right); while aiming, zoom the camera (up in, down out; letting go of aim ends it) |
 | Shift / Space / Ctrl | Sprint (L3) / jump (A) / crouch (B) |
-| F or E | Interact, enter or leave a vehicle (Y) |
-| Q or middle click | Cover (RB) |
+| F | Enter or leave a vehicle (Y) |
+| E | Interact (d-pad right) |
+| Q or Mouse5 | Cover (RB) |
 | B | Melee (X) |
-| R or Mouse5, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
+| R, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
+| O (held) | Half pressure on the triggers, for minigames that ask for a light trigger |
 | Alt (held) + mouse | Mouse as the right stick, for minigames |
-| N / X or Caps Lock | Look behind (R3) / focus (L3+R3) |
-| V, M, Esc or P | Hotwire, view, menu |
-| Arrows or T / U / O / Y | D-pad (up / down / left / right), including while driving |
+| C or middle click / X or Caps Lock | Look behind (R3) / focus (L3+R3) |
+| V (held), M, Esc or P | Hotwire: the sticks pushed together; move the mouse while holding V to turn the right stick, as R does (break-ins). View, menu |
+| Arrows | D-pad (up / down / left / right), including while driving |
 | Backspace | B in play, including phone and menu prompts |
 | `[` / `]` | Mouse look slower / faster (the F10 Controls page's speed; aim speed, zoom and more are there too) |
 
 With no weapon out, the left button also presses X to fight (F10's "Left click fights").
 
-**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
+**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), N horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
 
 Use **WASD** to drive while the arrows navigate the phone. Up opens the phone and Backspace goes back. The optional `drive_gas`, `drive_brake`, `drive_left` and `drive_right` bindings add extra driving keys and default to `none`.
 
@@ -104,9 +106,9 @@ Use **WASD** to drive while the arrows navigate the phone. Up opens the phone an
 
 **Map:** drag with the left button to pan, scroll to zoom, left click to select and right click to place a waypoint.
 
-In **WinMac.app → Controls → View and edit…**, filter by action or button. Enter comma-separated keys such as `F, E`, use `NONE` to unbind, or click the reset arrow for one row. The PC layout uses these bindings. Save and restart the game. F10’s Keys page lists the defaults.
+In **WinMac.app → Controls → View and edit…**, filter by action or button. Enter comma-separated keys such as `F, E`, use `NONE` to unbind, or click the reset arrow for one row. The PC layout uses these bindings. Save and restart the game. In the game, F10’s Keys page changes them too: pick an action, press Enter, then the new key or mouse button (Esc cancels, Backspace restores the default, Delete unbinds). A change works as soon as the menu closes; the on-screen button prompts show it from the next start. Keys set this way show as "yours", and later default changes leave them alone.
 
-The editor uses `target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/data/controls.ini` by default. Set `WINMAC_CONTROLS_FILE` to override the file. The editor labels actions for the Default scheme. In the file, `sprint` sends A (jump), `jump` sends X (melee), `crouch` sends L3 (sprint) and `reload` sends B (crouch).
+The editor uses `controls.ini` in the saves folder (`~/Library/Application Support/WinMac/Saves` unless moved under **System → Saves**), which Rosetta 2 and Native ARM64 Wine share. Set `WINMAC_CONTROLS_FILE` to override the file. The editor labels actions for the Default scheme. In the file, `sprint` sends A (jump), `jump` sends X (melee), `crouch` sends L3 (sprint) and `reload` sends B (crouch).
 
 The bindings and options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`, `scroll_zoom`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map require a supported game build.
 
@@ -192,7 +194,7 @@ The first DualSense reported by Apple GameController takes slot zero. While it i
 slots are suppressed to avoid duplicate buttons from Wine. Disconnect it to return to Wine. Keyboard
 input and the one-pad setting still work. `WINMAC_HOST_PADS=0` wins. Leave the separate XInput rumble
 switch off. The touchpad click and Create both send View. Options sends Menu. The last 5% of trigger
-travel counts as a full press, following [LarpCity](https://github.com/larpcity/larp/blob/main/crates/larp-hle/src/modules/gameinput/playstation.rs).
+travel counts as a full press.
 For optional swipes and a fixed light color see [tuning](tuning.md).
 
 With native feedback active, the [DualSense tab in F10](tuning.md#dualsense-page) sets grip strength,
@@ -261,15 +263,14 @@ Rebuild the Metal bridge, then opt in for one launch with
 WINMAC_DUALSENSE=1 WINMAC_DUALSENSE_NOTCH=1 WINMAC_DUALSENSE_TRACE=1 tools/macos/repro-native.sh "$GAME"
 ```
 
-This experiment requires native pad input and feedback. At load time WinMac checks the original
-Series 1.0.2.1 hash and the expected call before wrapping one vehicle routine in the mapped image.
+This experiment requires native pad input and feedback. At load time WinMac checks
+the expected call before wrapping one vehicle routine in the mapped image.
 The original routine still runs. WinMac reads the current vehicle state on the same thread and leaves
 the files on disk, throttle input and speed control unchanged. Other builds skip the observer.
 Look for `vehicle R2 observer installed` at startup. With tracing enabled, `vehicle R2 on` and
 `vehicle R2 off` report changes sent to GameController.
 
-The vehicle checks follow [LarpCity](https://github.com/larpcity/larp/blob/9e562c07233a6c14c3f06236d5ee84b26b6dc8f2/crates/larp-loader/src/vehicle_notch.rs)
-and [Vodka](https://github.com/skuza-oss/vodka/blob/b41937665944205050d39aca516887a53b2796c9/crates/larp-loader/src/vehicle_notch.rs).
+The vehicle checks follow earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)).
 On macOS the bridge requests 20% strength in one of Apple's ten trigger zones (index 7, about
 70% of travel). The force you feel can vary. Resistance takes priority over R2 vibration while
 active. The bridge clears it on release, loss of focus, disconnect, shutdown or after 250 ms
@@ -323,8 +324,8 @@ own request in the same update, even if there is no next controller frame. If a 
 remaining delay applies when you accelerate again. Loss of focus, a disconnected
 pad or a mismatched vehicle returns control to the normal driving routine.
 
-The [Windows implementation](https://github.com/Chris346logo/dualsense-ps5-parity/blob/b6f261739eca16390b3cd9b363324d51f6c1f2c7/source-files/crates/larp-hle/src/modules/gameinput/dualsense/limiter.rs)
-provides the driving routine's layout. WinMac checks the original build hash,
+An earlier Windows implementation (see [NOTICE](../NOTICE))
+provides the driving routine's layout. WinMac checks
 both calls and the intervening instructions before changing the mapped image.
 With tracing enabled, look for `adaptive speed limiter installed` at startup.
 During play, `DualSense speed limiter` reports transitions between `Normal`,
@@ -340,7 +341,7 @@ The brake option also checks the original controller handler before observing ef
 in the mapped game. A successful load prints `title effects installed` and `brakes=true`.
 
 While the vehicle observer is active, the exact ten-zone
-[heavy-brake preset](https://github.com/larpcity/larp/blob/096c1b7e79d50c9a46555b6433cdfea43e3a35c3/crates/larp-hle/src/modules/gameinput/playstation.rs#L89-L98)
+heavy-brake preset
 on the left trigger requests the same 20% stop at about 70% travel. The title decides when to
 send it. WinMac does not infer speed, direction or braking from trigger input. An L2 release,
 unrecognized L2 effect, change of vehicle, loss of focus, disconnect or 250 ms without a vehicle
@@ -394,7 +395,7 @@ the first sample at or beyond 70% in a pull. Check the load report separately.
 
 #### Experimental controller observers
 
-Each requires a native DualSense on Series 1.0.2.1. The switches below are optional.
+Each requires a native DualSense on the supported Series build. The switches below are optional.
 Use a matching build of the Metal bridge. The launcher can install the observers before
 the title starts, then the [DualSense page](tuning.md#dualsense-page) controls them live.
 The build check and the expected controller, mixer and camera entries protect other builds.
@@ -415,7 +416,7 @@ vibration. The bridge normalizes strengths, positions and frequency to Apple's
 The physical force and frequency need comparison on a controller. Each side releases
 independently. Non-vehicle effects expire after two seconds without a new request.
 A vehicle stop takes precedence over vibration on its side. The brake observer also
-recognizes the additional [recorded L2 profile](https://github.com/Chris346logo/dualsense-ps5-parity/blob/b6f261739eca16390b3cd9b363324d51f6c1f2c7/source-files/crates/larp-hle/src/modules/gameinput/dualsense/mod.rs#L661-L667).
+recognizes an additional recorded L2 profile.
 Its presence during braking and absence during reverse on this build need a driving test.
 A trigger stop changes the feel only. It does not control road speed.
 
@@ -427,7 +428,7 @@ issue driving commands. Compare one and two fingers while opening and closing th
 then repeat in F10 and check that the menu selection stays still.
 
 **USB haptics.** `WINMAC_DUALSENSE_AUDIO=1` enables the
-[PadHaptics](https://github.com/larpcity/larp/blob/d2713d0ab1993109f5d1fb21a0a79d143f4d66c5/crates/larp-hle/src/modules/gameinput/haptics.rs#L1-L28)
+PadHaptics
 observer and defaults to USB playback. The observer is off by default.
 For a measurement without playback, select **Trace only** or set
 `WINMAC_DUALSENSE_AUDIO_MODE=1`. This mode logs activity, peak and RMS, with timestamps
@@ -456,8 +457,7 @@ to read the USB endpoint, gamepad and available output controls. With just one
 DualSense wired and Bluetooth disconnected, `--compare` sends short left and
 right cues. The comparison makes two nonexclusive HID output requests
 with the emulated rumble flags clear, as described in
-[SDL's PS5 driver](https://github.com/libsdl-org/SDL/blob/main/src/joystick/hidapi/SDL_hidapi_ps5.c)
-and [Vodka's mode change](https://github.com/skuza-oss/vodka/pull/1002).
+[SDL's PS5 driver](https://github.com/libsdl-org/SDL/blob/main/src/joystick/hidapi/SDL_hidapi_ps5.c).
 The test leaves the system output, volume, microphone, triggers and lights alone.
 
 | Cue | What to compare |
@@ -533,7 +533,7 @@ The helper is an optional build. No system service or driver is installed.
 
 #### Wired controller speaker trial
 
-This is opt-in on Series 1.0.2.1. Setup and the launcher updater build the separate
+This is opt-in on the supported Series build. Setup and the launcher updater build the separate
 speaker bridge alongside the standard bridge. For a manual developer build, run
 
 ```sh
@@ -554,7 +554,7 @@ set **USB haptics** to USB and **USB strength** above zero. In F10 switch
 **Controller speaker** on and start with **Speaker volume** 3. A saved F10
 choice wins over its launcher default. The speaker shares the [USB output level](#temporary-usb-volume) with the grips.
 
-The Series 1.0.2.1 trial can mirror voices that the title directs to its
+The supported Series build's trial can mirror voices that the title directs to its
 controller output (selector 6). It adds a mono send after the normal output
 is built. Ordinary dialogue, music and effects are never selected by name or
 taken from the main mix. A call, navigation prompt or minigame cue is only
@@ -627,7 +627,7 @@ stick and trigger positions.
 
 #### PlayStation button pictures
 
-`WINMAC_PROMPTS=playstation` redraws the button icons in memory for Series 1.0.2.1 only.
+`WINMAC_PROMPTS=playstation` redraws the button icons in memory for the supported Series build only.
 It works separately from controller routing, including with a controller read by Wine.
 `WINMAC_PROMPTS=auto` uses native PlayStation symbols, keyboard and mouse key caps or
 the original Xbox symbols according to deliberate input before the one-pad merge.
@@ -639,7 +639,7 @@ and HUD in play. No controller, icon movie or game file is distributed with the 
 
 The icon renderer, format readers and loader helpers are from
 [prex-xo's WinMac port](https://github.com/sahib453/WinMac/pull/21) of
-[LarpCity](https://github.com/larpcity/larp) (GPL-3.0-or-later, commit `a16f0bf` of the WinMac port).
+earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)) (commit `a16f0bf` of the WinMac port).
 Automatic prompts follow the active input and use the PC key bindings.
 
 #### Wine controllers
@@ -681,6 +681,16 @@ With the patch, a failed address asks `mach_vm_region` for the mapping in the wa
 
 `WINMAC_WINE_ADDR=1` (off by default, not measured on a Mac) avoids those scans on an unpatched Wine as well: under Wine `xmem::low_guards` leaves 2.75 GiB of bottom-up slack below 4 GiB (keeping the top ~1 GiB below 4 GiB reserved for 32-bit `XMemVirtualAlloc` requests; `WINMAC_LOW_GUARDS=0` disables the low-address guards), and DirectStorage's whole-section and fallback `xmem` views ask for addresses at or above 2 TiB through `MapViewOfFile3`.
 
+### `ntdll-futex-lock-sleeps.patch`: a held wait-on-address lock no longer stops the game
+
+Wine keeps the waiters of `WaitOnAddress` (which Rust's mutexes and condition variables, SRW locks and Windows condition variables all use) in 256 queues, each behind a lock that only spins. Wine gives a thread of idle priority the lowest macOS priority, so when such a thread is taken off its core with the lock held, the threads waiting for the lock keep the cores busy and it is not run again. On an M4 Pro a title thread of idle priority was caught in `RtlWakeAddressSingle`, waking a DirectStorage worker, with 12 to 14 of the 14 DirectStorage workers in `spin_lock` for the same queue: no frame for about 60 s with every core busy, and 30 s in the title crashed in its own code (`write 0x0` in `crashes.log`). It was caught twice in an hour of play, once during a Time Machine backup and once with none running.
+
+With the patch a waiter spins 1024 times and then sleeps, 50 µs eight times and then 1 ms at a time, so the holder gets a core. Whether a freeze was this one shows in the stacks WinMac writes after 5 s with no frame (`WinMac: no frame for 5 s`): many threads with `ntdll.dll+0x3c4..` or `ntdll.dll+0x3c8..` as their first frame (where `spin_lock` is in CrossOver 26.3's `ntdll.dll` without the patch).
+
+### `setupapi-devinst-lock.patch`: a crash when a controller appears
+
+Wine's setupapi keeps its table of device ids without a lock. Both XInput modules enumerate from threads of their own, so when a controller first appeared one could read the table while the other was making it, and the game ended with `0xc0000005` in `setupapi.dll`. The patch puts a lock around the table. With 24 threads enumerating at once in a fresh process, 6 of 48 processes ended before and 0 of 48 after (M5 Pro, macOS 27.0.1).
+
 ### `coreaudio-follow-default-output.patch`: sound follows the default output
 
 CrossOver's `winecoreaudio.drv` opens each playback stream on the output device that was the default when the stream started (`kAudioUnitSubType_HALOutput` pinned to that `AudioDeviceID`). Plugging in or taking out EarPods, connecting AirPods, or picking another output in Control Center then leaves the title playing to the old device, or to none, until it is restarted. With the patch a playback stream opened on the default device uses `kAudioUnitSubType_DefaultOutput`, which CoreAudio moves to the new default device and resamples on its own; the stream's latency, stream and volume queries ask the unit which device it is on now. `WINMAC_AUDIO_FOLLOW_DEFAULT=0` gives the pinned behaviour back.
@@ -690,6 +700,18 @@ CrossOver's `winecoreaudio.drv` opens each playback stream on the output device 
 Taking out AirPods mid-game, or connecting them after the start, still left the title silent until a restart: a following unit whose device goes away can stop pulling, the title's spatial stream stays full, and the title opens new streams on the endpoint it had at the start, which is either gone (pinned to no device) or still there (pinned to the old device). With the patch every playback stream follows the default output, a following stream starts its unit again whenever the default output changes (`winmac_coreaudio: the default output changed to <id>: stream <p> started again` on stderr), and a request for a playback device that is gone is answered from the default output.
 
 The title's sound reaches macOS's screen recorder (`screencapture -v -A` and ScreenCaptureKit, in a whole-display capture and in a capture of the title's app alone) when **Include System Audio** is ticked in the Options menu of Cmd+Shift+5. ScreenCaptureKit lists the title as an app named `wine` with no bundle identifier, so a recorder that offers apps to pick by bundle identifier (OBS's per-application audio, for one) may not offer it: record the whole display's audio there instead.
+
+### `mmdevapi-spatial-stream-release.patch`: a released spatial stream stops its timer thread
+
+The title plays through Wine's spatial audio (`ISpatialAudioObjectRenderStream`) and reopens that stream often, about a dozen times a minute in play. In CrossOver's `mmdevapi` every spatial audio object holds a reference on its stream, and the title releases the stream before its objects. So each released stream, its audio client and the client's `audio_client_timer` thread stayed alive, the thread waking every 10 ms. After two hours one session held 1506 such threads of 1628 in the process; `sample` showed most of their time in `cthread_yield`, and the process at 190 % CPU while the title was frozen.
+
+With this patch the objects no longer hold the stream. When the title releases it, the audio client and its timer thread stop at once; objects the title still holds keep only the stream's lock and object list, and `GetBuffer` on them returns `SPTLAUDCLNT_E_RESOURCES_INVALIDATED`, which is what Windows answers for a stream that is gone. `tools/macos/tests/mmdevapi-spatial-stream-release.sh` opens a stream with two objects, releases the stream first and checks that the process has no `audio_client_timer` thread left (it needs `x86_64-w64-mingw32-gcc`, from Homebrew's `mingw-w64`). The patch changes `dlls/mmdevapi/spatialaudio.c`; `build-crossover-wine.sh` rebuilds that DLL and puts it in the installed Wine and in `target/wineprefix-play`.
+
+### `winemac-fullscreen-mask-offset.patch`: the green button's full screen is not black
+
+With the game window on an external display to the left of the built-in one (the external at x = -2560 in the virtual screen), the green button's full screen showed black with a strip of the picture 4 points wide at the left edge; Option-green (maximize) was fine. The game kept rendering and the Metal layer was presented at the screen's size: the black is Wine's. When a window covers its monitor and its window rect differs from its visible rect, `macdrv_WindowPosChanged` asks the Cocoa window for black bars (`setMask:`) that cover everything but the window rect. `setMask:` draws in the content view's coordinates, whose origin is the visible rect's, but the window rect is in the virtual screen's: here the stand-in window, captioned, had its frame hanging 4 points outside the screen, so Wine asked for bars, and the hole landed at the virtual screen's x = -2564 to 4, that is, 4 points of the view. The code is the same in upstream Wine.
+
+With this patch the hole is the window rect offset by the visible rect's origin, so a window whose frame hangs outside its monitor gets no bars and one in an emulated display mode smaller than its monitor gets them around it. The patch changes `dlls/winemac.drv/window.c`; `build-crossover-wine.sh` rebuilds `winemac.so` (the Mac driver's Unix library) and installs it.
 
 ### `coreaudio-underrun-cushion.patch`: the output stream says when it ran dry
 
@@ -736,7 +758,9 @@ starvation, not a count of audible glitches or CoreAudio underruns.
 
 ### Rebuilding after a patch changes
 
-`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those four. A patch that changes anything outside `server/`, `dlls/ntdll/unix/` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
+`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `ntdll.dll`, `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/ntdll/sync.c` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
+
+`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus), `winecoreaudio.so` (the CoreAudio driver) and `winemac.so` (the Mac driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/winecoreaudio.drv/coreaudio.c` and `dlls/winemac.drv/window.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
 
 `tools/macos/patches-optional` holds patches applied only on request (`WINMAC_WINE_XBOX_BLE=1`, below).
 
@@ -984,8 +1008,9 @@ Each switch is read from the environment when the title starts. "Default" is the
 | --- | --- |
 | `WINMAC_SET=<name>` | `tools/macos/winmac.sh` sets the switches listed in `tools/macos/sets/<name>.txt` (one `NAME=value` a line) before it starts the title, and prints the values that apply. A variable already set in the environment wins over the set. `16gb` holds the switches 16 GB Macs need for the world (fault tracking, the hang watchdog off, shader containers on disk, and earlier texture eviction: `WINMAC_METAL_GOVERNOR=1` on native Metal, `WINMAC_RAM_LOW`, `WINMAC_RAM_FREE` and `WINMAC_EVICT_HEAP_UAV` on the D3DMetal host). |
 | `WINMAC_NO_HANG_WATCHDOG=1` | Turns off the title's hang watchdog. Once a second it crashes the title on purpose when a thread's heartbeat is too old or the main thread has not finished a frame for 30 checks, and a world load from slow storage outlasts that. Only in the build it was written for, and only where the original bytes match. |
-| `WINMAC_RANGE_FIX=0` | Leaves out the range allocator fix (on by default, the build it was written for only, where the original bytes match). The title's slot ensure reads a slot's sizes outside the allocator's lock, so two workers can both overwrite a live node: the free lists take a cycle (a hang) or a link becomes -1 (a crash far outside the array). The fix runs the slot ensure under the allocator's own recursive lock and never takes -1 for a free node. Ported from larp-macos (GPL-3.0-or-later). |
-| `WINMAC_RAIN_RANGE_FIX=0` | Leaves out the rain height range fix (on by default, same conditions). In rain the height-map build read the rain volume's top and bottom after the next tick may have written the next frame's, so ground fog jumped for a frame whenever the range changed; the pair is now copied when the rain phase prepares and the build reads the copy. Ported from larp-macos (GPL-3.0-or-later). |
+| `WINMAC_RANGE_FIX=0` | Leaves out the range allocator fix (on by default, the build it was written for only, where the original bytes match). The title's slot ensure reads a slot's sizes outside the allocator's lock, so two workers can both overwrite a live node: the free lists take a cycle (a hang) or a link becomes -1 (a crash far outside the array). The fix runs the slot ensure under the allocator's own recursive lock and never takes -1 for a free node. Ported from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)). |
+| `WINMAC_HANDLE_FIX=1` | Opt-in fix (off by default, the supported build only, where the original bytes match) for the instance handle-table freeze. Replaces the title emptier's non-atomic guard-word read and store-zero with atomic claim/release + reader exclusion, and skips missing handles after a brief retry instead of probing forever. Adapted from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)). |
+| `WINMAC_RAIN_RANGE_FIX=0` | Leaves out the rain height range fix (on by default, same conditions). In rain the height-map build read the rain volume's top and bottom after the next tick may have written the next frame's, so ground fog jumped for a frame whenever the range changed; the pair is now copied when the rain phase prepares and the build reads the copy. Ported from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)). |
 | `WINMAC_DSTORAGE_WORKERS=<n>` | Reads with `n` workers (1 to 256) instead of one per core, for storage with a long wait per read such as a network share. |
 | `WINMAC_READ_STATS=1` | Logs the requests and bytes read from each file, every 30 seconds, for the 30 most read. It shows which files a slow share serves most, so you can copy those to fast local storage. |
 | `WINMAC_EVICT_HEAP_UAV=1` | D3DMetal host only (nothing reads it with `WINMAC_GPU=metal`). Lets textures viewed for unordered access in shader-visible heaps be given up until a shader writes through a heap, then made again. About 1.5 GB on an 8 GB Mac. |

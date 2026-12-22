@@ -1,7 +1,7 @@
-//! Two fixes of the title's own races, for the supported build (1.0.2.1)
-//! only, ported from larp-macos (`apps/larp/src/hooks.rs`, GPL-3.0-or-later):
+//! Two fixes of the title's own races, for the supported build
+//! only, ported from earlier GPL-3.0-or-later projects (see NOTICE):
 //!
-//! - The range allocator (larp issue #395; first by vMohammad24 in
+//! - The range allocator (first by vMohammad24 in
 //!   Victory-xmem PR #466). Its slot ensure reads a slot's two sizes outside
 //!   the allocator's lock, so two workers can both pass the size test and
 //!   overwrite a live node: the free lists take a cycle (a walker spins, the
@@ -22,8 +22,6 @@
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-/// The retail build these offsets are for (1.0.2.1, the BLAKE3 of the exe).
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// `slot_ensure(this, size, slot) -> usize`: push rsi, rdi, rbp, rbx ; sub
 /// rsp, 28h ; mov ebp, [r8+4] ; mov rdi, r8.
@@ -60,17 +58,14 @@ fn wanted(var: &str) -> bool {
     !matches!(std::env::var(var).ok().as_deref().map(str::trim), Some("0" | "off" | "false" | "no"))
 }
 
-/// Places both fixes in the image at `base` (BLAKE3 `blake3_hex`) when it is
-/// build 1.0.2.1. On by default; `WINMAC_RANGE_FIX=0` and
+/// Places both fixes in the image at `base` where the bytes they replace
+/// match. On by default; `WINMAC_RANGE_FIX=0` and
 /// `WINMAC_RAIN_RANGE_FIX=0` leave each out.
 ///
 /// # Safety
 /// `base` is the mapped title image; no title thread runs yet.
 #[cfg(windows)]
-pub unsafe fn install(blake3_hex: &str, base: usize) {
-    if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
-        return;
-    }
+pub unsafe fn install(base: usize) {
     if wanted("WINMAC_RANGE_FIX") {
         // SAFETY: the caller's promise.
         let line = match unsafe { range_allocator(base) } {
@@ -90,7 +85,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 }
 
 #[cfg(not(windows))]
-pub unsafe fn install(_blake3_hex: &str, _base: usize) {}
+pub unsafe fn install(_base: usize) {}
 
 type LockFn = unsafe extern "system" fn(usize);
 type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;

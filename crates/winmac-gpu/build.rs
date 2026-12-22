@@ -4,12 +4,6 @@ use std::{env, path::PathBuf, process::Command};
 // so the DXC path is not built or tested there: it is checked by hand with the
 // ignored test `hardware_uses_precompiled_clamp` (see docs/macos.md).
 fn main() {
-    let name = concat!("WinMac v", env!("CARGO_PKG_VERSION"));
-    let title = match git_revision() {
-        Some(revision) => format!("{name} | {revision}"),
-        None => name.to_owned(),
-    };
-    println!("cargo:rustc-env=WINMAC_WINDOW_TITLE={title}");
     println!("cargo:rustc-check-cfg=cfg(winmac_dxc_clamp)");
     println!("cargo:rustc-check-cfg=cfg(winmac_dxc_metal)");
     println!("cargo:rerun-if-env-changed=WINMAC_HELPER_DXC");
@@ -80,6 +74,7 @@ fn main() {
         ("ms_6_6", "ms_main", "metal-draw-ms.dxil"),
         ("vs_6_6", "vs_rect", "metal-draw-rect.dxil"),
         ("ps_6_6", "ps_dual", "metal-draw-dual.dxil"),
+        ("ps_6_6", "ps_drop", "metal-draw-drop.dxil"),
         ("vs_6_6", "vs_input", "metal-draw-input.dxil"),
     ] {
         compile(profile, entry, std::path::Path::new("src/metal/draw-test.hlsl"), dst);
@@ -87,28 +82,4 @@ fn main() {
     println!("cargo:rustc-cfg=winmac_dxc_metal");
     compile("cs_6_0", "main", std::path::Path::new("src/indirect-clamp.hlsl"), "indirect-clamp.dxil");
     println!("cargo:rustc-cfg=winmac_dxc_clamp");
-}
-
-/// Watch both HEAD (branch switches) and its ref (new commits), including in linked worktrees.
-fn git_revision() -> Option<String> {
-    fn git(args: &[&str]) -> Option<String> {
-        let output = Command::new("git").args(args).output().ok()?;
-        output.status.success().then_some(())?;
-        Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
-    }
-
-    // A source archive may be unpacked inside an unrelated repository.
-    if !std::path::Path::new("../../.git").exists() {
-        return None;
-    }
-    let head = git(&["rev-parse", "--git-path", "HEAD"])?;
-    println!("cargo:rerun-if-changed={head}");
-    let hash = git(&["rev-parse", "--short=7", "HEAD"])?;
-    let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"]) else {
-        return Some(format!("{hash} (detached)"));
-    };
-    let path = git(&["rev-parse", "--git-path", &reference])?;
-    println!("cargo:rerun-if-changed={path}");
-    let branch = reference.strip_prefix("refs/heads/")?;
-    Some(format!("{hash} ({branch})"))
 }
