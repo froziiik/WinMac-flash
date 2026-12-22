@@ -23,17 +23,23 @@ fn main() {
         );
     }
     let lib = root.join("lib");
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let mut files = vec![
+        lib.join("utils.c"),
+        lib.join("deflate_decompress.c"),
+        lib.join("zlib_decompress.c"),
+        lib.join("adler32.c"),
+    ];
+    // Only the target's own: ARM64EC's clang also defines `__x86_64__`, but cannot build the x86 file.
+    match target_arch.as_str() {
+        "x86" | "x86_64" => files.push(lib.join("x86").join("cpu_features.c")),
+        "arm" | "aarch64" | "arm64ec" => files.push(lib.join("arm").join("cpu_features.c")),
+        _ => {}
+    }
     cc::Build::new()
         .include(&root)
         .std("c11")
-        .files([
-            lib.join("utils.c"),
-            lib.join("x86").join("cpu_features.c"),
-            lib.join("arm").join("cpu_features.c"),
-            lib.join("deflate_decompress.c"),
-            lib.join("zlib_decompress.c"),
-            lib.join("adler32.c"),
-        ])
+        .files(files)
         .warnings(false)
         .opt_level(2)
         .compile("winmac_deflate");

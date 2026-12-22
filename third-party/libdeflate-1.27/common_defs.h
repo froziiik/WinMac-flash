@@ -73,13 +73,16 @@
 #    define ARCH_X86_64
 #  elif defined(_M_IX86)
 #    define ARCH_X86_32
-#  elif defined(_M_ARM64)
+#  elif defined(_M_ARM64) || defined(_M_ARM64EC)
 #    define ARCH_ARM64
 #  elif defined(_M_ARM)
 #    define ARCH_ARM32
 #  endif
 #else
-#  if defined(__x86_64__)
+   /* WinMac: ARM64EC compilers also define __x86_64__. */
+#  if defined(__arm64ec__)
+#    define ARCH_ARM64
+#  elif defined(__x86_64__)
 #    define ARCH_X86_64
 #  elif defined(__i386__)
 #    define ARCH_X86_32
