@@ -1,5 +1,5 @@
-//! DirectStorage RFC 1950 zlib inflation backed by vendored `libdeflate` by default,
-//! with `zlib-rs` + SIMD Adler-32 and `miniz_oxide` fallbacks via `WINMAC_DSTORAGE_ZLIB`.
+//! DirectStorage RFC 1950 zlib inflation using `zlib-rs` + SIMD Adler-32 by default;
+//! `WINMAC_DSTORAGE_ZLIB=libdeflate` takes the vendored `libdeflate`, `0` or `miniz` takes `miniz_oxide`.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::RefCell;
@@ -21,17 +21,19 @@ fn backend() -> Backend {
         let chosen = match std::env::var("WINMAC_DSTORAGE_ZLIB") {
             Ok(v) => {
                 let v = v.trim();
-                if v.is_empty()
-                    || v.eq_ignore_ascii_case("libdeflate")
+                if v.eq_ignore_ascii_case("libdeflate")
                     || v.eq_ignore_ascii_case("deflate")
                 {
                     Backend::Libdeflate
-                } else if v == "1"
+                } else if v.is_empty()
+                    || v == "1"
                     || v.eq_ignore_ascii_case("zlib-rs")
                     || v.eq_ignore_ascii_case("zlib_rs")
                 {
                     Backend::ZlibRs
                 } else if v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off")
                     || v.eq_ignore_ascii_case("miniz")
                     || v.eq_ignore_ascii_case("miniz_oxide")
                 {
@@ -39,12 +41,12 @@ fn backend() -> Backend {
                 } else {
                     tracing::warn!(
                         value = v,
-                        "WINMAC_DSTORAGE_ZLIB: unknown value; using libdeflate"
+                        "WINMAC_DSTORAGE_ZLIB: unknown value; using zlib-rs"
                     );
-                    Backend::Libdeflate
+                    Backend::ZlibRs
                 }
             }
-            Err(_) => Backend::Libdeflate,
+            Err(_) => Backend::ZlibRs,
         };
         tracing::info!(?chosen, "dstorage: zlib inflate backend");
         chosen
