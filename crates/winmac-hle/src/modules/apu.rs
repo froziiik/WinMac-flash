@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use opus_pure::OpusDecoder;
 
-/// Opus decoder backend: vendored `libopus` by default, or `opus-pure` when `WINMAC_OPUS=pure`.
+/// Opus decoder backend: `opus-pure` by default, or the vendored `libopus` when `WINMAC_OPUS=libopus`.
 enum Decoder {
     Lib(winmac_opus::Decoder),
     Pure(OpusDecoder),
@@ -27,15 +27,15 @@ enum Decoder {
 fn use_libopus() -> bool {
     static LIBOPUS: OnceLock<bool> = OnceLock::new();
     *LIBOPUS.get_or_init(|| {
-        let pure = std::env::var("WINMAC_OPUS").is_ok_and(|v| {
+        let lib = std::env::var("WINMAC_OPUS").is_ok_and(|v| {
             let v = v.trim();
-            v == "0" || v.eq_ignore_ascii_case("pure") || v.eq_ignore_ascii_case("opus-pure")
+            v == "1" || v.eq_ignore_ascii_case("libopus")
         });
         tracing::info!(
-            backend = if pure { "opus-pure" } else { "libopus" },
+            backend = if lib { "libopus" } else { "opus-pure" },
             "apu: Opus decoder backend"
         );
-        !pure
+        lib
     })
 }
 
