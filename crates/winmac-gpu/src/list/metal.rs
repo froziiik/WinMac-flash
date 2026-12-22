@@ -151,11 +151,12 @@ impl Drop for VisArena {
 }
 
 /// Whether native Metal occlusion queries (`MTLVisibilityResultMode`) are enabled.
-/// Enabled by default; set `WINMAC_METAL_OCCLUSION_QUERIES=0` to fall back to the
+/// Off by default (it cost frame rate on Apple family 10 and under Metal 4); set
+/// `WINMAC_METAL_OCCLUSION_QUERIES=1` for real counts. Without it every query answers the
 /// static `1 << 20` placeholder.
 fn metal_occlusion_queries() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WINMAC_METAL_OCCLUSION_QUERIES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::switch::on("WINMAC_METAL_OCCLUSION_QUERIES"))
 }
 
 /// CPU-to-GPU staging copy for a `CopyTextureRegion` whose source title buffer
@@ -2757,7 +2758,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         r.current.keep.push(target);
         r.note_texback(desc.output);
         if wire_resolve {
-            r.close_with(Vec::new());
+            r.close_with(Vec::new(), true);
         }
     });
     crate::frame_budget::temporal(desc.input_size, desc.output_size);
@@ -4929,8 +4930,8 @@ extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32
         });
         return;
     }
-    // Fallback for non-occlusion queries (timestamps, statistics) or when
-    // `WINMAC_METAL_OCCLUSION_QUERIES=0`.
+    // Fallback for non-occlusion queries (timestamps, statistics) or without
+    // `WINMAC_METAL_OCCLUSION_QUERIES=1`.
     let (what, bytes) = super::query_value(kind);
     for i in 0..u64::from(count) {
         let address = at as u64 + offset + i * bytes;
