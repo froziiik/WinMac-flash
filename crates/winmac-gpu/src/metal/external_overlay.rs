@@ -125,6 +125,16 @@ pub unsafe fn submit(
     });
 }
 
+/// Whether a plugin's menu wants the pointer: mouse look lets it go until it does not.
+#[cfg(windows)]
+pub fn pointer(wanted: bool) {
+    call(ExtOverlayArgs {
+        op: 3,
+        handle: u64::from(wanted),
+        ..Default::default()
+    });
+}
+
 /// Makes the plugin's call, on the presenting thread ahead of the present that shows what it submits.
 #[cfg(windows)]
 pub(crate) fn tick(hwnd: usize, (width, height): (u32, u32)) {

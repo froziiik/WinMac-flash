@@ -1048,6 +1048,7 @@ On native Metal there is no D3D12 swap chain, so a plugin (`WINMAC_MODS=1` or `W
 | `uint64_t winmac_overlay_create_texture(uint32_t width, uint32_t height, const uint8_t *rgba)` | An RGBA8 texture with straight alpha, up to 16384 a side and 512 at a time. Returns its number, or 0. |
 | `void winmac_overlay_destroy_texture(uint64_t texture)` | Gives a texture up. |
 | `void winmac_overlay_submit(float view_width, float view_height, const Vert *, uint32_t, const uint16_t *indices, uint32_t, const Cmd *, uint32_t)` | The triangles shown from the next present on, until the next list. A command count of 0 shows nothing. |
+| `void winmac_overlay_pointer(int32_t wanted)` | 1 while the plugin's menu is open: mouse look lets the pointer go and clicks do not capture it. 0 puts it back as it was. |
 
 `Vert` is Dear ImGui's `ImDrawVert` (20 bytes). `Cmd` is 40 bytes: `float clip[4]` (left, top, right, bottom), `uint64_t texture`, `uint32_t index_count`, `uint32_t first_index`, `int32_t base_vertex` and 4 bytes of padding. The overlay is drawn last, over real and generated frames, inside the picture when it has black bars. Commands that point outside their list are left out. `tick` must return quickly, since the present waits for it, and a plugin that unloads must first end its registration and let a call under way finish.
 

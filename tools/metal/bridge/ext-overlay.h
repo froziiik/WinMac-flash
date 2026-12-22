@@ -3,6 +3,7 @@
 //   op 0: an RGBA8 texture, straight alpha (`width` x `height`, tightly packed at `pixels`); its number in `handle`.
 //   op 1: texture `handle` is given up.
 //   op 2: the list to draw from now on; `cmd_count` 0 draws nothing.
+//   op 3: `handle` 1: a menu wants the pointer, so mouse look lets it go and takes no click; 0: as it was before.
 // Included once by tools/macos/metal-bridge.sh, ahead of draw_panels.
 
 #define EXT_TEXTURES 512
@@ -174,6 +175,12 @@ static NTSTATUS ext_overlay(void *p)
             a->ok = t != nil;
         } else if (a->op == 2) {
             a->ok = ext_set_list(a);
+#ifdef EXT_POINTER // the bridge's mouse look, left out where only the drawing is tested
+        } else if (a->op == 3) {
+            int wanted = a->handle != 0;
+            dispatch_async(dispatch_get_main_queue(), ^{ ext_pointer_main(wanted); });
+            a->ok = 1;
+#endif
         }
     }
     return 0;
