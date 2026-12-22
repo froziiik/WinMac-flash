@@ -712,6 +712,8 @@ pub unsafe fn applying(settings: *mut u8) {
     }
     // SAFETY: the caller's block.
     unsafe { apply_frame_rate(settings) };
+    // SAFETY: the caller's block.
+    unsafe { crate::title_fields::applying(settings) };
     let enabled = match MOTION_BLUR_ENABLED.load(Ordering::Acquire) {
         1 => Some(false),
         2 => Some(true),

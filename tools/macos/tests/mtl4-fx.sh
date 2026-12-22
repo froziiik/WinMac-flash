@@ -281,7 +281,8 @@ static int test_fg4_direct(void) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc != 2) return 2;
+        int clamp_test = (argc == 3 && strcmp(argv[2], "--clamp-test") == 0);
+        if (argc != 2 && !clamp_test) return 2;
         void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
         if (!lib) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 3; }
         uint32_t (**calls)(void *) = dlsym(lib, "__wine_unix_call_funcs");
@@ -305,8 +306,16 @@ int main(int argc, char **argv) {
 
         uint16_t *cp = (uint16_t *)(uintptr_t)b_col.cpu;
         uint16_t h_r = f32_to_f16(0.75f), h_g = f32_to_f16(0.25f), h_b = f32_to_f16(0.50f), h_a = f32_to_f16(1.0f);
-        for (int i = 0; i < 64 * 64; i++) {
-            cp[4 * i + 0] = h_r; cp[4 * i + 1] = h_g; cp[4 * i + 2] = h_b; cp[4 * i + 3] = h_a;
+        uint16_t h_neg = f32_to_f16(-0.5f), h_inf = 0x7c00u, h_nan = 0x7e00u;
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                int i = y * 64 + x;
+                if (clamp_test && x < 32) {
+                    cp[4 * i + 0] = h_neg; cp[4 * i + 1] = h_inf; cp[4 * i + 2] = h_nan; cp[4 * i + 3] = h_a;
+                } else {
+                    cp[4 * i + 0] = h_r; cp[4 * i + 1] = h_g; cp[4 * i + 2] = h_b; cp[4 * i + 3] = h_a;
+                }
+            }
         }
         float *dp = (float *)(uintptr_t)b_dep.cpu;
         for (int i = 0; i < 64 * 64; i++) dp[i] = 0.5f;
@@ -376,19 +385,36 @@ int main(int argc, char **argv) {
         if (atomic_load(&comp) < sa.serial) return 10;
         if (atomic_load(&errs) != 0) { fprintf(stderr, "GPU error count %llu\n", atomic_load(&errs)); return 11; }
 
-        // Check center pixel of temporal and spatial outputs are finite and non-zero.
+        // Check temporal and spatial outputs.
         const uint16_t *t_out = (const uint16_t *)(uintptr_t)b_out.cpu;
         const uint16_t *s_out = (const uint16_t *)((const uint8_t *)(uintptr_t)b_out.cpu + 131072);
-        int mid = (64 * 128 + 64) * 4;
-        float tr = f16_to_f32(t_out[mid]), tg = f16_to_f32(t_out[mid + 1]), tb = f16_to_f32(t_out[mid + 2]);
-        float sr = f16_to_f32(s_out[mid]), sg = f16_to_f32(s_out[mid + 1]), sb = f16_to_f32(s_out[mid + 2]);
-        if (!isfinite(tr) || !isfinite(tg) || !isfinite(tb) || (tr + tg + tb) <= 0.1f) {
-            fprintf(stderr, "temporal output invalid: (%.3f, %.3f, %.3f)\n", tr, tg, tb);
-            return 12;
-        }
-        if (!isfinite(sr) || !isfinite(sg) || !isfinite(sb) || (sr + sg + sb) <= 0.1f) {
-            fprintf(stderr, "spatial output invalid: (%.3f, %.3f, %.3f)\n", sr, sg, sb);
-            return 13;
+        if (clamp_test) {
+            int lmid = (64 * 128 + 32) * 4;
+            int rmid = (64 * 128 + 96) * 4;
+            float lr = f16_to_f32(t_out[lmid]), lg = f16_to_f32(t_out[lmid + 1]), lb = f16_to_f32(t_out[lmid + 2]);
+            float rr = f16_to_f32(t_out[rmid]), rg = f16_to_f32(t_out[rmid + 1]), rb = f16_to_f32(t_out[rmid + 2]);
+            if (!isfinite(lr) || !isfinite(lg) || !isfinite(lb)
+                || lr < -1e-3f || lg < -1e-3f || lb < -1e-3f
+                || lr > 0.05f || lg > 0.05f || lb > 0.05f) {
+                fprintf(stderr, "clamped left output invalid: (%.4f, %.4f, %.4f)\n", lr, lg, lb);
+                return 14;
+            }
+            if (!isfinite(rr) || !isfinite(rg) || !isfinite(rb) || (rr + rg + rb) <= 0.1f) {
+                fprintf(stderr, "clamped right output invalid: (%.4f, %.4f, %.4f)\n", rr, rg, rb);
+                return 15;
+            }
+        } else {
+            int mid = (64 * 128 + 64) * 4;
+            float tr = f16_to_f32(t_out[mid]), tg = f16_to_f32(t_out[mid + 1]), tb = f16_to_f32(t_out[mid + 2]);
+            float sr = f16_to_f32(s_out[mid]), sg = f16_to_f32(s_out[mid + 1]), sb = f16_to_f32(s_out[mid + 2]);
+            if (!isfinite(tr) || !isfinite(tg) || !isfinite(tb) || (tr + tg + tb) <= 0.1f) {
+                fprintf(stderr, "temporal output invalid: (%.3f, %.3f, %.3f)\n", tr, tg, tb);
+                return 12;
+            }
+            if (!isfinite(sr) || !isfinite(sg) || !isfinite(sb) || (sr + sg + sb) <= 0.1f) {
+                fprintf(stderr, "spatial output invalid: (%.3f, %.3f, %.3f)\n", sr, sg, sb);
+                return 13;
+            }
         }
 
         u64 hs[] = { b_col.handle, b_dep.handle, b_mv.handle, b_out.handle, t_col.handle, t_dep.handle, t_mv.handle, t_dst.handle };
@@ -396,7 +422,7 @@ int main(int argc, char **argv) {
             struct release_args ra = { .handle = hs[i] };
             calls[5](&ra);
         }
-        return test_fg4_direct();
+        return clamp_test ? 0 : test_fg4_direct();
     }
 }
 OBJC
@@ -406,6 +432,7 @@ OBJC
     -x objective-c "$TMP/fx_smoke.m" -o "$TMP/fx_smoke"
 
 WINMAC_METAL4_CMD=1 WINMAC_METAL_GPU_TIMES=1 WINMAC_METALFX_FG=1 WINMAC_METAL_NO_CACHE=1 \
+    WINMAC_METALFX_TEMPORAL_CLAMP=0 \
     "$TMP/fx_smoke" "$TMP/out/arm64-unix/winmac_metal.dylib" > "$TMP/fx.log" 2>&1 || {
     cat "$TMP/fx.log"
     exit 1
@@ -419,4 +446,24 @@ if grep -qE 'mtl4 .* failed|MTL4CommandQueueError' "$TMP/fx.log"; then
     exit 1
 fi
 
-echo "mtl4-fx.sh: dual-arch build, WINMAC_HAVE_MTL4=0 check, and live MetalFX 4 GPU test passed"
+# 4. Live GPU tests for WINMAC_METALFX_TEMPORAL_CLAMP=1 across Metal 4 inline, Metal 4->M3 fallback, and Metal 3.
+for mode in m4-inline m4-fallback m3; do
+    case "$mode" in
+        m4-inline)   m4=1; fx4=1 ;;
+        m4-fallback) m4=1; fx4=0 ;;
+        m3)          m4=0; fx4=0 ;;
+    esac
+    WINMAC_METAL4_CMD=$m4 WINMAC_MTL4_FX=$fx4 WINMAC_METALFX_TEMPORAL_CLAMP=1 WINMAC_METAL_NO_CACHE=1 \
+        "$TMP/fx_smoke" "$TMP/out/arm64-unix/winmac_metal.dylib" --clamp-test > "$TMP/clamp-$mode.log" 2>&1 || {
+        echo "temporal clamp test failed ($mode):" >&2
+        cat "$TMP/clamp-$mode.log"
+        exit 1
+    }
+    if grep -qE 'mtl4 .* failed|MTL4CommandQueueError|temporal clamp' "$TMP/clamp-$mode.log"; then
+        echo "temporal clamp test logged error ($mode):" >&2
+        cat "$TMP/clamp-$mode.log"
+        exit 1
+    fi
+done
+
+echo "mtl4-fx.sh: dual-arch build, WINMAC_HAVE_MTL4=0 check, live MetalFX 4 GPU test, and temporal clamp tests passed"

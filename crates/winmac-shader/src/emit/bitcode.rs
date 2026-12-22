@@ -244,6 +244,10 @@ pub(crate) struct Module {
     /// Optional LLVM 3.7 `FastMathMap` flags emitted on floating-point `Op::Bin`
     /// records (`0` = strict IEEE-754; `0x19` = `UnsafeAlgebra | NoSignedZeros | AllowReciprocal`).
     pub fast_math_flags: u64,
+    /// Handles of the host's own tables (the page table of title memory, the view-stride table): the host
+    /// writes them between frames and no shader stores into what is loaded through these handles, so a load
+    /// through one reads the same wherever it stands ([`opt::TABLES`]).
+    pub host_tables: Vec<V>,
 }
 
 impl Module {

@@ -292,6 +292,22 @@ pub(crate) fn view_compatible(of: u64, view: u64) -> bool {
     true
 }
 
+/// Whether `a` and `b` are the linear and sRGB readings of one format: Metal views one as the other without
+/// `MTLTextureUsagePixelFormatView` (checked with the validation layer on macOS 27.2).
+pub(crate) fn srgb_twins(a: u64, b: u64) -> bool {
+    use mtl::*;
+    let (a, b) = (a.min(b), a.max(b));
+    matches!(
+        (a, b),
+        (RGBA8_UNORM, RGBA8_UNORM_SRGB)
+            | (BGRA8_UNORM, BGRA8_UNORM_SRGB)
+            | (BC1_RGBA, BC1_RGBA_SRGB)
+            | (BC2_RGBA, BC2_RGBA_SRGB)
+            | (BC3_RGBA, BC3_RGBA_SRGB)
+            | (BC7_RGBA_UNORM, BC7_RGBA_UNORM_SRGB)
+    )
+}
+
 /// Whether `mtl` (a Metal pixel format) has a depth component.
 pub(crate) fn has_depth(mtl: u64) -> bool {
     matches!(mtl, mtl::DEPTH16_UNORM | mtl::DEPTH32_FLOAT | mtl::DEPTH32_FLOAT_STENCIL8)

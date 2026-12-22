@@ -204,8 +204,84 @@ unsafe impl Send for MetalTexture {}
 // SAFETY: as above.
 unsafe impl Sync for MetalTexture {}
 
+/// `WINMAC_DEPTH_TWIN_POOL=1`: opt-in pool of up to 64 released writable depth
+/// twin planes reused across depth textures of matching shape/format, drained
+/// under memory pressure in `evict_unused`.
+fn depth_twin_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_DEPTH_TWIN_POOL");
+        if on {
+            tracing::info!("WINMAC_DEPTH_TWIN_POOL=1: pooling up to 64 writable depth twin planes");
+        }
+        on
+    })
+}
+
+const MAX_DEPTH_TWIN_POOL: usize = 64;
+static DEPTH_TWIN_POOL: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+
+fn take_pooled_twin(
+    pool: &mut Vec<Arc<MetalTexture>>,
+    kind: u64,
+    fmt: u64,
+    w: u32,
+    h: u32,
+    layers: u32,
+    mips: u32,
+    usage: u64,
+) -> Option<Arc<MetalTexture>> {
+    let pos = pool.iter().position(|p| {
+        p.kind == kind
+            && p.format == fmt
+            && p.width == w
+            && p.height == h
+            && p.depth_or_layers == layers
+            && p.mips == mips
+            && p.usage == usage
+    })?;
+    Some(pool.swap_remove(pos))
+}
+
+fn recycle_depth_twin_planes(
+    pool: &mut Vec<Arc<MetalTexture>>,
+    planes: Vec<Arc<MetalTexture>>,
+    cap: usize,
+) -> Vec<Arc<MetalTexture>> {
+    let mut dropped = Vec::new();
+    for plane in planes {
+        if pool.len() < cap && Arc::strong_count(&plane) == 1 {
+            pool.push(plane);
+        } else {
+            dropped.push(plane);
+        }
+    }
+    dropped
+}
+
+/// Drops all pooled writable depth twin planes outside the pool lock.
+pub(crate) fn drain_depth_twin_pool() {
+    let drained = {
+        let mut pool = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *pool)
+    };
+    drop(drained);
+}
+
 impl Drop for MetalTexture {
     fn drop(&mut self) {
+        if depth_twin_pool_on()
+            && let Some(Some(twin)) = self.twin.take()
+        {
+            let leftover = {
+                let mut pool = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                recycle_depth_twin_planes(&mut pool, twin.planes, MAX_DEPTH_TWIN_POOL)
+            };
+            drop(leftover);
+        }
         if let Ok(mut views) = self.views.write() {
             for (_, v) in views.drain() {
                 if v.handle != 0 {
@@ -370,6 +446,21 @@ fn target_evict() -> bool {
     })
 }
 
+/// mac (`WINMAC_METAL_TARGET_EVICT_ANY=1`, set by the launcher, `0` turns it off; needs `WINMAC_METAL_TARGET_EVICT`): a target whose
+/// resource the title released at any time, not only in a frame reset's window, may go. Nothing opens that window
+/// (`frame_reset_begins` has no caller), so without it no target is ever let go: each cutscene or new area left its
+/// render targets behind (1920x1088 colour targets 6 -> 19 alive, none freed, in a 75 min Series X session).
+fn target_evict_any() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_TARGET_EVICT_ANY");
+        if on {
+            tracing::info!("WINMAC_METAL_TARGET_EVICT_ANY=1: a render target the title released at any time may be released");
+        }
+        on
+    })
+}
+
 /// Texture resources of the title's released lately: memory, width, height
 /// and the frame, the newest last.
 static RELEASED: Mutex<VecDeque<(usize, u32, u32, u64)>> = Mutex::new(VecDeque::new());
@@ -395,14 +486,20 @@ pub(crate) fn resource_released(memory: u64, width: u64, height: u32) {
 /// reset: from the frame before the reset's first callback (the title gives
 /// its alias pool back ahead of the callbacks) to [`RESET_FRAMES`] after it.
 fn mark_reset_orphans() {
+    let any = target_evict_any();
     let until = RESET_UNTIL.load(Ordering::Relaxed);
-    if until == 0 {
+    if until == 0 && !any {
         return;
     }
-    let begin = until - RESET_FRAMES;
+    let begin = until.saturating_sub(RESET_FRAMES);
     let gone: std::collections::HashSet<(usize, u32, u32)> = {
         let mut released = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
         let mut gone = std::collections::HashSet::new();
+        if any {
+            // Every release counts, not only a reset's: the eviction pass still keeps a target looked up in the
+            // last 300 frames, one with a texture of its size at its memory, and one anything else holds.
+            gone.extend(released.drain(..).map(|(memory, width, height, _)| (memory, width, height)));
+        }
         released.retain(|&(memory, width, height, frame)| {
             let in_reset = frame + 1 >= begin && frame <= until;
             if in_reset {
@@ -694,6 +791,9 @@ pub(crate) fn evict_unused(frame: u64) {
     }
     const MAX_EVICT_PER_PASS: usize = 256;
     let fixed = unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH;
+    if fixed || over > 0 {
+        drain_depth_twin_pool();
+    }
     if (fixed || over > 0) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
@@ -2020,11 +2120,51 @@ fn atomic_usage(raw_format: u64, samples: u32, usage: u64) -> u64 {
 fn usage_for(desc: &ResourceDesc) -> u64 {
     let raw = pixel(desc);
     let writable = format::shader_writable(raw) || (raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1);
-    let base = 1 | 0x10
+    let base = 1 | if plain_views(desc, raw, view_usage()) { 0 } else { 0x10 }
         | if desc.flags & (RENDER_TARGET | DEPTH_FLAG) != 0 { 4 } else { 0 }
         | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 };
     base | atomic_usage(raw, desc.sample_count.max(1), base)
 }
+
+/// mac, `WINMAC_METAL_VIEW_USAGE` (0 unless set; not measured on any Apple family yet): which textures are made
+/// without `MTLTextureUsagePixelFormatView`, a usage the GPU's compression of a texture's contents does not go
+/// with. `1`: depth textures with no stencil. `2`: also render targets of a format with one reading (not a
+/// typeless one, not RGB9E5). Such a texture can only be viewed in its own format or its sRGB twin
+/// ([`MetalTexture::view`] refuses another view and counts it).
+fn view_usage() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_METAL_VIEW_USAGE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(2);
+        if on != 0 {
+            tracing::info!("WINMAC_METAL_VIEW_USAGE={on}: no pixel-format-view usage on depth textures without stencil (1) and typed render targets (2)");
+        }
+        on
+    })
+}
+
+/// Whether a texture of `desc`, made in Metal format `raw`, gets no pixel-format-view usage at `level` of
+/// [`view_usage`].
+fn plain_views(desc: &ResourceDesc, raw: u64, level: u8) -> bool {
+    if level == 0 || desc.flags & UNORDERED != 0 {
+        return false;
+    }
+    if desc.flags & DEPTH_FLAG != 0 {
+        return matches!(raw, mtl::DEPTH16_UNORM | mtl::DEPTH32_FLOAT);
+    }
+    level >= 2
+        && desc.flags & RENDER_TARGET != 0
+        && raw != mtl::RGB9E5_FLOAT
+        && raw != mtl::INVALID
+        && !typeless(crate::resource::pc_format(desc.format))
+}
+
+/// DXGI's typeless formats: a texture of one is read through views of its typed formats.
+fn typeless(dxgi: u32) -> bool {
+    matches!(dxgi, 1 | 5 | 9 | 13 | 15 | 19 | 21 | 23 | 27 | 33 | 39 | 44 | 46 | 48 | 53 | 60 | 64 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
+}
+
+/// Views of another format refused for want of pixel-format-view usage ([`view_usage`]).
+static VIEW_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// What [`make`] asks Metal for, for a title texture of `desc` with `more`
 /// usage than it needs: the format the texture is made in, samples, layers, the `MTLTextureType`, whether the
@@ -3369,6 +3509,13 @@ impl MetalTexture {
         if !format::view_compatible(self.format, format) || !format::same_texel_size(self.format, format) {
             return None;
         }
+        if self.usage & 0x10 == 0 && format != self.format && !format::srgb_twins(self.format, format) {
+            let n = VIEW_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(n, of = self.format, view = format, "metal: a view of another format of a texture made without pixel-format-view usage is refused (WINMAC_METAL_VIEW_USAGE)");
+            }
+            return None;
+        }
         let full_slices = if self.kind == kind::THREE { 1 } else { self.depth_or_layers };
         // The title's levels `[level, level + levels)` as ours, never empty.
         let (level, levels) = if self.drop == 0 {
@@ -3430,8 +3577,27 @@ impl MetalTexture {
                     _ => return None,
                 };
                 let m = super::metal()?;
+                let use_pool = depth_twin_pool_on();
                 let mut planes = Vec::with_capacity(formats.len());
                 for &fmt in formats {
+                    if use_pool
+                        && let Some(pooled) = {
+                            let mut pool = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                            take_pooled_twin(
+                                &mut pool,
+                                self.kind,
+                                fmt,
+                                self.width,
+                                self.height,
+                                self.depth_or_layers.max(1),
+                                self.mips.max(1),
+                                1 | 2 | 0x10,
+                            )
+                        }
+                    {
+                        planes.push(pooled);
+                        continue;
+                    }
                     let made = m.texture(TextureArgs {
                         kind: self.kind,
                         format: fmt,
@@ -3453,8 +3619,8 @@ impl MetalTexture {
                         kind: self.kind,
                         width: self.width,
                         height: self.height,
-                        depth_or_layers: self.depth_or_layers,
-                        mips: self.mips,
+                        depth_or_layers: self.depth_or_layers.max(1),
+                        mips: self.mips.max(1),
                         samples: 1,
                         target: true,
                         card: false,
@@ -4877,5 +5043,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn synthetic_twin_plane(fmt: u64, w: u32, h: u32) -> Arc<MetalTexture> {
+        Arc::new(MetalTexture {
+            handle: 0,
+            resource_id: 0,
+            format: fmt,
+            console_format: 0,
+            kind: kind::TWO,
+            width: w,
+            height: h,
+            depth_or_layers: 1,
+            mips: 1,
+            samples: 1,
+            target: true,
+            card: false,
+            gpu_written: AtomicBool::new(true),
+            usage: 1 | 2 | 0x10,
+            memory: 0,
+            layout: None,
+            spans: Vec::new(),
+            state: Mutex::new(RefreshState::default()),
+            tracked: Mutex::new(None),
+            tracked_state: AtomicU8::new(2),
+            tracked_bit: AtomicU32::new(u32::MAX),
+            tracked_len: std::sync::atomic::AtomicUsize::new(0),
+            final_gen: AtomicU64::new(0),
+            tried: AtomicBool::new(true),
+            min_viewed_mip: AtomicU8::new(0),
+            needs_mip_upload: AtomicBool::new(false),
+            last_clamp: AtomicU8::new(u8::MAX),
+            least_clamp: AtomicU8::new(u8::MAX),
+            last_view: Default::default(),
+            views_made: Default::default(),
+            slot_levels: Default::default(),
+            checked: AtomicU64::new(u64::MAX),
+            sum: AtomicU64::new(0),
+            uploading: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
+            live_slots: AtomicUsize::new(0),
+            last_used: AtomicU64::new(0),
+            est_bytes: 0,
+            views: RwLock::new(HashMap::new()),
+            drop: 0,
+            floor: 0,
+            finer_since: AtomicU64::new(u64::MAX),
+            next: Mutex::new(None),
+            ready_since: AtomicU64::new(u64::MAX),
+            twin: OnceLock::new(),
+            written: AtomicU64::new(u64::MAX),
+            evicted: AtomicBool::new(false),
+            reset_orphan: AtomicBool::new(false),
+            pool: None,
+        })
+    }
+
+    #[test]
+    fn depth_twin_pool_reuses_caps_and_drains() {
+        let mut pool = Vec::new();
+        let a = synthetic_twin_plane(mtl::R32_UINT, 256, 256);
+        let shared = synthetic_twin_plane(mtl::R16_UINT, 128, 128);
+        let shared_keep = Arc::clone(&shared);
+        let leftover = recycle_depth_twin_planes(&mut pool, vec![a, shared], MAX_DEPTH_TWIN_POOL);
+        // Only uniquely owned plane enters the pool.
+        assert_eq!(pool.len(), 1);
+        assert_eq!(leftover.len(), 1);
+        drop(leftover);
+        drop(shared_keep);
+
+        // Non-matching shape misses; matching shape reuses and removes from pool.
+        assert!(take_pooled_twin(&mut pool, kind::TWO, mtl::R32_UINT, 512, 256, 1, 1, 1 | 2 | 0x10).is_none());
+        let hit = take_pooled_twin(&mut pool, kind::TWO, mtl::R32_UINT, 256, 256, 1, 1, 1 | 2 | 0x10)
+            .expect("matching twin plane must be reused");
+        assert_eq!((hit.format, hit.width, hit.height), (mtl::R32_UINT, 256, 256));
+        assert!(pool.is_empty());
+
+        // Pool respects MAX_DEPTH_TWIN_POOL cap.
+        let batch: Vec<_> = (0..MAX_DEPTH_TWIN_POOL + 5)
+            .map(|_| synthetic_twin_plane(mtl::R32_UINT, 64, 64))
+            .collect();
+        let extra = recycle_depth_twin_planes(&mut pool, batch, MAX_DEPTH_TWIN_POOL);
+        assert_eq!(pool.len(), MAX_DEPTH_TWIN_POOL);
+        assert_eq!(extra.len(), 5);
+
+        // Global drain empties DEPTH_TWIN_POOL cleanly.
+        {
+            let mut global = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            global.push(synthetic_twin_plane(mtl::R8_UINT, 32, 32));
+        }
+        drain_depth_twin_pool();
+        assert!(DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 }

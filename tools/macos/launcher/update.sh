@@ -125,7 +125,7 @@ fi
 if [[ -s target/metal-arm64/aarch64-windows/winmac_metal.dll && ! -L target/metal-arm64 &&
       ! -L target/metal-arm64/aarch64-unix && ! -L target/metal-arm64/aarch64-windows ]]; then
     arm64_cc=""
-    for cand in target/llvm-mingw/bin/arm64ec-w64-mingw32-clang \
+    for cand in "$PWD"/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang \
                 "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"; do
         [[ -x $cand ]] && { arm64_cc="$cand"; break; }
     done

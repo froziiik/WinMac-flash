@@ -48,7 +48,7 @@ done
 #include <string.h>
 typedef uint64_t u64;
 HDR
-    sed -n '/^#define ABI /p; /^struct init_args /p; /^struct release_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct texture_args /p; /^struct new_buffer_args /p' "$ROOT/tools/macos/metal-bridge.sh"
+    sed -n '/^#define ABI /p; /^struct init_args /p; /^struct release_args /p; /^struct submit_args /p; /^struct wait_args /p; /^struct texture_args /p; /^struct new_buffer_args /p; /^struct memory_args /p; /^struct view_args /p; /^struct buffer_view_args /p' "$ROOT/tools/macos/metal-bridge.sh"
     cat <<'OBJC'
 static u64 f32_bits(float v) { uint32_t u = 0; memcpy(&u, &v, 4); return (u64)u; }
 
@@ -241,6 +241,31 @@ int main(int argc, char **argv) {
             if (bptr[i] != 0xA5) { fprintf(stderr, "B2[%d] = 0x%02x != 0xA5\n", i, bptr[i]); return 21; }
         }
 
+        // Verify releasing texture views and typed buffer views does not disturb residency.
+        {
+            struct memory_args ma0 = { .detail = 1 }, ma1 = { .detail = 1 };
+            struct view_args va = {
+                .texture = t_src.handle, .format = 70, .type = 2,
+                .level = 0, .levels = 1, .slice = 0, .slices = 1, .swizzle = 0x05040302ull
+            };
+            struct buffer_view_args bva = {
+                .buffer = ba.handle, .offset = 0, .width = 16, .format = 70, .bytes_per_texel = 4
+            };
+            calls[20](&ma0);
+            if (calls[14](&va) || !va.ok || calls[15](&bva) || !bva.ok) {
+                fprintf(stderr, "view/buffer_view create failed (v=%llu bv=%llu)\n", va.ok, bva.ok);
+                return 22;
+            }
+            struct release_args rv1 = { .handle = va.handle }, rv2 = { .handle = bva.handle };
+            calls[5](&rv1);
+            calls[5](&rv2);
+            calls[20](&ma1);
+            if (ma1.resident != ma0.resident) {
+                fprintf(stderr, "view release mutated resident bytes: %llu != %llu\n", ma1.resident, ma0.resident);
+                return 23;
+            }
+        }
+
         // Release handles cleanly.
         u64 handles[] = { ba.handle, bb.handle, bc.handle, t_src.handle, t_dst.handle, t_msaa.handle, t_res.handle };
         for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); i++) {
@@ -299,13 +324,20 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 static id<MTLSharedEvent> event;
 static id<MTLResidencySet> residency;
+static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
+static int residency_dirty = 0;
+static void drain_pending_residency(void) {}
+static void pace_residency(id<MTLResidencySet> r) { (void)r; }
+static int keep_ms(void) { return 0; }
+static void keep_resident(void) {}
 static u64 last_serial = 100;
 static _Atomic u64 *completion_word = NULL;
 static u64 now_ns(void) { return 1000000000ull; }
 static int detach_on(void) { return 0; }
 static void make_resident(id<MTLAllocation> a) { (void)a; }
 static void unresident(id<MTLAllocation> a) { (void)a; }
-static void say_memory(const char *w) { (void)w; }
+static unsigned reports;
+static void say_memory(const char *w) { (void)w; reports++; }
 static id<MTLCommandQueue> queue;
 static id<MTLFence> fence;
 OBJC
@@ -318,6 +350,12 @@ int main(void) {
             NSError *revoked = [NSError errorWithDomain:@"MTL4CommandQueueErrorDomain"
                                                    code:(NSInteger)MTL4CommandQueueErrorAccessRevoked
                                                userInfo:@{NSLocalizedDescriptionKey: @"revoked"}];
+            // The initial queue used up the shared log limit. Later errors still arm recovery.
+            atomic_store(&mtl4_fault_logged, 16);
+            unsigned enabled = mtl4_gpu_trail_on();
+            assert(mtl4_note_fault_gen("submit", 98, 1, revoked) == 0);
+            assert(mtl4_take_recover(&mtl4_recover_pending, 1) == 2);
+            assert(reports == 0);
             // Retired compute queue gen=1 callback after replacement to gen=2 must be ignored.
             atomic_store(&mtl4_queue_gen, 2);
             atomic_store(&mtl4_recover_pending, 0);
@@ -331,6 +369,16 @@ int main(void) {
             assert(mtl4_note_fault_gen("submit", 101, 2, revoked) == 0);
             assert(mtl4_take_recover(&mtl4_recover_pending, 2) == 2);
 
+            // Only the first fault on a replacement can exceed the shared log limit.
+            if (reports != enabled) {
+                fprintf(stderr, "replacement reports: expected %u, got %u\n", enabled, reports);
+                return 1;
+            }
+            assert((mtl4_trail_last_log_ns != 0) == enabled);
+            assert(mtl4_note_fault_gen("submit", 102, 2, revoked) == 0);
+            assert(mtl4_take_recover(&mtl4_recover_pending, 2) == 2);
+            assert(reports == enabled);
+
             // Same isolation for display queue callbacks and pending tokens.
             atomic_store(&mtl4_disp_gen, 2);
             atomic_store(&mtl4_disp_recover_pending, 0);
@@ -341,6 +389,12 @@ int main(void) {
             mtl4_arm_recover(&mtl4_disp_recover_pending, 1, 2);
             assert(mtl4_note_fault_gen("present_real", 11, 2, revoked) == 0);
             assert(mtl4_take_recover(&mtl4_disp_recover_pending, 2) == 2);
+            assert(reports == 2 * enabled);
+            atomic_store(&mtl4_queue_gen, 3);
+            assert(mtl4_note_fault_gen("submit", 103, 3, revoked) == 0);
+            assert(mtl4_take_recover(&mtl4_recover_pending, 3) == 2);
+            assert(reports == 3 * enabled);
+            fprintf(stderr, "replacement queue diagnostics: trail=%u reports=%u\n", enabled, reports);
         }
     }
     return 0;
@@ -350,6 +404,7 @@ OBJC
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Werror=unguarded-availability-new \
     -iquote "$ROOT/tools/metal/bridge" -framework Foundation -framework Metal \
     -x objective-c "$TMP/gen_test.m" -o "$TMP/gen_test"
-"$TMP/gen_test"
+WINMAC_MTL4_GPU_TRAIL=1 "$TMP/gen_test"
+WINMAC_MTL4_GPU_TRAIL=0 "$TMP/gen_test"
 
 echo "mtl4-cmd.sh: dual-arch build, WINMAC_HAVE_MTL4=0 check, live Metal 4 GPU smoke, and queue-recovery test passed"

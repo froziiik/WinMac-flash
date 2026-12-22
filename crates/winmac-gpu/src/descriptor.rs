@@ -1735,6 +1735,49 @@ fn views_current_into(records: &[[u32; 3]], out: &mut Vec<bool>) {
     }));
 }
 
+/// mac (`crate::list::metal`, barriers by reach): the title memory (`[start, end)`, up to two ranges, `(0, 0)`
+/// for none) the view a descriptor slot's words (tag, index, generation) name is of. A slot that holds no view
+/// names none. `None`: it cannot be told (a record no longer current, a resource with no bound).
+#[cfg(any(windows, test))]
+pub(crate) fn view_ranges([tag, i, generation]: [u32; 3]) -> Option<([(u64, u64); 2], bool)> {
+    const NONE: (u64, u64) = (0, 0);
+    if tag != VIEW_TAG || (i == 0 && generation == 0) {
+        return Some(([NONE; 2], false));
+    }
+    // A buffer view's own bytes of its buffer (`whole`), as its description says; a texture's, all of it.
+    let part = |whole: (u64, u64), buffer: bool, desc: Option<&[u32; 10]>, unordered: bool| -> (u64, u64) {
+        let Some(d) = desc.filter(|_| buffer) else { return whole };
+        let (offset, size) = metal::buffer_range(d, unordered, whole.1 - whole.0);
+        let start = whole.0.saturating_add(offset).min(whole.1);
+        (start, start.saturating_add(size.max(1)).min(whole.1).max(start + 1))
+    };
+    // The ranges, and whether the view is one for unordered access.
+    let of = |view: &View| -> Option<([(u64, u64); 2], bool)> {
+        Some(match view {
+            View::Constant(address, bytes) => ([(*address, address.checked_add(u64::from(*bytes).max(1))?), NONE], false),
+            View::Shader(r, d) => ([part(crate::resource::byte_range(*r as This)?, crate::resource::buffer_bytes(*r as This).is_some(), d.as_ref(), false), NONE], false),
+            View::Unordered(r, counter, d) => (
+                [
+                    part(crate::resource::byte_range(*r as This)?, crate::resource::buffer_bytes(*r as This).is_some(), d.as_ref(), true),
+                    if *counter == 0 { NONE } else { crate::resource::byte_range(*counter as This)? },
+                ],
+                true,
+            ),
+            View::Placed(unordered, resource, desc) => {
+                let whole = crate::resource::words_byte_range(u64::from(desc[10]) | u64::from(desc[11]) << 32, resource)?;
+                let plain: [u32; 10] = desc[..10].try_into().ok()?;
+                ([part(whole, resource[0] == 1, Some(&plain), *unordered), NONE], *unordered)
+            }
+            View::Sampler(_) | View::ConsoleSampler(_) => ([NONE; 2], false),
+        })
+    };
+    if inline::kind(generation) != 0 {
+        return inline::view_of(i, generation).and_then(|v| of(&v));
+    }
+    let views = views_read();
+    views.list.get(i as usize).filter(|(_, current)| *current == generation).and_then(|(v, _)| of(v))
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive),
 /// pinned until the returned value is dropped.
 #[cfg(any(windows, test))]

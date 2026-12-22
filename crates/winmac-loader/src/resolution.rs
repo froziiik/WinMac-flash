@@ -152,10 +152,18 @@ fn fits_divide_guard(table: &Table) -> Result<(), &'static str> {
         return Err("the divide is not `div dword [rdi + disp32]`");
     }
     let pad = &table.padding.1;
-    if pad.len() < GUARD_LEN || pad.iter().any(|&b| b != 0xcc) {
-        return Err("the padding is not 15 or more int3 bytes");
+    if pad.len() < GUARD_LEN || !(pad.iter().all(|&b| b == 0xcc) || pad.iter().all(|&b| b == 0)) {
+        return Err("the padding is not 15 or more int3 or zero bytes");
     }
     Ok(())
+}
+
+/// `table` for an image the ultrawide and 16:10 patches (`winmac-ultrawide`)
+/// are in: their code takes the `int3` padding, so the divide guard goes to the
+/// zeros that end the last page of the title's code, past theirs.
+pub fn over_ultrawide(mut table: Table) -> Table {
+    table.padding = (0x05f4_0fc0, vec![0; 16]);
+    table
 }
 
 /// Whether `table` is what this is written for (the image itself is compared
@@ -361,6 +369,17 @@ mod tests {
             Block { width_field: 0x30, height_field: 0x34, setter: 0x5000, screen_height: 0x9004, height_changed: 0x6000 };
         assert_eq!(b, want);
         assert_eq!(fits(&t), Ok(()));
+    }
+
+    #[test]
+    fn the_divide_guard_fits_in_zeros_for_the_ultrawide_patches() {
+        let sites = divide_guard_sites(&over_ultrawide(table())).unwrap();
+        assert_eq!((sites[0].0, &sites[0].1), (0x05f4_0fc0, &vec![0; 16]));
+        assert_eq!(sites[0].2[..15], guard_code(&table().divide.1));
+        assert_eq!(sites[1].2[..5], [&[0xe8][..], &rel(0x05f4_0fc0, 0x3005)[..]].concat());
+        let mut t = table();
+        t.padding.1[3] = 0; // neither all int3 nor all zeros
+        assert!(divide_guard_sites(&t).is_err());
     }
 
     #[test]

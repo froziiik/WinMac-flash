@@ -85,6 +85,8 @@ pub struct Candidates {
     pub ray: [Reg; 7],
     pub t_min: Option<Reg>,
     pub mask: Mask,
+    /// Dynamic `RayFlags` register (bits 9:0), if not fixed at compile time.
+    pub flags: Option<Reg>,
     /// What the stepping instruction writes, in the order of its writes
     /// (after them [`SCRATCH`]).
     pub fed: Vec<(Reg, Fed)>,
@@ -835,7 +837,9 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             }
         }
     }
-    let Traced { view, view_also, root, mask, cull, t_min, opaque } = traced(p, &flow, site, pre_at, true, Some(first))?;
+    let Traced { view, view_also, root, mask, cull, t_min, opaque, flags } =
+        traced(p, &flow, site, pre_at, true, Some(first))?;
+    let flags = flags.map(|(reg, _)| reg);
     // The ray is in the node test's registers when the walk begins.
     let at_entry = |reg: Reg, want: Value, read: Value| {
         if read == want {
@@ -939,6 +943,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     if let Mask::Register(reg) = mask {
         trace_reads.push(reg);
     }
+    trace_reads.extend(flags);
     let trace = carrier(
         trace_at,
         trace_reads,
@@ -1109,6 +1114,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             ray,
             t_min,
             mask,
+            flags,
             fed,
             fixed,
             copied,
@@ -1118,6 +1124,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             more,
             fields: candidate,
         }),
+        flags: None,
     };
     Ok((program, query))
 }
