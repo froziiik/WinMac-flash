@@ -376,6 +376,20 @@ static int ct_on(void)
 
 static FGSpacing spacing;
 static int spacing_slow; // presenting thread, under submit_lock
+static SpacingGate spacing_state; // with it
+// The GPU's time a frame, smoothed, from the counter the layer empties every few seconds.
+static double spacing_gpu(void)
+{
+    static u64 last;
+    static double smooth;
+    u64 now = gpu_word ? atomic_load_explicit(gpu_word, memory_order_relaxed) : 0;
+    if (now > last && now - last < 250000000ull) {
+        double s = (double)(now - last) * 1e-9;
+        smooth = smooth > 0 ? 0.9 * smooth + 0.1 * s : s;
+    }
+    last = now;
+    return smooth;
+}
 static os_unfair_lock spacing_lock = OS_UNFAIR_LOCK_INIT;
 static BOOL spacing_enabled(void)
 {
@@ -704,8 +718,6 @@ static NTSTATUS init(void *p)
 #if WINMAC_HAVE_MFX_FG
             if (@available(macOS 26.0, *)) {
                 const char *opt = getenv("WINMAC_METALFX_FG_PROJECT");
-                const char *budget = getenv("WINMAC_FRAME_BUDGET");
-                fg_project_adaptive = budget && !strcmp(budget, "adaptive");
                 fg_project_enabled = opt && !strcmp(opt, "1") && gpu_family == 1010;
                 fg_ui_split_enabled = fg_ui_split_env(fg_project_enabled, getenv("WINMAC_METALFX_FG_UI_SPLIT"));
             }
@@ -783,6 +795,7 @@ static CGFloat window_scale(void)
 }
 
 static CGSize hud_window_points;
+static _Atomic u64 picture_size; // the game's picture as last presented, width << 32 | height
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);
 #endif
@@ -807,6 +820,15 @@ static CGSize fit_layer_main(void)
     static int forced_w = -1, forced_h;
     if (forced_w < 0) { forced_w = 0; const char *e = getenv("WINMAC_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
     if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
+    // WINMAC_METAL_DRAWABLE=game: no more pixels than the game's own picture, in the window's shape. A full-screen window
+    // on a 4K display otherwise has 3840x2160 drawables for a 1920x1080 picture (#453).
+    static int game = -1;
+    if (game < 0) { const char *e = getenv("WINMAC_METAL_DRAWABLE"); game = e && !strcmp(e, "game"); }
+    u64 shown = game ? atomic_load_explicit(&picture_size, memory_order_relaxed) : 0;
+    if (shown && pixels.width >= 1 && pixels.height >= 1) {
+        double k = fmax((double)(shown >> 32) / pixels.width, (double)(uint32_t)shown / pixels.height);
+        if (k < 1) pixels = CGSizeMake(round(pixels.width * k), round(pixels.height * k));
+    }
     if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
         layer.drawableSize = pixels;
     return layer.drawableSize;
@@ -1141,10 +1163,11 @@ static void install_left_title(NSWindow *window)
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-// WINMAC_METAL_PRESENT_FILTER=nearest (default) | linear | metalfx: how the title's output plane is scaled to the drawable.
-// metalfx is Apple's spatial scaler (MTLFXSpatialScaler), used only when the drawable is at least as big as the plane in both
-// directions (it cannot shrink); otherwise the present stays nearest. The plane is copied into the scaler's own tracked texture
-// first, behind the title's fence, because the scaler's encoder cannot wait on a fence.
+// WINMAC_METAL_PRESENT_FILTER=nearest (default here; the launcher asks for metalfx or linear) | linear | metalfx: how the
+// title's output plane is scaled to the drawable.
+// metalfx is Apple's spatial scaler (MTLFXSpatialScaler), used only when the drawable is bigger than the plane (it cannot
+// shrink, and at the same size nearest is exact); otherwise the present stays nearest. The plane is copied into the scaler's
+// own tracked texture first, behind the title's fence, because the scaler's encoder cannot wait on a fence.
 // What the environment asks for; the settings menu changes `present_filter_mode` while the title runs (entry 18).
 static int present_filter_env(void)
 {
@@ -1168,6 +1191,7 @@ static int fx_failed;
 static id<MTLTexture> fx_prepare(id<MTLTexture> plane, MTLPixelFormat format, NSUInteger width, NSUInteger height)
 {
     if (fx_failed || plane.width > width || plane.height > height) return nil;
+    if (plane.width == width && plane.height == height) return nil; // Nothing to scale: nearest is exact.
     if (fx_scaler && fx_iw == plane.width && fx_ih == plane.height && fx_ow == width && fx_oh == height &&
         fx_ifmt == plane.pixelFormat && fx_ofmt == format)
         return fx_out;
@@ -2396,6 +2420,8 @@ static NTSTATUS present(void *p)
             return 0;
         }
         BOOL fit = picture_fit_enabled();
+        id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
+        if (picture) atomic_store_explicit(&picture_size, (u64)picture.width << 32 | picture.height, memory_order_relaxed);
         id<MTLRenderPipelineState> pipeline = a->texture ? make_present_pipeline(a->pq) : nil;
         if (!pipeline && (fps_overlay_enabled() || panels_shown)) make_present_pipeline(0);
         id<MTLTexture> target = nil;
@@ -2612,8 +2638,11 @@ static NTSTATUS present(void *p)
                                     fg.prevColorTexture = fg_prev_color;
                                     fg.depthTexture = fg_depth_r32f;
                                     fg.motionTexture = fg_motion_snap;
-                                    fg.uiTexture = split ? src : nil;
-                                    fg.uiTextureComposited = split;
+                                    // The cache keys on UI format. Unsplit entries never bind UI.
+                                    if (split) {
+                                        fg.uiTexture = src;
+                                        fg.uiTextureComposited = YES;
+                                    }
                                     fg.outputTexture = out_c;
                                     fg.motionVectorScaleX = mv_sx;
                                     fg.motionVectorScaleY = mv_sy;
@@ -2634,7 +2663,7 @@ static NTSTATUS present(void *p)
                                     fg.prevColorTexture = nil;
                                     fg.depthTexture = nil;
                                     fg.motionTexture = nil;
-                                    fg.uiTexture = nil;
+                                    if (split) fg.uiTexture = nil;
                                     fg.outputTexture = nil;
                                 } else if (!fg_was_projected) {
                                     static dispatch_once_t notice;
@@ -2667,7 +2696,7 @@ static NTSTATUS present(void *p)
 
                                 fg_encode_interp_pass(
                                     cb_interp, drawable_interp, out_c, cur_c, src, a->overlay, pipeline, filter, fit,
-                                    split, !reset_fg, risky && !projected, mv_sx, mv_sy, &replayGuard);
+                                    split, !reset_fg, risky && !projected, YES, mv_sx, mv_sy, &replayGuard);
 
                                 [fg_retain addObject:fg];
                                 u64 pace_id = before_fg ? a->frame : 0;
@@ -2689,7 +2718,8 @@ static NTSTATUS present(void *p)
                                 }];
                                 if (!bail_hold && spacing_enabled()) {
                                     int was_slow = spacing_slow;
-                                    spacing_slow = spacing_active(was_slow && !reset_fg, fg_ema_dt);
+                                    if (reset_fg) spacing_state = (SpacingGate){0};
+                                    spacing_slow = spacing_gate(&spacing_state, fg_ema_dt, spacing_gpu());
                                     if (spacing_slow)
                                         half_dt = spacing_pair(drawable_interp, drawable, a->frame, fg_ema_dt,
                                                                reset_fg || !was_slow);
@@ -2860,6 +2890,7 @@ static NTSTATUS present(void *p)
         // With a frame made in between, the real one follows it by half a frame's time.
         if (!fg_paced_real && spacing_slow) {
             spacing_slow = 0;
+            spacing_state = (SpacingGate){0};
             os_unfair_lock_lock(&spacing_lock);
             spacing_delay(&spacing, 0, 1);
             os_unfair_lock_unlock(&spacing_lock);
@@ -3211,6 +3242,13 @@ static uint64_t ir_compat_flags(void)
     static int bounds = -1;
     if (bounds < 0) { const char *e = getenv("WINMAC_METAL_BOUNDS"); bounds = e ? strcmp(e, "0") != 0 : family < 1010; }
     if (!bounds) flags &= ~(uint64_t)1;
+    // mac: WINMAC_NAN_BITS=1 leaves 0x200 (DisableNanInfOptimization) out, so the converter optimises as if no
+    // value were a NaN or an infinity. The translation then makes its NaN tests on the bits
+    // (winmac_shader::emit::Options::nan_bits), which that optimisation cannot fold. M5 Pro, hardware rays, full
+    // crowds: GPU the same by day, 0.5-0.7 ms less a frame by night.
+    static int nan_bits = -1;
+    if (nan_bits < 0) { const char *e = getenv("WINMAC_NAN_BITS"); nan_bits = e && strcmp(e, "1") == 0; }
+    if (nan_bits) flags &= ~(uint64_t)0x200;
     return flags;
 }
 
@@ -4288,7 +4326,7 @@ enum {
                      // (texture, level | slice << 16, load | store << 8, clear value), width,
                      // height, samples, layers. Load: 0 load, 1 clear, 2 don't care. Store: 0
                      // store, 1 don't care.
-    K_END_PASS = 6,  // (nothing)
+    K_END_PASS = 6,  // (nothing), or 1: programs in the pass may have written title memory
     K_RENDER_PIPELINE = 7, // pipeline, depth-stencil state (0: none)
     K_RASTER = 8,    // cull, winding, fill, depth bias, slope, clamp (float bits), depth clip mode
     K_VIEWPORTS = 9, // count, then x | y << 32, width | height << 32, near | far << 32 (float bits) each
@@ -4340,6 +4378,7 @@ enum {
     K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
     K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
     K_WIRE_RESOLVE = 45, // WINMAC_WIRE_OVERLAY (wire-overlay.h)
+    K_RAIN_RESOLVE = 48, // WINMAC_RAIN_LAYER (wire-overlay.h)
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -4994,6 +5033,16 @@ static id<MTLTexture> ensure_mfx_exp(void)
 // A 1x1 R16Float exposure texture holding 1.0h. MetalFX's autoExposureEnabled
 // writes an all-zero black frame whenever the HDR color input contains any
 // +Inf texel; passing a constant 1.0 exposure texture avoids that blackout.
+// WINMAC_METALFX_EXPOSURE=<0.01..100> holds another value in its place: the scaler weighs bright against dark by it.
+// At 1 a bright sign behind moving leaves loses most of its light and what is left swings from frame to frame, which
+// the title's bloom turns into a pulsing halo; at 0.03 it keeps its light. Very bright edges get harder.
+static float mfx_held_exposure(void)
+{
+    const char *e = getenv("WINMAC_METALFX_EXPOSURE");
+    float v = e && e[0] ? strtof(e, NULL) : 1.0f;
+    return v >= 0.01f && v <= 100.0f ? v : 1.0f;
+}
+
 static id<MTLTexture> ensure_mfx_unit_exp(void)
 {
     if (mfx_unit_exp) return mfx_unit_exp;
@@ -5004,9 +5053,11 @@ static id<MTLTexture> ensure_mfx_unit_exp(void)
     d.usage = MTLTextureUsageShaderRead;
     mfx_unit_exp = [device newTextureWithDescriptor:d];
     if (mfx_unit_exp) {
-        uint16_t one = 0x3c00u; // 1.0 in IEEE-754 binary16
-        [mfx_unit_exp replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:2];
+        float v = mfx_held_exposure();
+        _Float16 h = (_Float16)v;
+        [mfx_unit_exp replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&h bytesPerRow:2];
         make_resident(mfx_unit_exp);
+        if (v != 1.0f) fprintf(stderr, "winmac_metal: MetalFX exposure held at %.3g (WINMAC_METALFX_EXPOSURE)\n", v);
     }
     return mfx_unit_exp;
 }
@@ -5542,7 +5593,7 @@ static const char *const RT_VIEW_SOURCE =
     "    q.next();\n"
     "    float4 colour = float4(0.02f, 0.02f, 0.04f, 1.0f);\n"
     "    if (q.get_committed_intersection_type() == intersection_type::triangle) {\n"
-    "        uint id = q.get_committed_user_instance_id();\n"
+    "        uint id = q.get_committed_user_instance_id() & 0xFFFFFFu;\n"
     "        float z = a.top - q.get_committed_distance();\n"
     "        float h = saturate((z - a.low) / max(a.high - a.low, 1e-3f));\n"
     "        uint x = id * 2654435761u + 0x9e3779b9u;\n"
@@ -6765,11 +6816,19 @@ static NTSTATUS submit(void *p)
                 END_BLIT
                 break;
             case K_WIRE_RESOLVE: {
-                if (len != 11) { ok = 0; break; }
+                if (len != 12) { ok = 0; break; }
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 RESET_COMPUTE_CACHE();
                 if (wire_resolve(compute, OBJ(o[0]), OBJ(o[1]), OBJ(o[2]), o)) compute_dirty = 0;
+                break;
+            }
+            case K_RAIN_RESOLVE: {
+                if (len != 9) { ok = 0; break; }
+                COMPUTE
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                RESET_COMPUTE_CACHE();
+                if (rain_resolve(compute, OBJ(o[0]), OBJ(o[1]), o)) compute_dirty = 0;
                 break;
             }
             case K_SPATIAL_UPSCALE: {
@@ -8207,7 +8266,10 @@ static NTSTATUS submit(void *p)
                 GT_ACCEL_KIND(GT_ACCEL + 2)
                 if (gt_cur) gt_cur->calls++;
                 if (enc_note) [enc_note appendFormat:@" [top at %llu: %lu bytes, scratch %llu at %llu of %lu, at most %llu instances, records from %llu of %lu]", at, (unsigned long)((id<MTLAccelerationStructure>)OBJ(o[0])).size, o[2], rt_at, (unsigned long)rt_scratch.length, o[7], o[4], (unsigned long)((id<MTLBuffer>)OBJ(o[3])).length];
-                [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                if (o[1] & 0x100) // RT_REFIT: as many entries as it was built with, read again; the tree keeps its shape
+                    [accel refitAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1] & 0xff) destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                else
+                    [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
                 END_ACCEL_RUN
                 break;
             }

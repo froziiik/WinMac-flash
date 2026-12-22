@@ -36,11 +36,12 @@ static MTLRenderPassDescriptor *fg_setup_real_pass(
     return pass;
 }
 
+// `midway`: the frame is made halfway between the two real ones, which is where fg_moved_fragment looks for its motion.
 static void fg_encode_interp_pass(
     id<MTLCommandBuffer> cb_interp, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> out_c, id<MTLTexture> cur_c, id<MTLTexture> src,
     u64 overlay, id<MTLRenderPipelineState> pipeline, int filter, BOOL fit,
-    BOOL split, BOOL use_guard, BOOL edge_guard, float mv_sx, float mv_sy, BOOL *out_replay_guard)
+    BOOL split, BOOL use_guard, BOOL edge_guard, BOOL midway, float mv_sx, float mv_sy, BOOL *out_replay_guard)
 {
     id<MTLTexture> itarget = drawable_interp.texture;
     MTLRenderPassDescriptor *ipass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -75,17 +76,18 @@ static void fg_encode_interp_pass(
     id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
     if (guard_pso && use_guard && (!split || src)) {
         edge_guard = edge_guard && edge_pso;
-        if (out_replay_guard) *out_replay_guard = !split && !iscaled && !edge_guard;
-        uint32_t linear = filter == 1;
-        [ienc setRenderPipelineState:edge_guard ? edge_pso : guard_pso];
-        if (edge_guard) {
-            float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, 0};
+        id<MTLRenderPipelineState> moved = !midway ? nil : split ? fg_moved_split_pipeline : fg_moved_pipeline;
+        if (out_replay_guard) *out_replay_guard = !split && !iscaled && !edge_guard && !moved;
+        uint32_t linear = filter != 0; // (mtl4-fx.h)
+        [ienc setRenderPipelineState:moved ?: edge_guard ? edge_pso : guard_pso];
+        if (edge_guard || moved) {
+            float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, edge_guard};
             [ienc setFragmentTexture:fg_motion_snap atIndex:3];
             [ienc setFragmentTexture:fg_depth_r32f atIndex:4];
             if (split) [ienc setFragmentTexture:src atIndex:5];
             [ienc setFragmentBytes:params length:sizeof(params) atIndex:1];
             static dispatch_once_t notice;
-            dispatch_once(&notice, ^{
+            if (edge_guard) dispatch_once(&notice, ^{
                 fprintf(stderr, "winmac_metal: FG motion edge guard active\n");
             });
         } else if (split) {

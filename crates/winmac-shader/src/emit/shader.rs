@@ -98,6 +98,10 @@ pub const HEAP_SAMPLERS: u32 = 2048;
 /// holds no buffer view where a shader reads one at an index it computes
 /// (`emit`, "Buffer views at computed heap indices").
 pub const NULL_BUFFER_VIEW: u32 = HEAP_VIEWS - 2;
+/// The heap index of the host's null ray-tracing acceleration structure
+/// view (pointing at the empty top level), used when a heap-indexed ray
+/// query computes an out-of-bounds heap index.
+pub const NULL_STRUCTURE_VIEW: u32 = HEAP_VIEWS - 4;
 /// The view-mark table's register: `t2` (a raw root SRV) in
 /// [`MEMORY_SPACE`] (`emit`, "Write marks").
 pub const VIEW_MARKS: u32 = 2;
@@ -505,6 +509,19 @@ impl Shader {
         let h = self.annotate(block, h, 16, 0);
         self.flags |= flags::RAY_QUERIES;
         self.structures.push((slot, h));
+        h
+    }
+
+    /// The handle of a host ray-tracing structure read from the resource heap
+    /// at `index`, clamped to [`NULL_STRUCTURE_VIEW`] (empty top level) so an
+    /// out-of-bounds index never dereferences a null texture/buffer entry.
+    pub fn heap_structure_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
+        let limit = self.m.i32(NULL_STRUCTURE_VIEW);
+        let over = self.m.cmp(block, pred::IUGT, index, limit);
+        let clamped = self.m.select(block, over, limit, index);
+        // Resource kind 16: RTAccelerationStructure.
+        let h = self.heap_handle(block, clamped, false, nonuniform, (16, 0));
+        self.flags |= flags::RAY_QUERIES;
         h
     }
 

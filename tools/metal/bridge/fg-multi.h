@@ -156,7 +156,7 @@ static BOOL fg_multi_m3(const struct fg_multi *m, const struct present_args *a, 
             break;
         }
         fg_encode_interp_pass(cb, drawable, m->out[sub - 1], m->cur, src, a->overlay, pipeline, filter, fit, split,
-                              !m->reset, NO, m->mv_sx, m->mv_sy, NULL);
+                              !m->reset, NO, NO, m->mv_sx, m->mv_sy, NULL);
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             (void)retain;
             if (done.status == MTLCommandBufferStatusError) {

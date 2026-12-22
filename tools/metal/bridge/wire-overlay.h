@@ -113,9 +113,9 @@ static id<MTLRenderPipelineState> wire_overlay_pipeline(id<MTLFunction> first, i
     return p;
 }
 
-// K_WIRE_RESOLVE: darkens the output toward the wire colour by the coverage. The coverage was drawn with the
-// upscaler's jitter: output pixel p is at p + shift in it (read bilinearly), and at (p + shift + 0.5) * scale
-// in the scene depth, whose nearest of the 4 texels around hides the wire (reversed: k a factor, else an
+// K_WIRE_RESOLVE: darkens the output toward the wire colour by the coverage. Output pixel p is at p + shift in
+// the coverage (read bilinearly; 0 when it was drawn without the upscaler's jitter) and at (p + look + 0.5) * scale
+// in the scene depth, which has the jitter, and whose nearest of the 4 texels around hides the wire (reversed: k a factor, else an
 // absolute bias). Blending is in tone-mapped
 // (Reinhard, v / (1 + v)) space so sub-pixel edges against bright linear HDR sky stay smooth after the
 // title's tone mapping. The output is float, or RGB9E5 packed in R32Uint (MetalFX's).
@@ -123,7 +123,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct P { uint2 size; float gain; float k; packed_float3 color; uint reversed; float2 shift; float2 scale;\n"
-    "    depth2d<float, access::read> depth; };\n"
+    "    depth2d<float, access::read> depth; float2 look; };\n"
     "static inline float covered(texture2d<half, access::read> cov, texture2d<float, access::read> wire,\n"
     "    constant P &a, uint2 p) {\n"
     "    float2 q = float2(p) + a.shift, f = fract(q);\n"
@@ -138,7 +138,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    }\n"
     "    c = saturate(c * a.gain);\n"
     "    if (c <= 0.0f) return 0.0f;\n"
-    "    int2 base = int2(floor((q + 0.5f) * a.scale - 0.5f));\n"
+    "    int2 base = int2(floor((float2(p) + a.look + 0.5f) * a.scale - 0.5f));\n"
     "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
     "    float scene = a.reversed ? 0.0f : 1.0f;\n"
     "    for (int i = 0; i < 4; i++) {\n"
@@ -192,12 +192,54 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
     "    v = blend_wire(v, float3(a.color), c);\n"
     "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
+    "}\n"
+    // K_RAIN_RESOLVE: the layer of the raindrops (rain_layer.rs; colour to add, and in the alpha how much of the picture
+    // they let through) over the output. Output pixel p is at (p + 0.5) * scale + jitter in it, read between its pixels.
+    // The title makes splashes only up to `edge` metres from the camera and stops there in a line; with edge > 0 what is
+    // nearer than that grows faint toward it (reversed depth, metres = near_z / depth, the nearest of the 4 texels around).
+    "struct R { uint2 size; float2 jitter; float2 scale; float near_z; float edge; depth2d<float, access::read> depth; float2 look; };\n"
+    "static inline float4 rain_at(texture2d<half, access::sample> layer, constant R &a, uint2 p) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float2 at = (float2(p) + 0.5f) * a.scale + a.jitter;\n"
+    "    float4 l = float4(layer.sample(s, at / float2(layer.get_width(), layer.get_height()), level(0.0f)));\n"
+    "    if (a.edge > 0.0f && any(l != float4(0.0f, 0.0f, 0.0f, 1.0f))) {\n"
+    "        int2 b = int2(floor(at - 0.5f)), hi = int2(int(a.depth.get_width()), int(a.depth.get_height())) - 1;\n"
+    "        float d = 0.0f;\n"
+    "        for (int i = 0; i < 4; i++) d = max(d, a.depth.read(uint2(clamp(b + int2(i & 1, i >> 1), int2(0), hi))));\n"
+    "        float m = d > 0.0f ? a.near_z / d : a.edge * 2.0f;\n"
+    "        float w = m < a.edge ? 1.0f - smoothstep(0.5f * a.edge, 0.97f * a.edge, m) : 1.0f;\n"
+    "        l = float4(l.rgb * w, mix(1.0f, l.a, w));\n"
+    "    }\n"
+    "    return l;\n"
+    "}\n"
+    // The picture v with the layer over it; what that makes brighter counts look.x, what it makes darker look.y.
+    "static inline float3 rain_over(float3 v, float4 l, float2 look) {\n"
+    "    float3 d = v * l.a + l.rgb - v;\n"
+    "    return max(v + max(d, 0.0f) * look.x + min(d, 0.0f) * look.y, 0.0f);\n"
+    "}\n"
+    "kernel void rain_resolve(texture2d<half, access::sample> layer [[texture(0)]],\n"
+    "    texture2d<float, access::read_write> dst [[texture(1)]], constant R &a [[buffer(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (any(p >= a.size)) return;\n"
+    "    float4 l = rain_at(layer, a, p);\n"
+    "    if (all(l == float4(0.0f, 0.0f, 0.0f, 1.0f))) return;\n"
+    "    float4 v = dst.read(p);\n"
+    "    v.rgb = rain_over(v.rgb, l, a.look);\n"
+    "    dst.write(v, p);\n"
+    "}\n"
+    "kernel void rain_resolve_rgb9e5(texture2d<half, access::sample> layer [[texture(0)]],\n"
+    "    texture2d<uint, access::read_write> dst [[texture(1)]], constant R &a [[buffer(0)]],\n"
+    "    uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (any(p >= a.size)) return;\n"
+    "    float4 l = rain_at(layer, a, p);\n"
+    "    if (all(l == float4(0.0f, 0.0f, 0.0f, 1.0f))) return;\n"
+    "    dst.write(uint4(pack_rgb9e5(rain_over(unpack_rgb9e5(dst.read(p).r), l, a.look)), 0u, 0u, 0u), p);\n"
     "}\n";
 
-struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; };
+struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; float look[2]; };
 
 // From K_WIRE_RESOLVE's operands `o`: coverage, wire depth and output textures, width | height << 32,
-// gain | k, red | green, blue | reversed, shift, scale (float bits), the scene depth's resource id.
+// gain | k, red | green, blue | reversed, shift, scale (float bits), the scene depth's resource id, look.
 static struct wire_resolve_params wire_resolve_args(const u64 *o)
 {
     struct wire_resolve_params wp = { .depth = o[9] };
@@ -205,25 +247,42 @@ static struct wire_resolve_params wire_resolve_args(const u64 *o)
     memcpy(&wp.gain, &o[4], 8);
     memcpy(wp.color, &o[5], 16);
     memcpy(wp.shift, &o[7], 16);
+    memcpy(wp.look, &o[10], 8);
     return wp;
 }
 
-static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
+// K_RAIN_RESOLVE's operands `o`: the layer, the output, width | height << 32, jitter, scale, near plane | edge (float
+// bits), the scene depth's resource id, the look (brighter, darker).
+struct rain_resolve_params { uint32_t size[2]; float jitter[2], scale[2], near_z, edge; u64 depth; float look[2]; };
+
+static struct rain_resolve_params rain_resolve_args(const u64 *o)
 {
-    static id<MTLComputePipelineState> pipelines[2];
+    struct rain_resolve_params rp;
+    memcpy(&rp, &o[2], sizeof(rp));
+    return rp;
+}
+
+static id<MTLComputePipelineState> over_pipeline(int rain, int packed)
+{
+    static id<MTLComputePipelineState> pipelines[4];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_RESOLVE_SOURCE) options:nil error:&e];
-        NSString *names[2] = { @"wire_resolve", @"wire_resolve_rgb9e5" };
-        for (int i = 0; i < 2; i++) {
+        NSString *names[4] = { @"wire_resolve", @"wire_resolve_rgb9e5", @"rain_resolve", @"rain_resolve_rgb9e5" };
+        for (int i = 0; i < 4; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
             if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&e];
             if (!pipelines[i]) fprintf(stderr, "winmac_metal: wire overlay resolve (%s): %s\n",
                 names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return pipelines[packed ? 1 : 0];
+    return pipelines[(rain ? 2 : 0) + (packed ? 1 : 0)];
+}
+
+static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
+{
+    return over_pipeline(0, packed);
 }
 
 // Encodes K_WIRE_RESOLVE's operands `o` on `compute`; 1 when dispatched.
@@ -239,6 +298,23 @@ static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov
     [compute setTexture:wire atIndex:2];
     [compute setBytes:&wp length:sizeof(wp) atIndex:0];
     [compute dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
+            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+    return 1;
+}
+
+// Encodes K_RAIN_RESOLVE's operands `o` on `compute`; 1 when dispatched.
+static int rain_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> layer, id<MTLTexture> dst, const u64 *o)
+{
+    if (!layer || !dst) return 0;
+    id<MTLComputePipelineState> pipeline = over_pipeline(1, dst.pixelFormat == MTLPixelFormatR32Uint);
+    if (!pipeline) return 0;
+    struct rain_resolve_params rp = rain_resolve_args(o);
+    [compute setComputePipelineState:pipeline];
+    [compute setTexture:layer atIndex:0];
+    [compute setTexture:dst atIndex:1];
+    [compute setBytes:&rp length:sizeof(rp) atIndex:0];
+    [compute dispatchThreadgroups:MTLSizeMake((rp.size[0] + 7) / 8, (rp.size[1] + 7) / 8, 1)
             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
     return 1;
