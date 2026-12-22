@@ -18,8 +18,15 @@ static int taken;
 - (id<CAMetalDrawable>)nextDrawable { taken++; return [super nextDrawable]; }
 @end
 
-enum { W = 2560, H = 1440, IW = 1280, IH = 720, STEP = 24, FRAMES = 24 };
+enum { W = 2560, H = 1440, IW = 1280, IH = 720, STEP = 24, FRAMES = 24, CUT = 9 };
 static id<MTLTexture> frames[FRAMES];
+
+// After warmup, jump the test bar by 20 steps to model a camera cut. The
+// usual 24-pixel motion resumes from the first picture of the new shot.
+static int center(int i)
+{
+    return 1000 + (i + (i >= CUT ? 20 : 0)) * STEP;
+}
 
 static id<MTLTexture> shared(MTLPixelFormat f, NSUInteger w, NSUInteger h, const void *px, NSUInteger row)
 {
@@ -59,7 +66,7 @@ static int show(int i, _Atomic u64 *errors)
     pthread_mutex_lock(&submit_lock);
     fg_snap_w = IW; fg_snap_h = IH;
     fg_snap_mv_sx = fg_snap_mv_sy = 1.0f;
-    fg_snap_dt = 1.0f / 30; fg_snap_fov = 60; fg_snap_depth_rev = 1; fg_snap_reset = 0;
+    fg_snap_dt = 1.0f / 30; fg_snap_fov = 60; fg_snap_depth_rev = 1; fg_snap_reset = i == CUT;
     pthread_mutex_unlock(&submit_lock);
     atomic_store(&fg_snap_valid, 1);
     struct present_args a = { .frame = i + 1, .texture = (u64)(uintptr_t)(__bridge void *)frames[i], .width = W, .height = H };
@@ -93,7 +100,7 @@ int main(int argc, char **argv)
         uint32_t *px = malloc(W * H * 4);
         for (int i = 0; i < FRAMES; i++) {
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
-                px[y * W + x] = abs(x - (1000 + i * STEP)) <= 32 ? 0xffffffffu : 0xff202020u;
+                px[y * W + x] = abs(x - center(i)) <= 32 ? 0xffffffffu : 0xff202020u;
             frames[i] = shared(MTLPixelFormatRGBA8Unorm, W, H, px, W * 4);
         }
         float *z = malloc(IW * IH * 4);
@@ -106,13 +113,15 @@ int main(int argc, char **argv)
         for (int i = 0; i < 16; i++) {
             int n = show(i, &errors);
             CHECK(n == 1 || n == mult);
+            if (mult > 2 && i == CUT) CHECK(n == 1);
+            if (mult > 2 && i == CUT + 1) CHECK(n == mult);
             if (n != mult || i < 4) continue;
             full++;
             if (mult == 2) continue;
             // Metal 3 makes them one after the other in one texture: the last is left. Metal 4 has one for each.
             for (int k = metal4 ? 1 : mult - 1; k < mult; k++) {
                 id<MTLTexture> t = !metal4 || k == 1 ? fg_interp_out : fg_multi_tex[k - 2];
-                double at = bar(t), want = 1000 + STEP * (i - 1 + (double)k / mult);
+                double at = bar(t), want = center(i - 1) + (double)STEP * k / mult;
                 if (fabs(at - want) > 2) {
                     fprintf(stderr, "fg-multi: %dx frame %d, made frame %d: bar at %.1f, not %.1f\n", mult, i, k, at, want);
                     return 1;
