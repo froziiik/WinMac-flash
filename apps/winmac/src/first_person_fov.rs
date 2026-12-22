@@ -1,4 +1,4 @@
-//! First-person base FOV at the title's final camera handoff, build 1.0.2.1.
+//! First-person base FOV at the title's final camera handoff, on the supported build.
 //!
 //! Covered by `NOTICE` for earlier GPL-3.0-or-later sources. Uses the
 //! horizontal 16:9 FOV convention (70..=120 degrees).
@@ -7,7 +7,6 @@ use winmac_loader::callhook::{self, Regs};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const PUBLISH_CALL: usize = 0x00c6_cb20;
 const PUBLISH: usize = 0x00f5_1cb0;
 const STACK_FRAME: usize = 0x1d0;
@@ -186,16 +185,12 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
     }
 }
 
-fn supported(hash: &str) -> bool {
-    hash.eq_ignore_ascii_case(BUILD)
-}
-
 /// Called only after the selector hook succeeds, before title startup.
 ///
 /// # Safety
-/// `base` is the mapped title image identified by `hash`, still idle.
-pub(super) unsafe fn install(hash: &str, base: usize) {
-    if base == 0 || !supported(hash) {
+/// `base` is the mapped title image, still idle.
+pub(super) unsafe fn install(base: usize) {
+    if base == 0 {
         return;
     }
     // lea rcx,[rsp+1d0h] immediately before the sole call to the publisher.
@@ -207,7 +202,7 @@ pub(super) unsafe fn install(hash: &str, base: usize) {
         (VIEW_STATE, &[0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0, 0, 0]),
     ];
     for &(rva, expected) in CHECKS {
-        // SAFETY: the hash pins all four ranges to mapped title code.
+        // SAFETY: the selector hook matched this image, so the ranges are mapped title code.
         if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) }
             != expected
         {
@@ -344,8 +339,5 @@ mod tests {
             assert_eq!(adjusted(54.0, target), None);
         }
         assert_eq!(adjusted(130.0, 120.0), None);
-        assert!(supported(BUILD));
-        assert!(!supported("unknown"));
-        assert!(!supported(&BUILD[..8]));
     }
 }

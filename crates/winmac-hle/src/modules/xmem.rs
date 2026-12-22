@@ -1289,6 +1289,26 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     })
 }
 
+/// Views do not overlap, so only the last start below the exclusive end can
+/// reach into a clear from the left. Keep uncertain ranges on the usual path.
+fn empty_clear(physical: &Physical, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    physical.views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+        size != 0
+            && at.is_multiple_of(PAGE)
+            && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|to| to <= base)
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1300,6 +1320,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     // mac: stage 2's counts (`WINMAC_ALIAS_PHYSICAL` set), else nothing.
     let counting = winmac_gpu::physical_counts();
     let mut physical = physical();
+    if pages.is_null() && empty_clear(&physical, base, n) {
+        return address;
+    }
     if !pages.is_null() {
         // SAFETY: the title passes `n` page numbers.
         let pages = unsafe { std::slice::from_raw_parts(pages, n) };

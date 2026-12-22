@@ -1,4 +1,4 @@
-//! Ported from LARP (github.com/larpcity/larp, GPL-3.0-or-later).
+//! Ported from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! Keyboard key caps, PlayStation symbols or Nintendo labels in place of the title's Xbox
 //! button pictures.
@@ -318,7 +318,7 @@ fn labels_for(
 }
 
 /// Both sticks pressed in (L3 + R3) where one key presses both (`focus`, bound under each stick): that key's
-/// label, one cap in place of the two sticks' own keys (Shift + N).
+/// label, one cap in place of the two sticks' own keys (Shift + C).
 fn both_sticks_key(bound: Option<&[(PadControl, Vec<u8>)]>, controls: &[PadControl]) -> Option<&'static str> {
     let ([PadControl::LeftStick, PadControl::RightStick] | [PadControl::RightStick, PadControl::LeftStick]) = controls else {
         return None;
@@ -1127,19 +1127,19 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 
 /// The class a live icon looks up each frame; the lookup hook answers it
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
-pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
+pub(crate) const LOOK_PROBE: &[u8] = b"wm_look.Current";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
 pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
-    b"larp_look.L0",
-    b"larp_look.L1",
-    b"larp_look.L2",
-    b"larp_look.L3",
-    b"larp_look.L4",
+    b"wm_look.L0",
+    b"wm_look.L1",
+    b"wm_look.L2",
+    b"wm_look.L3",
+    b"wm_look.L4",
 ];
 
 /// The base of the live icon classes.
-const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
+const LIVE_BASE: &[u8] = b"wm_live.LiveIcon";
 
 /// The class name of icon `number` under `platform`.
 pub(crate) fn icon_class(platform: &[u8], number: u32) -> Vec<u8> {
@@ -1184,9 +1184,9 @@ fn live_classes(
     }
     let base = abc.class_name(LIVE_BASE)?;
     let slots = std::array::from_fn::<_, { LOOKS.len() }, _>(|i| {
-        abc.qname(b"", format!("larpLook{i}").as_bytes())
+        abc.qname(b"", format!("wmLook{i}").as_bytes())
     });
-    let frame = abc.qname(b"", b"larpFrame");
+    let frame = abc.qname(b"", b"wmFrame");
     let add_child = abc.qname(b"", b"addChild");
     let remove_children = abc.qname(b"", b"removeChildren");
     let add_listener = abc.qname(b"", b"addEventListener");
@@ -1235,7 +1235,7 @@ fn live_classes(
         locals: LOOKS.len() as u32 + 1,
         code,
     };
-    // larpFrame(event): the look picked now is the marker the probe gives;
+    // wmFrame(event): the look picked now is the marker the probe gives;
     // each look's instance is visible when it is that look's, the Xbox one
     // also when the probe gives no alternate marker.
     let mut code = Code::new()
@@ -2052,8 +2052,8 @@ mod tests {
         assert!(exported.iter().all(|look| look.numbers & (1 << 30) != 0));
         assert!(
             combined
-                .windows(b"LarpStored_Main_Button_30".len())
-                .any(|s| s == b"LarpStored_Main_Button_30"),
+                .windows(b"WmStored_Main_Button_30".len())
+                .any(|s| s == b"WmStored_Main_Button_30"),
             "old AS3 definition moved aside"
         );
         for (id, class) in original.classes().unwrap() {
@@ -2090,8 +2090,8 @@ mod tests {
             b"platform_live.input_icons",
             b"removeChildren",
             b"enterFrame",
-            b"larp_look.Current",
-            b"larpLook4",
+            b"wm_look.Current",
+            b"wmLook4",
         ] {
             assert!(
                 body.windows(word.len()).any(|s| s == word),

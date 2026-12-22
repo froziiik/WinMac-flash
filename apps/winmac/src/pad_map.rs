@@ -1,6 +1,6 @@
 //! Capacitive map gestures, delivered only from the live map camera
-//! lookup. Series 1.0.2.1 layout and camera helpers adapted from
-//! larpcity/larp d2713d0, crates/larp-hle/src/mapmouse.rs (GPL-3.0-or-later).
+//! lookup. Series layout and camera helpers adapted from
+//! earlier GPL-3.0-or-later projects (see NOTICE).
 //! No cursor injection, simulated sticks or global zoom buttons.
 
 #[repr(C, align(16))]
@@ -111,7 +111,7 @@ unsafe extern "system" fn camera(holder: usize) -> usize {
 }
 
 /// # Safety
-/// Exact Series 1.0.2.1 image, bound and not running.
+/// The title image, bound and not running.
 #[cfg(windows)]
 pub(super) unsafe fn install(image: &winmac_loader::LoadedImage) -> anyhow::Result<()> {
     const LOOKUP: u32 = 0x232_4020;
@@ -124,7 +124,7 @@ pub(super) unsafe fn install(image: &winmac_loader::LoadedImage) -> anyhow::Resu
         anyhow::ensure!(found == expected, "map routine mismatch");
         Ok(at)
     };
-    // SAFETY: exact title hash, matching entries, Win64 signatures, and
+    // SAFETY: matching entries, Win64 signatures, and
     // a camera call site in the map input update only.
     unsafe {
         let map = Map {

@@ -415,3 +415,46 @@ pub struct Resolution {
     /// The sizes the title has a display mode for, `[width, height]`.
     pub modes: Vec<[u32; 2]>,
 }
+
+/// `[upscaler]` (`WINMAC_UPSCALER`, `WINMAC_RENDER_SCALE`, `WINMAC_RENDER_SIZE`):
+/// upscaler picker functions and render-scale sites for both upscaler paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upscaler {
+    /// Primary upscaler picker (`sub rsp, 0x28 ...`).
+    pub picker: Code,
+    /// Per-frame copy of the upscaler picker (`sub rsp, 0x28 ...`).
+    pub picker_copy: Code,
+    /// Title's own upscaler render scale (`mov dword [rcx + disp32], imm32`).
+    pub own_scale: Code,
+    /// Title's own upscaler max render scale (`vmaxss xmm0, xmm0, [reg + disp32]`).
+    pub own_scale_max: Code,
+    /// Title's own upscaler 1.0 upper clamp (`vminss xmm1, xmm1, xmm0`).
+    pub own_scale_clamp: Code,
+    /// FidelityFX upscaler render-scale select (22-byte console-select block).
+    pub ffx_scale: Code,
+}
+
+/// `[virtual_ui]` (`WINMAC_VIRTUAL_4K_UI=1`): the 14 sites that keep UI layout
+/// in virtual 3840x2160 and rescale viewports and pause-map coordinates into
+/// a non-4K `WINMAC_OUTPUT` size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtualUi {
+    pub ui_res_w: Code,
+    pub ui_res_h: Code,
+    pub ui_res_wh: Code,
+    pub ui_grc_vp: Code,
+    pub ui_map_check: Code,
+    pub ui_w2s_norm: Code,
+    pub sf_vp_tramp: Code,
+    pub sf_vp_call: Code,
+    pub map_hit_tramp: Code,
+    pub map_blip_hit_call: Code,
+    pub map_cursor_world: Code,
+    pub map_px_to_norm: Code,
+    pub map_set_cursor_px: Code,
+    pub map_hit_region_px: Code,
+    /// Target RVA for normalized pause-map unprojection (`MapNormToWorld`).
+    pub map_norm_to_world: u32,
+}

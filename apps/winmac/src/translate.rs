@@ -1,22 +1,30 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
+#[cfg(windows)]
 use winmac_shader::emit::host::{self, Host};
+#[cfg(windows)]
 use winmac_shader::emit::{self, validator::Validator};
+#[cfg(windows)]
 use winmac_shader::structure::{self, Atom, LaneExit};
-use winmac_shader::{
-    Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
-};
+use winmac_shader::HwStage;
+#[cfg(windows)]
+use winmac_shader::{Container, FourCC, NativeProgram, RootType, ShaderError, ir, native_programs};
+#[cfg(windows)]
 use winmac_shader::{io, resource};
 
-use crate::shader::{MAX_FILE, Source, sources};
+#[cfg(windows)]
+use crate::shader::Source;
+use crate::shader::{MAX_FILE, sources};
 
+#[cfg(windows)]
 #[derive(Default)]
 struct Tally {
     containers: usize,
@@ -80,6 +88,7 @@ struct Tally {
     lines: Vec<String>,
 }
 
+#[cfg(windows)]
 impl Tally {
     fn fail(&mut self, reason: String, example: impl FnOnce() -> String) {
         if self.list {
@@ -148,9 +157,11 @@ impl Tally {
 }
 
 /// Emitted shaders by label, shared between threads.
+#[cfg(windows)]
 type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader)>>>;
 
 /// The optional checks after emission, one set per thread.
+#[cfg(windows)]
 struct Checks {
     /// Shaders named in `WINMAC_PAIRS` (`vs+ps,...`, label substrings),
     /// kept to build those pipelines after the walk.
@@ -190,6 +201,7 @@ struct Checks {
     whole_wave: bool,
 }
 
+#[cfg(windows)]
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
@@ -424,20 +436,52 @@ pub fn run(
 
 /// The cache folder already identifies the translator. Include the pack
 /// revision and runtime variants so switching settings can warm another set.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
     let meta = pack.metadata().ok()?;
     let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
     let mut key = blake3::Hasher::new();
     key.update(winmac_gpu::shader_warmup_key());
-    key.update(pack.as_os_str().as_encoded_bytes());
+    let pack_key = winmac_gpu::pipeline::canonical_path_for_hash(&pack.to_string_lossy());
+    key.update(pack_key.as_bytes());
     key.update(&meta.len().to_le_bytes());
     key.update(&modified.as_nanos().to_le_bytes());
-    for name in ["WINMAC_SHADER_REPLACE", "WINMAC_SHADER_REPLACE_DIR", "WINMAC_TITLE_PROFILE",
-                 "WINMAC_OUTPUT", "WINMAC_CONSOLE", "WINMAC_CONSERVATIVE_HIZ"] {
+    for name in [
+        "WINMAC_SHADER_REPLACE",
+        "WINMAC_SHADER_REPLACE_DIR",
+        "WINMAC_TITLE_PROFILE",
+        "WINMAC_OUTPUT",
+        "WINMAC_CONSOLE",
+        "WINMAC_CONSERVATIVE_HIZ",
+        "WINMAC_GPU",
+        "WINMAC_PREWARM_METAL",
+        "WINMAC_METAL_MTL4_COMPILER",
+        "WINMAC_METAL_IR_FLAGS",
+        "WINMAC_METAL_BOUNDS",
+        "WINMAC_METAL_NATIVE_SAMPLES",
+        "WINMAC_METAL_F16_RNE",
+        "WINMAC_METAL_REQ_TPG",
+        "WINMAC_DEPTH_OF_FIELD",
+        "WINMAC_VIGNETTE",
+        "WINMAC_DARK_EDGES",
+        "WINMAC_HEAT_HAZE",
+    ] {
         key.update(&[0]);
         if let Some(value) = std::env::var_os(name) {
-            key.update(value.as_encoded_bytes());
+            if matches!(name, "WINMAC_SHADER_REPLACE_DIR" | "WINMAC_TITLE_PROFILE") {
+                let norm = winmac_gpu::pipeline::canonical_path_for_hash(&value.to_string_lossy());
+                key.update(norm.as_bytes());
+            } else {
+                key.update(value.as_encoded_bytes());
+            }
+        }
+    }
+    if let Some(m) = winmac_gpu::pipeline::msc_lib_metadata() {
+        key.update(&m.len().to_le_bytes());
+        if let Ok(mod_t) = m.modified()
+            && let Ok(since) = mod_t.duration_since(std::time::UNIX_EPOCH)
+        {
+            key.update(&since.as_nanos().to_le_bytes());
         }
     }
     Some(dir.join(format!("warm-{}.done", key.finalize().to_hex())))
@@ -449,12 +493,17 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
 /// then the shader pack's pipelines go into the pipeline library
 /// (`prebuild`).
 pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result<()> {
-    let paths = crate::default_paths(paths)?;
+    let paths: Vec<PathBuf> = crate::default_paths(paths)?
+        .into_iter()
+        .map(winmac_core::normalize_host_path)
+        .collect();
     let config = winmac_core::Config::load()?;
     let shaders = config.cache_subdir("shaders")?;
+    let metal = std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
     // Match d3d12x::use_shader_cache before any worker can open the Metal device.
-    if pipelines && std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal")) {
+    if metal {
         winmac_gpu::use_metal_cache(config.cache_subdir("metal")?);
+        winmac_gpu::pipeline::use_pipeline_cache(config.cache_subdir("pipelines")?);
     }
     let Some(dir) = winmac_gpu::shader_cache::use_shader_cache(shaders.clone()) else {
         anyhow::bail!("no shader cache in {}", shaders.display());
@@ -474,17 +523,31 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     // Recent pipelines fetch their own shaders on demand. Leave the full
     // shader pack completion marker alone, even on a cold cache.
     if pipelines && mode == "recent" {
-        anyhow::ensure!(std::env::var("WINMAC_GPU").as_deref() == Ok("metal"), "recent pipelines require Metal");
+        anyhow::ensure!(metal, "recent pipelines require Metal");
         return crate::prebuild::run(&paths, threads, true);
     }
     // The pre-build's key listing (diagnostics) translates nothing.
     if pipelines && std::env::var_os("WINMAC_PREBUILD_KEYS").is_some() {
         return crate::prebuild::run(&paths, threads, false);
     }
+    // On native Metal, also warm Stage-2 Metal IR (`.ir` cache) for standalone
+    // VS/MS/PS shaders and compile standalone compute PSOs into the Metal archive
+    // right alongside Stage-1 DXIL translation (opt-out via WINMAC_PREWARM_METAL=0).
+    let warm_metal = metal
+        && !pipelines
+        && std::env::var("WINMAC_PREWARM_METAL").as_deref() != Ok("0")
+        && std::env::var_os("WINMAC_METAL_NO_CACHE").is_none()
+        && std::env::var("WINMAC_METAL_CACHE").as_deref() != Ok("0");
+    if warm_metal {
+        winmac_gpu::pipeline::enable_prebuild_mode();
+    }
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
+    let skipped: Mutex<BTreeMap<String, (usize, String)>> = Mutex::new(BTreeMap::new());
     // Usable cache hits, new translations, and refusals (including cached errors).
     let counts = [const { AtomicUsize::new(0) }; 3];
+    // Metal Stage-2 IR warmed, compute PSOs built, compute PSOs already cached, Metal failures.
+    let metal_counts = [const { AtomicUsize::new(0) }; 4];
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -493,17 +556,22 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(threads.max(1) * 4);
+            let rx = Mutex::new(rx);
+            let taken = AtomicUsize::new(0);
+            let total = AtomicUsize::new(0);
+            let discovered = AtomicUsize::new(0);
+            let path = entry.path();
             std::thread::scope(|s| {
-                let workers: Vec<_> = (0..threads.min(jobs.len()))
+                let workers: Vec<_> = (0..threads.max(1))
                     .map(|_| {
                         s.spawn(|| {
-                            while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                                let Some(bytes) = job.bytes() else { continue };
+                            loop {
+                                let bytes = match lock(&rx).recv() {
+                                    Ok(bytes) => bytes,
+                                    Err(_) => break,
+                                };
+                                taken.fetch_add(1, Ordering::Relaxed);
                                 // As the title passes it: the container's own size
                                 // (a raw source runs on to the end of the file).
                                 let size = bytes.get(0x18..0x1c).map_or(0, |b| {
@@ -517,12 +585,49 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                 let one = std::time::Instant::now();
                                 let (done, cached) =
                                     winmac_gpu::shader_cache::host_shader(container);
-                                let k = match (done.is_ok(), cached) {
-                                    (false, _) => 2,
-                                    (true, true) => 0,
-                                    (true, false) => 1,
+                                let k = match (&done, cached) {
+                                    (Err(reason), _) => {
+                                        let short = hash.to_hex()[..16].to_string();
+                                        lock(&skipped)
+                                            .entry(reason.to_string())
+                                            .and_modify(|(n, _)| *n += 1)
+                                            .or_insert((1, short));
+                                        2
+                                    }
+                                    (Ok(_), true) => 0,
+                                    (Ok(_), false) => 1,
                                 };
                                 counts[k].fetch_add(1, Ordering::Relaxed);
+                                if warm_metal
+                                    && let Ok(ref host) = done
+                                {
+                                    match host.stage {
+                                        HwStage::Cs => {
+                                            let p = winmac_gpu::pipeline::Prebuild::compute(container);
+                                            if winmac_gpu::pipeline::prebuilt(&p.key()) {
+                                                metal_counts[2].fetch_add(1, Ordering::Relaxed);
+                                            } else if p.make().is_ok() {
+                                                metal_counts[1].fetch_add(1, Ordering::Relaxed);
+                                            } else {
+                                                metal_counts[3].fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                        HwStage::Vs | HwStage::Ms | HwStage::Ps => {
+                                            let stage = match host.stage {
+                                                HwStage::Vs => "vertex",
+                                                HwStage::Ms => "mesh",
+                                                HwStage::Ps => "pixel",
+                                                _ => unreachable!(),
+                                            };
+                                            if winmac_gpu::pipeline::Prebuild::warm_shader_ir(stage, container).is_ok() {
+                                                metal_counts[0].fetch_add(1, Ordering::Relaxed);
+                                            } else {
+                                                metal_counts[3].fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 tracing::debug!(
                                     hash = %&hash.to_hex()[..16],
                                     ms = one.elapsed().as_millis() as u64,
@@ -534,28 +639,50 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                         })
                     })
                     .collect();
+                let producer = s.spawn(|| {
+                    let _ = crate::discovery::visit_with_total(
+                        path,
+                        |est| total.store(est, Ordering::Release),
+                        |bytes| {
+                            discovered.fetch_add(1, Ordering::Relaxed);
+                            tx.send(bytes.into_owned()).is_ok()
+                        },
+                    );
+                    drop(tx);
+                });
                 let [c, t, r] = &counts;
-                report(
-                    entry.path(),
-                    jobs.len(),
+                report_streaming(
+                    path,
+                    &total,
+                    &discovered,
                     "containers",
-                    &next,
+                    &taken,
                     started,
+                    &producer,
                     &workers,
                     || {
                         let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
-                        format!(
+                        let mut text = format!(
                             "; all files so far: {} cached, {} translated, {} refused",
                             n(c),
                             n(t),
                             n(r)
-                        )
+                        );
+                        if warm_metal {
+                            text.push_str(&format!(
+                                "; metal: {} IR, {} compute",
+                                n(&metal_counts[0]),
+                                n(&metal_counts[1])
+                            ));
+                        }
+                        text
                     },
                 );
             });
         }
     }
     let [cached, translated, refused] = counts.map(AtomicUsize::into_inner);
+    let skipped = skipped.into_inner().unwrap_or_else(|e| e.into_inner());
     let bytes: u64 = walkdir::WalkDir::new(&dir)
         .into_iter()
         .filter_map(Result::ok)
@@ -569,6 +696,23 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         cached + translated + refused,
         started.elapsed().as_secs_f64()
     );
+    if !skipped.is_empty() {
+        let mut by_count: Vec<_> = skipped.into_iter().collect();
+        by_count.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+        for (reason, (count, sample)) in by_count {
+            println!("  skipped    {count:>5}  {reason} (e.g. {sample})");
+        }
+    }
+    if warm_metal {
+        winmac_gpu::pipeline::save_pipeline_cache();
+        let [ir_warmed, cs_built, cs_cached, metal_failed] = metal_counts.map(AtomicUsize::into_inner);
+        println!(
+            "metal        {ir_warmed} graphics IR warmed, {cs_built} compute PSOs built, {cs_cached} compute cached, {metal_failed} failed"
+        );
+        if let Some(summary) = winmac_gpu::pipeline::metal_archive_summary() {
+            println!("metal_archive {summary}");
+        }
+    }
     if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0) {
         std::fs::write(path, b"ok")?;
     }
@@ -625,6 +769,81 @@ pub(crate) fn report<T>(
     eprintln!("{}{}", if terminal { "\r" } else { "" }, line());
 }
 
+/// Like [`report`], but runs concurrently with a streaming discovery producer
+/// so progress lines (and the macOS prewarm progress window) update while the
+/// bounded channel is still being fed.
+fn report_streaming<P, T>(
+    file: &Path,
+    total: &AtomicUsize,
+    discovered: &AtomicUsize,
+    what: &str,
+    next: &AtomicUsize,
+    started: std::time::Instant,
+    producer: &std::thread::ScopedJoinHandle<'_, P>,
+    workers: &[std::thread::ScopedJoinHandle<'_, T>],
+    extra: impl Fn() -> String,
+) {
+    use std::io::IsTerminal;
+    if workers.is_empty() {
+        return;
+    }
+    let terminal = std::io::stderr().is_terminal();
+    let live = terminal || std::env::var_os("WINMAC_PREWARM").is_some();
+    let every = std::time::Duration::from_secs(if live { 1 } else { 10 });
+    let format_line = |final_line: bool| -> Option<String> {
+        let jobs = if final_line {
+            discovered.load(Ordering::Acquire)
+        } else {
+            total
+                .load(Ordering::Acquire)
+                .max(discovered.load(Ordering::Acquire))
+        };
+        if jobs == 0 {
+            return None;
+        }
+        let busy = if final_line {
+            0
+        } else {
+            workers.iter().filter(|w| !w.is_finished()).count()
+        };
+        let taken = next.load(Ordering::Relaxed).min(jobs);
+        let done = if final_line {
+            jobs
+        } else {
+            taken.saturating_sub(busy)
+        };
+        let pct = if final_line {
+            100
+        } else {
+            (done * 100 / jobs.max(1)).min(99)
+        };
+        Some(format!(
+            "{}: {done} of {jobs} {what} ({pct}%), {:.0} s{}",
+            file.display(),
+            started.elapsed().as_secs_f64(),
+            extra()
+        ))
+    };
+    let mut shown = std::time::Instant::now();
+    while !producer.is_finished() || !workers.iter().all(|w| w.is_finished()) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if shown.elapsed() >= every {
+            shown = std::time::Instant::now();
+            if let Some(line) = format_line(false) {
+                if terminal {
+                    eprint!("\r{line}");
+                } else {
+                    eprintln!("{line}");
+                }
+            }
+        }
+    }
+    if let Some(line) = format_line(true) {
+        eprintln!("{}{line}", if terminal { "\r" } else { "" });
+    }
+}
+
+#[cfg(windows)]
 fn translate(
     source: &Source,
     path: &Path,
@@ -789,6 +1008,7 @@ fn translate(
 }
 
 /// Validates an emitted shader if asked to.
+#[cfg(windows)]
 fn check(
     mut shader: emit::HostShader,
     t: &mut Tally,
@@ -872,6 +1092,7 @@ fn check(
 
 /// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated,
 /// 3 pipelines.
+#[cfg(windows)]
 fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
     let [a, b, c, d] = match stage {
         HwStage::Cs => [
@@ -896,6 +1117,7 @@ fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
     [a, b, c, d].into_iter().nth(k).expect("0 to 3")
 }
 
+#[cfg(windows)]
 fn tally_io(r: &io::Io, t: &mut Tally) {
     t.io_raised += 1;
     for (_, i) in &r.interps {
@@ -920,6 +1142,7 @@ fn tally_io(r: &io::Io, t: &mut Tally) {
     }
 }
 
+#[cfg(windows)]
 fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
     t.tracked += 1;
     t.scalar += r.scalar.len();
@@ -1014,6 +1237,7 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
     t.unlisted += traced.difference(&listed).count();
 }
 
+#[cfg(windows)]
 fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Tally) {
     t.structured += 1;
     for (block, guards) in program.blocks.iter().zip(&s.guards) {
@@ -1052,7 +1276,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]

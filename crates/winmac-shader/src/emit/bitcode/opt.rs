@@ -59,10 +59,14 @@ pub const REUSE: u32 = 4;
 pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
+/// One read for one place of the host's own tables (`Module::host_tables`) wherever an earlier one reaches,
+/// not only within a block: nothing a shader runs stores there. Works through [`REUSE`].
+pub const TABLES: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
-/// Every pass.
-pub const ALL: u32 = MODULE;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES;
+/// The passes a program gets when none are named: every pass but [`TABLES`], which measured no gain (Apple
+/// family 10, one pair) and so stays one to ask for (`WINMAC_SHADER_CLEAN_PASSES=63`).
+pub const ALL: u32 = MODULE & !TABLES;
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -392,6 +396,48 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    /// A `Const::Float`'s raw f32 bits, if `v` is one.
+    fn float_k(&self, v: V) -> Option<u32> {
+        let V::Const(i) = v else { return None };
+        match self.consts[i as usize].1 {
+            Const::Float(bits) => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` (an i32) is known to have all upper 16 bits zero.
+    fn zero_hi16(&self, v: V) -> bool {
+        if let Some((_, k)) = self.int_k(v) {
+            return (k >> 16) == 0;
+        }
+        let V::Inst(idx) = v else { return false };
+        match self.insts[idx as usize].op {
+            Op::Cast(Cast::ZExt, z) => self.int_bits(self.type_of(z)).is_some_and(|b| b <= 16),
+            Op::Bin(Bin::And, a, b) => {
+                self.int_k(a).is_some_and(|(_, m)| (m >> 16) == 0)
+                    || self.int_k(b).is_some_and(|(_, m)| (m >> 16) == 0)
+            }
+            Op::Bin(Bin::LShr, _, s) => self.int_k(s).is_some_and(|(_, sh)| sh >= 16),
+            _ => false,
+        }
+    }
+
+    /// Whether `v` (an i32) is known to have all low 16 bits zero.
+    fn zero_lo16(&self, v: V) -> bool {
+        if let Some((_, k)) = self.int_k(v) {
+            return (k & 0xFFFF) == 0;
+        }
+        let V::Inst(idx) = v else { return false };
+        match self.insts[idx as usize].op {
+            Op::Bin(Bin::Shl, _, s) => self.int_k(s).is_some_and(|(_, sh)| sh >= 16),
+            Op::Bin(Bin::And, a, b) => {
+                self.int_k(a).is_some_and(|(_, m)| (m & 0xFFFF) == 0)
+                    || self.int_k(b).is_some_and(|(_, m)| (m & 0xFFFF) == 0)
+            }
+            _ => false,
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -399,8 +445,40 @@ impl Module {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
-                // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
-                // every `x` (a negative zero, a signalling NaN).
+                // Floats: under `fast_math_flags` (`UnsafeAlgebra | NoSignedZeros`),
+                // exact zero/one identities and finite constant folding are valid.
+                if matches!(self.types[ty.0 as usize], TypeDef::Float) {
+                    if self.fast_math_flags == 0 {
+                        return None;
+                    }
+                    let (fa, fb) = (self.float_k(a), self.float_k(b));
+                    if let (Some(xa), Some(xb)) = (fa, fb) {
+                        let (x, y) = (f32::from_bits(xa), f32::from_bits(xb));
+                        if x.is_finite() && y.is_finite() {
+                            let r = match op {
+                                Bin::Add => Some(x + y),
+                                Bin::Sub => Some(x - y),
+                                Bin::Mul => Some(x * y),
+                                Bin::SDiv if y != 0.0 => Some(x / y),
+                                _ => None,
+                            };
+                            if let Some(r) = r.filter(|v| v.is_finite()) {
+                                return Some(self.f32(r.to_bits()));
+                            }
+                        }
+                    }
+                    let is_zero = |k: Option<u32>| k.is_some_and(|bits| (bits & 0x7FFF_FFFF) == 0);
+                    let is_one = |k: Option<u32>| k == Some(0x3F80_0000);
+                    return match op {
+                        Bin::Add if is_zero(fb) => Some(a),
+                        Bin::Add if is_zero(fa) => Some(b),
+                        Bin::Sub if is_zero(fb) => Some(a),
+                        Bin::Mul if is_one(fb) => Some(a),
+                        Bin::Mul if is_one(fa) => Some(b),
+                        Bin::SDiv if is_one(fb) => Some(a),
+                        _ => None,
+                    };
+                }
                 let bits = self.int_bits(ty)?;
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
                 let all = mask(bits);
@@ -424,6 +502,36 @@ impl Module {
                     };
                     return Some(self.k(ty, bits, r));
                 }
+                if bits == 32 {
+                    match (op, ka, kb) {
+                        (Bin::And, _, Some(0xFFFF)) if self.zero_hi16(a) => return Some(a),
+                        (Bin::And, Some(0xFFFF), _) if self.zero_hi16(b) => return Some(b),
+                        (Bin::LShr, _, Some(16)) => {
+                            if let V::Inst(ax) = a {
+                                match self.insts[ax as usize].op {
+                                    Op::Bin(Bin::Shl, inner, s)
+                                        if self.int_k(s).is_some_and(|(_, sh)| sh == 16)
+                                            && self.zero_hi16(inner) =>
+                                    {
+                                        return Some(inner);
+                                    }
+                                    Op::Bin(Bin::Or, p, q) if self.zero_hi16(p) => {
+                                        self.insts[i as usize].op = Op::Bin(Bin::LShr, q, b);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                    Op::Bin(Bin::Or, p, q) if self.zero_hi16(q) => {
+                                        self.insts[i as usize].op = Op::Bin(Bin::LShr, p, b);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 match (op, ka, kb) {
                     (
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
@@ -440,6 +548,7 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
                     _ => None,
                 }
             }
@@ -584,10 +693,66 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // Truncation to 16 bits sees through high-bit masks and high-half inserts.
+                        if op == Cast::Trunc && to == 16 && self.int_bits(from) == Some(32)
+                            && let V::Inst(xi) = x
+                        {
+                            match self.insts[xi as usize].op {
+                                Op::Bin(Bin::And, a, k)
+                                    if self.int_k(k).is_some_and(|(_, m)| (m & 0xFFFF) == 0xFFFF) =>
+                                {
+                                    self.insts[i as usize].op = Op::Cast(Cast::Trunc, a);
+                                    *changed = true;
+                                    return None;
+                                }
+                                Op::Bin(Bin::And, k, a)
+                                    if self.int_k(k).is_some_and(|(_, m)| (m & 0xFFFF) == 0xFFFF) =>
+                                {
+                                    self.insts[i as usize].op = Op::Cast(Cast::Trunc, a);
+                                    *changed = true;
+                                    return None;
+                                }
+                                Op::Bin(Bin::Or, a, b) if self.zero_lo16(b) => {
+                                    self.insts[i as usize].op = Op::Cast(Cast::Trunc, a);
+                                    *changed = true;
+                                    return None;
+                                }
+                                Op::Bin(Bin::Or, a, b) if self.zero_lo16(a) => {
+                                    self.insts[i as usize].op = Op::Cast(Cast::Trunc, b);
+                                    *changed = true;
+                                    return None;
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                    Cast::FpTrunc => {
+                        if self.fast_math_flags != 0
+                            && let Some((Cast::FpExt, z)) = through
+                            && self.type_of(z) == ty
+                        {
+                            return Some(z);
+                        }
                         None
                     }
                     _ => None,
                 }
+            }
+            Op::Call(f, ref args) if args.len() == 2 => {
+                // Idempotent unary float ops: saturate(saturate(x)) == saturate(x) and fabs(fabs(x)) == fabs(x).
+                let op_k = self.int_k(args[0]).map(|k| k.1);
+                if matches!(op_k, Some(6 | 7))
+                    && matches!(self.funcs[f as usize].name.as_str(), "dx.op.unary.f32" | "dx.op.unary.f16")
+                    && let V::Inst(inner) = args[1]
+                    && let Op::Call(f2, ref args2) = self.insts[inner as usize].op
+                    && f2 == f
+                    && args2.len() == 2
+                    && self.int_k(args2[0]).map(|k| k.1) == op_k
+                {
+                    return Some(args[1]);
+                }
+                None
             }
             _ => None,
         }
@@ -627,10 +792,12 @@ impl Module {
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
                 // Integer sums, products and bit operations whichever way
-                // round; float ones as written (which NaN an operation of
-                // two NaNs gives is the hardware's choice by operand).
-                let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                    && self.int_bits(inst.ty).is_some();
+                // round; float add/mul also commute under fast_math_flags.
+                let commutes = (matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                    && self.int_bits(inst.ty).is_some())
+                    || (self.fast_math_flags != 0
+                        && matches!(op, Bin::Add | Bin::Mul)
+                        && matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half));
                 let (a, b) = if commutes && b < a {
                     (*b, *a)
                 } else {
@@ -794,7 +961,15 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let mut class = self.class(&effects, i);
+                if passes & TABLES != 0
+                    && class == Effect::Reads
+                    && let Op::Call(_, args) = &self.insts[i as usize].op
+                    && args.len() > 1
+                    && self.host_tables.contains(&args[1])
+                {
+                    class = Effect::Pure;
+                }
                 if passes & REUSE != 0
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)

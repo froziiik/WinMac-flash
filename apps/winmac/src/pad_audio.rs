@@ -1,6 +1,6 @@
 //! Read PadHaptics and optionally observe the separate scanner groups.
-//! Series layout from larpcity/larp d2713d0 (GPL-3.0-or-later),
-//! crates/larp-hle/src/modules/gameinput/haptics.rs. The final mix is never read.
+//! Series layout from earlier GPL-3.0-or-later projects (see NOTICE).
+//! The final mix is never read.
 #[path = "pad_speaker.rs"]
 mod speaker;
 #[cfg(windows)]
@@ -81,7 +81,7 @@ unsafe extern "system" fn output(group: usize) -> usize {
 }
 
 /// # Safety
-/// Called only for the verified Series 1.0.2.1 image before any title thread runs.
+/// Called only for the bound title image before any title thread runs.
 #[cfg(windows)]
 pub(super) unsafe fn install(image: &winmac_loader::LoadedImage) -> anyhow::Result<()> {
     const STEP: u32 = 0x4e5_9960;

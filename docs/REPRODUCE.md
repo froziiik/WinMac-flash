@@ -1,7 +1,7 @@
 # Reproduce the native Metal numbers
 
 This is the exact setup behind the published fps numbers, so that someone with the same Mac gets the same result. You need
-your own copy of the title; the replacement shaders are in `shaders/replace/` (see [asset-policy.md](asset-policy.md)).
+your own copy of the title. The repository ships no title shaders (see [asset-policy.md](asset-policy.md)).
 
 ## The machine the numbers come from
 
@@ -41,7 +41,7 @@ Other memory sizes work but were not measured: results will differ. 16 GB Macs n
    WINMAC_UPSCALER_MODE=quality tools/macos/bench-native.sh "/path/to/<title executable>.exe" mytag 300
    ```
    It prints one line, for example `min=14.6 p5=16.6 p10=22.9 med=27.1 mean=26.3 >=20:95% >=25:78% >=30:9%` (5 s windows). The log
-   is `bench-logs/mytag.log`. `DETAIL=1 tools/macos/score-bench.sh bench-logs/mytag.log` shows every window.
+   is `bench-logs/mytag.log`. `BUCKETS=1 tools/macos/score-bench.sh bench-logs/mytag.log` (or `--buckets`) prints the aggregate ms-bucket summary (including `WINMAC_METAL_STATS=1` Rust phases/percentiles and `WINMAC_METAL_CPU_TIMES=1` bridge timings when present); `DETAIL=1` (or `--detail`) prints the bucket summary and every window.
 
 ## What you should see on the same Mac
 

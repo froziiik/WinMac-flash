@@ -1,4 +1,4 @@
-//! Restore missing free-roam rain on build 1.0.2.1.
+//! Restore missing free-roam rain on the supported build.
 //!
 //! Covered by `NOTICE` for earlier GPL-3.0-or-later sources.
 //!
@@ -12,8 +12,6 @@ use std::sync::{Mutex, OnceLock};
 
 use winmac_game::hooks::{Weather, WeatherGlobals};
 
-/// Executable BLAKE3 for the verified 1.0.2.1 layout.
-const IMAGE: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 const WEATHER_TYPE_COUNT: usize = 0x0AB4_5E80;
 const WEATHER_TYPES_PTR: usize = 0x0AB4_5EB8;
@@ -557,10 +555,7 @@ static STATE: Mutex<State> = Mutex::new(State {
 });
 static ORIG_UPDATE_DYNAMIC: AtomicUsize = AtomicUsize::new(0);
 
-fn supported(hash: &str) -> Option<Weather> {
-    if !hash.eq_ignore_ascii_case(IMAGE) {
-        return None;
-    }
+fn supported() -> Option<Weather> {
     winmac_game::hooks::hooks().weather
 }
 
@@ -728,20 +723,20 @@ extern "system" fn hook_update_dynamic() {
 
 /// Install before the title starts when `WINMAC_RAIN_FIX=1` is set.
 /// Shares the built-in weather hook if it was installed.
-pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool) {
+pub(crate) fn install(base: usize, size: usize, weather_hooked: bool) {
     let default_on =
         std::env::var("WINMAC_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
     if !default_on {
         return;
     }
-    let Some(w) = supported(hash) else { return };
+    let Some(w) = supported() else { return };
     if !valid_image(base, size, &w) {
         tracing::warn!("rain fix: invalid weather image ranges");
         return;
     }
     if !weather_hooked {
         let f = w.update_dynamic;
-        // SAFETY: exact build, mapped function bounds checked above. The
+        // SAFETY: mapped function bounds checked above. The
         // loader checks all displaced bytes before writing the detour.
         if let Err(e) = unsafe {
             winmac_loader::detour(
@@ -856,8 +851,7 @@ mod tests {
 
     #[test]
     fn exact_build_and_checked_addresses_only() {
-        let w = supported(IMAGE).unwrap();
-        assert!(supported(&IMAGE[1..]).is_none());
+        let w = supported().unwrap();
         assert!(!valid_image(usize::MAX - 1, usize::MAX, &w));
         assert!(!valid_image(0x10000, 32, &w));
         for addr in [0, 1, 0x10000 - 8, usize::MAX - 7, usize::MAX] {
@@ -1054,7 +1048,7 @@ mod tests {
             override_type_idx: override_type.as_ptr() as usize,
             script_trans_prev: script.as_ptr() as usize,
             script_trans_next: script.as_ptr() as usize,
-            ..supported(IMAGE).unwrap().globals
+            ..supported().unwrap().globals
         };
         let site = Site {
             base: 0,
@@ -1178,7 +1172,7 @@ mod tests {
                 atmos_preset_mgr_ptr: RAIN_FX_OVERRIDE + 8,
                 force_type_idx: RAIN_FX_OVERRIDE + 16,
                 override_type_idx: RAIN_FX_OVERRIDE + 20,
-                ..supported(IMAGE).unwrap().globals
+                ..supported().unwrap().globals
             },
             default_on: true,
         };

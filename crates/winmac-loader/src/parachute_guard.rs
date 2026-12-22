@@ -1,4 +1,4 @@
-//! Opt-in recovery for the Series X 1.0.2.1 parachute stage.
+//! Opt-in recovery for the Series X parachute stage of the supported build.
 //! The stage can clear its optional object before one unchecked virtual call.
 //! Other exceptions continue through the ordinary crash diagnostics.
 
@@ -9,7 +9,6 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-const TITLE_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const FAULT_RVA: usize = 0x3de5cea;
 const DISPATCH_RVA: usize = 0x3de5e47;
 const FAULT_CODE: [u8; 9] = [0x49, 0x8b, 0x3f, 0x48, 0x89, 0xf9, 0xc5, 0xf8, 0x77];
@@ -28,10 +27,10 @@ const SLOT_BYTES: usize = size_of::<u64>();
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Enables the diagnostic recovery for one mapped Series X 1.0.2.1 image.
-/// Call before running title code, with the original title hash and mapped base.
-pub fn enable_parachute_guard(hash: &str, base: usize) -> bool {
-    let enabled = hash == TITLE_HASH && matches_image(base);
+/// Enables the diagnostic recovery for one mapped Series X image whose code matches.
+/// Call before running title code, with the mapped base.
+pub fn enable_parachute_guard(base: usize) -> bool {
+    let enabled = matches_image(base);
     TITLE_BASE.store(if enabled { base } else { 0 }, Ordering::Relaxed);
     enabled
 }
@@ -154,8 +153,7 @@ mod tests {
         image[FAULT_RVA..FAULT_RVA + FAULT_CODE.len()].copy_from_slice(&FAULT_CODE);
         image[DISPATCH_RVA..].copy_from_slice(&DISPATCH_CODE);
         let base = image.as_ptr() as usize;
-        assert!(!enable_parachute_guard("other image", base));
-        assert!(!enable_parachute_guard(TITLE_HASH, usize::MAX));
+        assert!(!enable_parachute_guard(usize::MAX));
         assert!(matches_image(base));
         let mut code = vec![0; NEXT_PC + NEXT_CODE.len()];
         code[NEXT_PC..].copy_from_slice(&NEXT_CODE);
@@ -216,9 +214,9 @@ mod tests {
         assert_eq!(program[0x10 / SLOT_BYTES], PROGRAM_ID as usize);
         assert_eq!(vm[0x90 / SLOT_BYTES], stack_top);
 
-        assert!(enable_parachute_guard(TITLE_HASH, base));
+        assert!(enable_parachute_guard(base));
         assert!(recover(&fault, &mut ctx));
-        assert!(!enable_parachute_guard(TITLE_HASH, 0));
+        assert!(!enable_parachute_guard(0));
         assert_eq!(vm[0x90 / SLOT_BYTES], stack_top - 2 * SLOT_BYTES);
         assert_eq!(ctx.Rip, (base + DISPATCH_RVA) as u64);
         assert_eq!(ctx.Rbp, vm.as_ptr() as u64);

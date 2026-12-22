@@ -179,10 +179,15 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             | "tools/macos/tests/BindingTests.swift"
             | "tools/macos/tests/Launcher.swift"
             | "tools/macos/tests/Updates.swift"
+            | "tools/macos/tests/CommunityTests.swift"
             | "tools/macos/launcher/Info.plist"
     ) || (path.starts_with("tools/macos/launcher/") && ext.as_deref() == Some("swift"));
+    // The community config server (a Cloudflare Worker, its schema and its page), only in its own folder.
+    let community_source = path.starts_with("tools/community/")
+        && matches!(ext.as_deref(), Some("js" | "html" | "sql" | "jsonc"));
     let allowed = path == "tools/macos/prewarm-window.swift"
         || readme_art
+        || community_source
         || launcher_source
         || metal_source
         || path == "tools/macos/tests/FrameMotion.swift"

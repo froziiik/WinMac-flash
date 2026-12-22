@@ -32,7 +32,28 @@ pub enum PolicyError {
     },
 }
 
-/// Returns `Ok` only if `path` is outside every WinMac source tree.
+/// WinMac's macOS launch scripts place the gitignored Wine prefix at
+/// `<repo>/target/wineprefix-play`, where Wine stores `C:\users\...\AppData\Local\winmac`.
+/// Native macOS offline prebuilding accesses that same `drive_c` path directly.
+fn is_gitignored_wineprefix_drive_c(resolved: &Path, repo_root: &Path) -> bool {
+    let Ok(rel) = resolved.strip_prefix(repo_root) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (
+            Some(Component::Normal(t)),
+            Some(Component::Normal(p)),
+            Some(Component::Normal(d)),
+        ) if t == "target"
+            && p.to_str().is_some_and(|s| s.starts_with("wineprefix"))
+            && d == "drive_c"
+    )
+}
+
+/// Returns `Ok` only if `path` is outside every WinMac source tree (except
+/// WinMac's own gitignored `<repo>/target/wineprefix*/drive_c/...` prefix).
 ///
 /// `path` does not have to exist yet. Two checks are made:
 /// 1. it is not below the source tree this binary was built from;
@@ -41,23 +62,31 @@ pub enum PolicyError {
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && root.join(ROOT_MARKER).is_file()
-        && resolved.starts_with(&root)
-    {
-        return Err(PolicyError::InsideRepo {
-            path: path.to_path_buf(),
-            root,
-        });
-    }
-
+    // Check the innermost enclosing `.winmac-root` first so a checkout nested
+    // inside another WinMac checkout can still use its own gitignored
+    // `<repo>/target/wineprefix*/drive_c/...` prefix while still rejecting a
+    // clone nested inside `drive_c`.
     for ancestor in resolved.ancestors() {
         if ancestor.join(ROOT_MARKER).is_file() {
+            if is_gitignored_wineprefix_drive_c(&resolved, ancestor) {
+                return Ok(());
+            }
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),
             });
         }
+    }
+
+    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
+        && root.join(ROOT_MARKER).is_file()
+        && resolved.starts_with(&root)
+        && !is_gitignored_wineprefix_drive_c(&resolved, &root)
+    {
+        return Err(PolicyError::InsideRepo {
+            path: path.to_path_buf(),
+            root,
+        });
     }
     Ok(())
 }
@@ -154,6 +183,91 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(ROOT_MARKER), "").unwrap();
         assert!(ensure_outside_repo(&tmp.path().join("cache")).is_err());
+    }
+
+    #[test]
+    fn accepts_gitignored_wineprefix_drive_c() {
+        let p = compiled_workspace_root()
+            .join("target")
+            .join("wineprefix-play")
+            .join("drive_c")
+            .join("users/crossover/AppData/Local/winmac/cache/shaders");
+        assert!(ensure_outside_repo(&p).is_ok());
+    }
+
+    #[test]
+    fn rejects_other_paths_under_target() {
+        let root = compiled_workspace_root();
+        assert!(matches!(
+            ensure_outside_repo(&root.join("target").join("should-not-write")),
+            Err(PolicyError::InsideRepo { .. })
+        ));
+        assert!(matches!(
+            ensure_outside_repo(&root.join("target").join("wineprefix-play").join("other")),
+            Err(PolicyError::InsideRepo { .. })
+        ));
+        assert!(matches!(
+            ensure_outside_repo(
+                &root
+                    .join("target")
+                    .join("wineprefix-play")
+                    .join("drive_c")
+                    .join("..")
+                    .join("..")
+                    .join("escape")
+            ),
+            Err(PolicyError::InsideRepo { .. })
+        ));
+    }
+
+    #[test]
+    fn accepts_nested_checkout_wineprefix_drive_c() {
+        let outer = tempfile::tempdir().unwrap();
+        std::fs::write(outer.path().join(ROOT_MARKER), "").unwrap();
+        let inner = outer.path().join("nested-pr");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join(ROOT_MARKER), "").unwrap();
+        let cache = inner
+            .join("target")
+            .join("wineprefix-play")
+            .join("drive_c")
+            .join("users/crossover/AppData/Local/winmac/cache/metal");
+        assert!(ensure_outside_repo(&cache).is_ok());
+    }
+
+    #[test]
+    fn rejects_nested_checkout_outside_drive_c() {
+        let outer = tempfile::tempdir().unwrap();
+        std::fs::write(outer.path().join(ROOT_MARKER), "").unwrap();
+        let inner = outer.path().join("nested-pr");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join(ROOT_MARKER), "").unwrap();
+        assert!(matches!(
+            ensure_outside_repo(&inner.join("cache")),
+            Err(PolicyError::InsideRepo { .. })
+        ));
+        assert!(matches!(
+            ensure_outside_repo(&inner.join("target").join("other")),
+            Err(PolicyError::InsideRepo { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_clone_inside_wineprefix_drive_c() {
+        let outer = tempfile::tempdir().unwrap();
+        std::fs::write(outer.path().join(ROOT_MARKER), "").unwrap();
+        let sneaky = outer
+            .path()
+            .join("target")
+            .join("wineprefix-play")
+            .join("drive_c")
+            .join("inner-repo");
+        std::fs::create_dir_all(&sneaky).unwrap();
+        std::fs::write(sneaky.join(ROOT_MARKER), "").unwrap();
+        assert!(matches!(
+            ensure_outside_repo(&sneaky.join("cache")),
+            Err(PolicyError::InsideRepo { .. })
+        ));
     }
 
     #[test]

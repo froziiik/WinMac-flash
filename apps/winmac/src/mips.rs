@@ -1425,7 +1425,10 @@ static NO_IMAGE: AtomicU64 = AtomicU64::new(0);
 fn title_tls_block() -> usize {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
+    #[cfg(target_arch = "x86_64")]
     unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    #[cfg(target_arch = "arm64ec")]
+    unsafe { std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
     let index = winmac_loader::title_tls_index().unwrap_or(0) as usize;
     // SAFETY: the array has a slot for every TLS index of the process.
     unsafe { ((array + index * 8) as *const usize).read() }
@@ -1436,7 +1439,10 @@ fn title_tls_block() -> usize {
 fn tls_ready(t: &At) {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
+    #[cfg(target_arch = "x86_64")]
     unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    #[cfg(target_arch = "arm64ec")]
+    unsafe { std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
     // SAFETY: the thread's TLS array and the title's slot in it; the title's
     // `TlsIndex`.
     unsafe {

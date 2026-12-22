@@ -32,7 +32,7 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null; then
     mkdir -p "$stage/tools/metal/"{bridge,frame-replay,fg-projection}
     cp tools/metal/fg-projection/projected.h "$stage/tools/metal/fg-projection/"
     cp tools/metal/frame-replay/*capture.h "$stage/tools/metal/frame-replay/"
-    cp tools/metal/bridge/*.h tools/metal/bridge/dualsense.m tools/metal/bridge/dualsense-volume.m "$stage/tools/metal/bridge/"
+    cp tools/metal/bridge/*.h tools/metal/bridge/dualsense.m tools/metal/bridge/dualsense-volume.m tools/metal/bridge/msc-worker.c "$stage/tools/metal/bridge/"
     mkdir "$live/target/metal"
     # An installed FSR 4 bridge is built again too (where its runtime folder is on this Mac).
     if [[ -d "$HOME/Library/Application Support/fsr4-native-macos/src" ]]; then
@@ -123,4 +123,45 @@ git -C "$repo" tag -f "v$version" > /dev/null
 if bash "$script" "$work/checkout" "$work/update.zip" "v$version" 2> "$work/split.err"; then exit 1; fi
 grep -q "Update it manually" "$work/split.err"
 test "$(git -C "$work/checkout" rev-parse HEAD)" = "$head"
+
+# A release from a mirror installs only from a tag signed by a key in release-signers.txt.
+mirror_script="$PWD/WinMac.app/Contents/Resources/mirror-update.sh"
+app="$PWD/WinMac.app"
+ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/release-key"
+ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/other-key"
+echo "release namespaces=\"git\" $(cut -d' ' -f1,2 "$work/release-key.pub")" > "$work/signers"
+mirror="$work/mirror"
+git init -q "$mirror"
+mkdir -p "$mirror/tools/macos"
+cp setup.sh .winmac-root "$mirror/"
+cp tools/macos/repro-native.sh "$mirror/tools/macos/"
+printf '[workspace.package]\nversion = "%s"\n' "$version" > "$mirror/Cargo.toml"
+printf '#!/bin/bash\nmkdir -p target\ncp -R "%s" WinMac.app\n' "$app" > "$mirror/Build Launcher.command"
+git -C "$mirror" add -A
+git -C "$mirror" commit -qm mirrored
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$mirror.insteadOf" GIT_CONFIG_VALUE_0=https://mirror.invalid/WinMac.git
+mirror_live="$work/mirror installation"
+mkdir -p "$mirror_live/WinMac.app"
+cp setup.sh .winmac-root "$mirror_live/"
+touch "$mirror_live/WinMac.app/old"
+for kind in lightweight unsigned other; do
+    git -C "$mirror" tag -d "v$version" >/dev/null 2>&1 || true
+    case $kind in
+        lightweight) git -C "$mirror" tag "v$version" ;;
+        unsigned) git -C "$mirror" tag -a -m "v$version" "v$version" ;;
+        other) git -C "$mirror" -c gpg.format=ssh -c user.signingkey="$work/other-key" tag -s -m "v$version" "v$version" ;;
+    esac
+    if bash "$mirror_script" "$mirror_live" https://mirror.invalid/WinMac.git "v$version" "$work/signers" \
+            2> "$work/mirror.err"; then exit 1; fi
+    grep -q "not signed" "$work/mirror.err"
+    test -f "$mirror_live/WinMac.app/old"
+done
+git -C "$mirror" tag -d "v$version" >/dev/null
+git -C "$mirror" -c gpg.format=ssh -c user.signingkey="$work/release-key" tag -s -m "v$version" "v$version"
+bash "$mirror_script" "$mirror_live" https://mirror.invalid/WinMac.git "v$version" "$work/signers"
+codesign --verify --strict "$mirror_live/WinMac.app"
+test ! -e "$mirror_live/WinMac.app/old"
+test -f "$mirror_live/Cargo.toml"
+test ! -e "$mirror_live/target"
+test ! -e "$mirror_live/.winmac-update"
 echo "PASS launcher-update"

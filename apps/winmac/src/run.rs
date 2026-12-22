@@ -14,9 +14,6 @@ mod pad_audio;
 #[path = "pad_map.rs"]
 mod pad_map;
 
-#[cfg(any(windows, test))]
-const SERIES_1021: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-
 // Resolve the default at launch so switching back to Wine also restores
 // the normal layout defaults. An explicit style always takes precedence.
 #[cfg(any(windows, test))]
@@ -56,25 +53,16 @@ fn native_pad_defaults_to_follow_input_without_overriding_a_choice() {
 }
 
 #[cfg(any(windows, test))]
-fn playstation_prompts(request: Option<&str>, build: &str) -> bool {
-    if !matches!(request, Some("playstation" | "auto")) {
-        return false;
-    }
-    if build != SERIES_1021 {
-        println!("prompts        unsupported build, keeping original symbols");
-        return false;
-    }
-    true
+fn playstation_prompts(request: Option<&str>) -> bool {
+    matches!(request, Some("playstation" | "auto"))
 }
 
 #[test]
-fn playstation_icons_require_a_supported_mode_and_the_known_build() {
-    assert!(playstation_prompts(Some("playstation"), SERIES_1021));
-    assert!(playstation_prompts(Some("auto"), SERIES_1021));
-    assert!(!playstation_prompts(Some("auto"), "unknown"));
-    assert!(!playstation_prompts(None, SERIES_1021));
-    assert!(!playstation_prompts(Some("xbox"), SERIES_1021));
-    assert!(!playstation_prompts(Some("playstation"), "unknown"));
+fn playstation_icons_require_a_supported_mode() {
+    assert!(playstation_prompts(Some("playstation")));
+    assert!(playstation_prompts(Some("auto")));
+    assert!(!playstation_prompts(None));
+    assert!(!playstation_prompts(Some("xbox")));
 }
 
 #[cfg(any(windows, test))]
@@ -136,7 +124,7 @@ pub fn run(
         let low_guards = match std::env::var("WINMAC_LOW_GUARDS").as_deref() {
             Ok("1") => true,
             Ok("0") => false,
-            _ => !winmac_gpu::rosetta(),
+            _ => !winmac_gpu::wine_darwin(),
         };
         if low_guards {
             winmac_hle::modules::xmem::low_guards::install();
@@ -148,9 +136,8 @@ pub fn run(
     winmac_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = winmac_loader::prepare(&original)?;
-    let build_hash = prepared.original_hash.to_hex();
     let prompt_mode = prompt_mode(|key| std::env::var(key).ok());
-    let prompts = playstation_prompts(prompt_mode.as_deref(), build_hash.as_str());
+    let prompts = playstation_prompts(prompt_mode.as_deref());
     // The user's title profile, checked against this executable before the
     // image is mapped and any hook placed (winmac_core::profile). Nothing
     // reads it yet.
@@ -167,6 +154,12 @@ pub fn run(
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     if execute {
         check_startup_archive(&title_dir.join(crate::tables::startup_archive(None).0))?;
+    }
+    if winmac_gpu::native_arm64_wine() {
+        println!(
+            "wine host      native arm64 ({})",
+            if winmac_gpu::crossarch() { "CrossArch" } else { "FEX" }
+        );
     }
     // Rosetta cannot resume these when they fault partway.
     let masked = winmac_loader::masked::masked_stores(&prepared.info, &original);
@@ -201,7 +194,7 @@ pub fn run(
     let xbox = winmac_hle::modules::gameinput::xbox_layout();
     if !xbox {
         // SAFETY: `image` is the mapped title.
-        unsafe { winmac_hle::modules::title_controls::install(&build_hash, image.base()) };
+        unsafe { winmac_hle::modules::title_controls::install(image.base()) };
     }
     // mac, diagnostics: every thread's stack while a frame is overdue
     // (`WINMAC_METAL_HITCH_STACKS` with `WINMAC_METAL_HITCH_MS`; off unless set).
@@ -210,20 +203,20 @@ pub fn run(
     // off unless `WINMAC_SUBRENDER_WORKERS` asks). Before any other
     // patch of the title's code: it aims the title's instructions at moved
     // arrays, and a patch's or a detour's copy of one would not follow.
-    crate::subrender::recording_threads(&build_hash, image.base());
+    crate::subrender::recording_threads(image.base());
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
         image.info().image_base
     );
-    // clwb faults under Rosetta, an exception per write-back loop.
-    // Only there, the same check fault tracking uses; `WINMAC_NOP_CLWB=0`
-    // turns it off and `1` turns it on elsewhere.
+    // clwb faults under Rosetta and CrossArchitecture.framework, an exception
+    // per write-back loop. `WINMAC_NOP_CLWB=0` turns it off and `1` turns it on
+    // elsewhere.
     #[cfg(windows)]
     if match std::env::var("WINMAC_NOP_CLWB").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => winmac_gpu::rosetta(),
+        _ => winmac_gpu::rosetta() || winmac_gpu::crossarch(),
     } {
         println!(
             "clwb loops     {} made NOPs",
@@ -451,6 +444,9 @@ pub fn run(
         .is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"));
     let output_env = std::env::var(winmac_loader::resolution::SWITCH).ok();
     let series_s = matches!(console, Console::SeriesS);
+    let mut output_size: Option<(u32, u32)> = None;
+    // The ultrawide and 16:10 patches are in, at a size they change the upscaler for.
+    let mut over_ultrawide = false;
     if let Some(asked) = output_env {
         let standard = if ultrawide_env {
             None
@@ -461,10 +457,33 @@ pub fn run(
         };
         if let Some((table, origin, (w, h))) = standard {
             match winmac_loader::resolution::patch(image.base() as u64, w, h, &table) {
-                Ok(()) => println!(
-                    "resolution     on: the title's output is {w}x{h} ({}, {origin})",
-                    winmac_loader::resolution::SWITCH
-                ),
+                Ok(()) => {
+                    output_size = Some((w, h));
+                    println!(
+                        "resolution     on: the title's output is {w}x{h} ({}, {origin})",
+                        winmac_loader::resolution::SWITCH
+                    );
+                    if winmac_loader::virtual_ui::wanted(
+                        std::env::var(winmac_loader::virtual_ui::SWITCH).ok().as_deref(),
+                        (w, h),
+                        !series_s,
+                    ) {
+                        match crate::tables::virtual_ui(None) {
+                            Ok((vui_table, vui_origin)) => {
+                                match winmac_loader::virtual_ui::patch(image.base() as u64, w, h, &vui_table) {
+                                    Ok(()) => println!(
+                                        "virtual ui     on: virtual {}x{} UI scaled to {w}x{h} ({}, {vui_origin})",
+                                        winmac_loader::virtual_ui::VIRTUAL_W,
+                                        winmac_loader::virtual_ui::VIRTUAL_H,
+                                        winmac_loader::virtual_ui::SWITCH
+                                    ),
+                                    Err(why) => println!("virtual ui     not applied: {why} ({vui_origin})"),
+                                }
+                            }
+                            Err(why) => println!("virtual ui     not applied: {why}"),
+                        }
+                    }
+                }
                 Err(why) => println!("resolution     not applied: {why} ({origin})"),
             }
         } else if let Some((w, h)) = winmac_ultrawide::parse_res(&asked) {
@@ -474,11 +493,15 @@ pub fn run(
                 Some(title_dir.to_path_buf()),
                 Some((w, h)),
             ) {
-                Ok(applied) => println!(
-                    "resolution     on: the title's output is {w}x{h} via ultrawide/16:10 ({} patches, {})",
-                    applied.patch_count,
-                    winmac_loader::resolution::SWITCH
-                ),
+                Ok(applied) => {
+                    output_size = Some((w, h));
+                    over_ultrawide = (w, h) != (1920, 1080);
+                    println!(
+                        "resolution     on: the title's output is {w}x{h} via ultrawide/16:10 ({} patches, {})",
+                        applied.patch_count,
+                        winmac_loader::resolution::SWITCH
+                    );
+                }
                 Err(why) => println!("resolution     not applied: {why}"),
             }
         } else {
@@ -497,13 +520,124 @@ pub fn run(
             Some(title_dir.to_path_buf()),
             None,
         ) {
-            Ok(applied) => println!(
-                "ultrawide      on: {:?} ({} patches, {})",
-                applied.res,
-                applied.patch_count,
-                applied.ini.display()
-            ),
+            Ok(applied) => {
+                over_ultrawide = applied.res.is_some_and(|res| res != (1920, 1080));
+                println!(
+                    "ultrawide      on: {:?} ({} patches, {})",
+                    applied.res,
+                    applied.patch_count,
+                    applied.ini.display()
+                )
+            }
             Err(why) => println!("ultrawide      not applied: {why}"),
+        }
+    }
+    // Opt-in upscaler routing (`WINMAC_UPSCALER`) and flexible render scale
+    // (`WINMAC_RENDER_SCALE`, `WINMAC_RENDER_SIZE`); off unless asked for.
+    let mut forced_upscaler_kind: Option<u32> = None;
+    if let Ok(asked) = std::env::var(winmac_loader::upscaler::UPSCALER_SWITCH) {
+        match winmac_loader::upscaler::wanted_upscaler(&asked) {
+            Ok(kind) => match crate::tables::upscaler(None) {
+                Ok((table, origin)) => match winmac_loader::upscaler::patch_upscaler(
+                    image.base() as u64,
+                    kind,
+                    &if over_ultrawide { winmac_loader::upscaler::over_ultrawide(table) } else { table },
+                ) {
+                    Ok(()) => {
+                        forced_upscaler_kind = Some(kind);
+                        let label = if kind == 7 { "FidelityFX" } else { "title's own" };
+                        println!(
+                            "upscaler       on: forced type {kind} ({label}; {}, {origin})",
+                            winmac_loader::upscaler::UPSCALER_SWITCH
+                        );
+                    }
+                    Err(why) => println!("upscaler       not applied: {why} ({origin})"),
+                },
+                Err(why) => println!("upscaler       not applied: {why}"),
+            },
+            Err(why) => println!("upscaler       not applied: {why}"),
+        }
+    }
+    let mut custom_render_scale = false;
+    {
+        let size_env = std::env::var(winmac_loader::upscaler::RENDER_SIZE_SWITCH).ok();
+        let scale_env = std::env::var(winmac_loader::upscaler::RENDER_SCALE_SWITCH).ok();
+        if size_env.is_some() && scale_env.is_some() {
+            println!(
+                "render scale   both {} and {} set; {} wins",
+                winmac_loader::upscaler::RENDER_SIZE_SWITCH,
+                winmac_loader::upscaler::RENDER_SCALE_SWITCH,
+                winmac_loader::upscaler::RENDER_SIZE_SWITCH
+            );
+        }
+        if let Some(res) = winmac_loader::upscaler::wanted_render_scale(
+            size_env.as_deref(),
+            scale_env.as_deref(),
+            output_size,
+            series_s,
+        ) {
+            match res {
+                Ok((mut scale, (mut rw, mut rh))) => {
+                    if !series_s && forced_upscaler_kind == Some(7) {
+                        let (clamped_scale, (crw, crh), clamped) =
+                            winmac_loader::upscaler::clamp_series_x_ffx_scale(scale, output_size);
+                        if clamped {
+                            println!(
+                                "render scale   clamped {scale:.4} ({rw}x{rh}) -> {clamped_scale:.4} ({crw}x{crh}) for Series X FidelityFX render-target pool limit ({}x{})",
+                                winmac_loader::upscaler::MAX_SERIES_X_FFX_RENDER.0,
+                                winmac_loader::upscaler::MAX_SERIES_X_FFX_RENDER.1,
+                            );
+                            scale = clamped_scale;
+                            rw = crw;
+                            rh = crh;
+                        }
+                    }
+                    match crate::tables::upscaler(None) {
+                        Ok((table, origin)) => {
+                            match winmac_loader::upscaler::patch_render_scale(image.base() as u64, scale, &table) {
+                                Ok(()) => {
+                                    custom_render_scale = true;
+                                    println!("render scale   on: {scale:.4} ({rw}x{rh}; {origin})");
+                                }
+                                Err(why) => println!("render scale   not applied: {why} ({origin})"),
+                            }
+                        }
+                        Err(why) => println!("render scale   not applied: {why}"),
+                    }
+                }
+                Err(why) => println!("render scale   not applied: {why}"),
+            }
+        }
+        if !custom_render_scale && !series_s && forced_upscaler_kind == Some(7) {
+            let mode_env = std::env::var("WINMAC_UPSCALER_MODE").ok();
+            let (scale, (rw, rh)) =
+                winmac_loader::upscaler::series_x_ffx_default_scale(mode_env.as_deref(), output_size);
+            match crate::tables::upscaler(None) {
+                Ok((table, origin)) => {
+                    match winmac_loader::upscaler::patch_render_scale(image.base() as u64, scale, &table) {
+                        Ok(()) => {
+                            custom_render_scale = true;
+                            println!(
+                                "render scale   on: {scale:.4} ({rw}x{rh}; Series X FidelityFX default from WINMAC_UPSCALER_MODE, {origin})"
+                            );
+                        }
+                        Err(why) => println!("render scale   not applied: {why} ({origin})"),
+                    }
+                }
+                Err(why) => println!("render scale   not applied: {why}"),
+            }
+        }
+    }
+    if (forced_upscaler_kind.is_some() || custom_render_scale) && (output_size.is_none() || over_ultrawide) {
+        match crate::tables::resolution(None) {
+            Ok((res_table, origin)) => {
+                let res_table =
+                    if over_ultrawide { winmac_loader::resolution::over_ultrawide(res_table) } else { res_table };
+                if let Err(why) = winmac_loader::resolution::patch_divide_guard(image.base() as u64, &res_table) {
+                    println!("divide guard   not applied: {why} ({origin})");
+                }
+            }
+            Err(why) => println!("divide guard   not applied: {why}"),
         }
     }
     let resolver = HleResolver::new(if strict {
@@ -602,28 +736,27 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     // SAFETY: bound, before any title thread starts. The vehicle observer
-    // checks the original build, code locations and call before installing.
-    unsafe { vehicle_notch::install(&image, build_hash.as_str()) };
-    if build_hash.as_str() == SERIES_1021 && pad_audio::requested() {
-        // SAFETY: matching build, bound image, no title threads running yet.
+    // checks the code locations and the call before installing.
+    unsafe { vehicle_notch::install(&image) };
+    if pad_audio::requested() {
+        // SAFETY: bound image, no title threads running yet; the entry bytes are compared first.
         match unsafe { pad_audio::install(&image) } {
             Ok(()) => println!("DualSense      PadHaptics observer installed"),
             Err(e) => println!("DualSense      PadHaptics unavailable ({e})"),
         }
     }
-    if build_hash.as_str() == SERIES_1021
-        && std::env::var("WINMAC_DUALSENSE_MAP").as_deref() == Ok("1")
+    if std::env::var("WINMAC_DUALSENSE_MAP").as_deref() == Ok("1")
         && std::env::var("WINMAC_DUALSENSE").as_deref() == Ok("1")
         && std::env::var("WINMAC_HOST_PADS").as_deref() != Ok("0")
     {
-        // SAFETY: the original build hash and installation phase are checked above.
+        // SAFETY: installation phase as above; every routine's bytes are compared first.
         match unsafe { pad_map::install(&image) } {
             Ok(()) => println!("DualSense      map gestures installed"),
             Err(e) => println!("DualSense      map gestures unavailable ({e})"),
         }
     }
     // Install the shared renderer once. Explicit Xbox layout keeps its original icons.
-    if !xbox && build_hash.as_str() == SERIES_1021 {
+    if !xbox {
         use winmac_game::prompts::{self, Style, hook};
         use winmac_hle::modules::gameinput as input;
         let mode = prompt_mode.unwrap_or_default();
@@ -657,14 +790,14 @@ pub fn run(
             })
         };
         if let Some((styles, pick)) = renderer {
-            // Series 1.0.2.1, from prex-xo's WinMac prompt port (a16f0bf).
+            // The supported build's, from prex-xo's WinMac prompt port (a16f0bf).
             let offsets = prompts::HookOffsets {
                 movie_address_builder: prompts::PointerOffset(0x62f_3388),
                 string_assign: prompts::CodeOffset(0xeb_ba60),
                 class_lookup: prompts::CodeOffset(0x58f_2b90),
                 class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
             };
-            // SAFETY: exact build checked above. The image is bound before title startup.
+            // SAFETY: the image is bound before title startup; the lookup's entry bytes are compared first.
             match unsafe { hook::install(&image, offsets, styles, pick) } {
                 Ok(()) if mode == "auto" => println!("prompts        live keyboard / PlayStation / Xbox"),
                 Ok(()) if prompts => println!("prompts        PlayStation symbols enabled"),
@@ -682,10 +815,12 @@ pub fn run(
     // weather progression (`WINMAC_WEATHER_FIX=1`) and free-roam rain
     // (`WINMAC_RAIN_FIX=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { crate::title_fixes::install(build_hash.as_str(), image.base()) };
-    crate::weather::install(build_hash.as_str(), image.base());
+    unsafe { crate::title_fixes::install(image.base()) };
+    // Opt-in supported-build instance handle-table guard & lookup fix (`WINMAC_HANDLE_FIX=1`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::handle_table::install(image.base()) };
+    crate::weather::install(image.base());
     crate::rain::install(
-        build_hash.as_str(),
         image.base(),
         image.info().size_of_image as usize,
         crate::weather::installed(),
@@ -700,7 +835,9 @@ pub fn run(
             crate::hooks::bvh_memory(image.base());
         }
     }
-    crate::hooks::render_mode(image.base(), build_hash.as_str());
+    if !custom_render_scale {
+        crate::hooks::render_mode(image.base(), image.info().size_of_image as usize);
+    }
     // `WINMAC_CROWD_DENSITY`, `WINMAC_TRAFFIC_DENSITY`, `WINMAC_DRAW_SCALE`: nothing is placed with none set.
     crate::hooks::population(image.base());
     crate::hooks::draw_scale(image.base());
@@ -713,17 +850,16 @@ pub fn run(
             false,
         );
     }
-    crate::hooks::first_person(build_hash.as_str(), image.base());
+    crate::hooks::first_person(image.base());
     crate::hooks::aim_vignette(image.base());
     crate::hooks::title_settings(image.base());
-    crate::gi_ultra::install(build_hash.as_str(), image.base(), image.info().size_of_image as usize);
+    crate::gi_ultra::install(image.base(), image.info().size_of_image as usize);
     crate::hooks::install_instance_list_guard(
-        build_hash.as_str(),
         image.base(),
         image.info().size_of_image as usize,
     );
     if std::env::var("WINMAC_PARACHUTE_GUARD").as_deref() == Ok("1") {
-        if winmac_loader::enable_parachute_guard(build_hash.as_str(), image.base()) {
+        if winmac_loader::enable_parachute_guard(image.base()) {
             println!("parachute guard on (WINMAC_PARACHUTE_GUARD=1)");
         } else {
             println!("parachute guard not applied (unexpected build or bytes)");

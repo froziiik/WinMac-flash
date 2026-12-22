@@ -25,6 +25,19 @@ pub(crate) fn early_depth(wine: bool) -> bool {
     })
 }
 
+/// `WINMAC_RAIN_LAYER=1` (off unless set): falling rain is drawn into a layer of its own and goes over the picture after
+/// the upscale (`crate::metal::rain_layer`). Part of the translation of two pixel programs (`crate::shader_cache`).
+pub(crate) fn rain_layer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAIN_LAYER").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAIN_LAYER=1: rain goes over the picture after the upscale");
+        }
+        on
+    })
+}
+
 /// Which lanes stay out of the lock loop of a 64-bit image atomic
 /// (`winmac_shader::emit::Options::atomic_lock_helpers` and
 /// `atomic_lock_keys`; they act only where atomic locks are on): by default
@@ -269,6 +282,104 @@ pub(crate) fn fast_flush() -> bool {
     })
 }
 
+/// Whether float min/max/med3 lower directly to DXIL `FMin`/`FMax` without
+/// bitcast denormal flushes or signed-zero ordering
+/// (`winmac_shader::emit::Options::fast_minmax`). Only with
+/// `WINMAC_FAST_MINMAX=1` (off by default).
+pub(crate) fn fast_minmax() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_FAST_MINMAX").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_FAST_MINMAX=1: float min/max/med3 lower directly to DXIL FMin/FMax without bitcast flushes or signed-zero fix-ups"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `v_mul_legacy_f32`, `v_mad_legacy_f32`, and `v_mac_legacy_f32` lower
+/// directly to plain `fmul`/`FMad` (`winmac_shader::emit::Options::fast_legacy_mul`).
+/// Only with `WINMAC_FAST_LEGACY_MUL=1` (off by default).
+pub(crate) fn fast_legacy_mul() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_FAST_LEGACY_MUL").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_FAST_LEGACY_MUL=1: legacy float mul/mad/mac lower directly to plain fmul/FMad"
+            );
+        }
+        on
+    })
+}
+
+/// Whether floating-point DXIL binary ops carry LLVM 3.7 fast-math flags
+/// (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`,
+/// `winmac_shader::emit::Options::dxil_fast_math`). Only with
+/// `WINMAC_DXIL_FAST_MATH=1` (off by default).
+pub(crate) fn dxil_fast_math() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_DXIL_FAST_MATH").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_DXIL_FAST_MATH=1: emitting LLVM fast-math flags on float DXIL binary ops"
+            );
+        }
+        on
+    })
+}
+
+/// Whether exact shorter f16 roundings apply
+/// (`winmac_shader::emit::Options::f16_lean`, `lower::f16_lean`): only with
+/// `WINMAC_F16_LEAN=1`. Produces the same bits as the default exact forms.
+pub(crate) fn f16_lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_F16_LEAN").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_F16_LEAN=1: f16 narrowing by f32 addition, fused f16 multiply-adds through a round-to-odd sum"
+            );
+        }
+        on
+    })
+}
+
+/// Whether f16 additions, subtractions, multiplications and multiply-adds use
+/// native binary16 arithmetic (`winmac_shader::emit::Options::native_f16`,
+/// `lower::native16`): only with `WINMAC_NATIVE_F16=1`.
+pub(crate) fn native_f16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NATIVE_F16").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_NATIVE_F16=1: f16 sums, products and multiply-adds use native binary16 arithmetic"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `WINMAC_HALVES_WHOLE_WAVE=1` preserves non-trivial opened
+/// `s_cbranch_execz` skips as threadgroup-uniform lockstep branches instead of
+/// flattening them (`winmac_shader::emit::Options::halves_group_skip`).
+pub(crate) fn group_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_HALVES_GROUP_SKIP").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_HALVES_GROUP_SKIP=1: opened execz skips run as threadgroup-uniform lockstep branches so empty groups skip the body"
+            );
+        }
+        on
+    })
+}
+
 /// Whether the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
 /// and attributes, a MAC's accumulator and `v_swap_b32`'s other side;
@@ -284,6 +395,65 @@ pub(crate) fn uniform_strict() -> bool {
             tracing::info!(
                 "WINMAC_HALVES_UNIFORM_STRICT=1: in halves, VCC of v_div_fmas, inline sources 251-254, attributes and implicit MAC/swap reads are not one value per console wave"
             );
+        }
+        on
+    })
+}
+
+/// Whether 64-bit image `umax` and `umin` with no old value asked for run as Metal's own texture atomics and not under
+/// locks (`winmac_shader::emit::Options::atomic_native`): `WINMAC_NATIVE_ATOMICS=1` on the native Metal backend (the
+/// launcher sets it on Apple family 9 and later, which has them). A lane at a held lock tries it 2^22 times: with the
+/// same input the title's hair raster took 0.4 ms, and now and then 60 to 360 ms.
+pub(crate) fn native_atomics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NATIVE_ATOMICS").ok().as_deref(), false) && crate::metal::on();
+        if on {
+            tracing::info!("WINMAC_NATIVE_ATOMICS=1: 64-bit image maxima and minima are Metal's own atomics, not locks");
+        }
+        on
+    })
+}
+
+/// Whether a traced ray also needs finite components and a direction that is not zero
+/// (`winmac_shader::emit::Options::ray_strict`, sahib453/WinMac#512): only with `WINMAC_RAY_STRICT=1`. It
+/// changes translations of the ray-traced programs.
+pub(crate) fn ray_strict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAY_STRICT").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAY_STRICT=1: rays with an infinite component or no direction are misses");
+        }
+        on
+    })
+}
+
+/// Whether NaN tests are made on a float's bits (`winmac_shader::emit::Options::nan_bits`): only with
+/// `WINMAC_NAN_BITS=1`. The Metal bridge reads the same variable and then leaves the shader converter's
+/// compatibility flag 0x200 out, so the converter optimises on the assumption of no NaNs or infinities while
+/// the translation's NaN tests stay. It changes translations.
+pub(crate) fn nan_bits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NAN_BITS").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_NAN_BITS=1: NaN tests on the bits; the shader converter's NaN/Inf optimisation on");
+        }
+        on
+    })
+}
+
+/// Whether a first-lane read of a value that is the same in every lane of the console wave is the lane's own
+/// value outside halves too (`winmac_shader::emit::Options::uniform_first`): only with
+/// `WINMAC_UNIFORM_FIRST=1`. Fewer wave operations, and descriptor words that can be merged; it changes
+/// translations. Not measured on any Apple family yet.
+pub(crate) fn uniform_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_UNIFORM_FIRST").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_UNIFORM_FIRST=1: a first-lane read of a value the same in every lane is the lane's own value");
         }
         on
     })
@@ -646,6 +816,56 @@ pub(crate) fn dispatch_batch_at(b: bool) -> bool {
     crate::ab::flag_at("WINMAC_DISPATCH_BATCH", b, asked, |v| dispatch_rule(Some(v)))
 }
 
+/// Whether a compute program's walks of a ray-tracing structure are translated as host ray queries
+/// (`winmac_shader::emit::Options::ray_queries`, `winmac_shader::emit::queries`): `WINMAC_RAY_QUERIES=1`, or
+/// `WINMAC_RAY_QUERIES=<hash>[,<hash>...]` for those programs only (16 hex digits each, as `shader translated`
+/// lines print them), to try one program at a time. Off by default. Only a program whose every walk the
+/// translator explains is taken. Needs the host structures (`WINMAC_METAL_RT`).
+pub(crate) fn ray_queries() -> bool {
+    let (all, only) = ray_queries_rule();
+    *all || !only.is_empty()
+}
+
+/// [`ray_queries`] for the program in `container`. A program `WINMAC_SHADER_REPLACE` names takes its
+/// replacement, which fits the translation that walks, not the one that traces: it is not one.
+pub(crate) fn ray_queries_for(container: &[u8]) -> bool {
+    let (all, only) = ray_queries_rule();
+    if !*all && only.is_empty() {
+        return false;
+    }
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    // (The replacements are the Windows build's, and the tests'.)
+    #[cfg(any(windows, test))]
+    let replaced = crate::shader_replace::names(&hash);
+    #[cfg(not(any(windows, test)))]
+    let replaced = false;
+    (*all || only.contains(&hash)) && !replaced
+}
+
+fn ray_queries_rule() -> &'static (bool, Vec<String>) {
+    static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
+    RULE.get_or_init(|| {
+        let value = std::env::var("WINMAC_RAY_QUERIES").unwrap_or_default();
+        let value = value.trim();
+        let all = value == "1";
+        let only: Vec<String> = if all {
+            Vec::new()
+        } else {
+            value
+                .split(',')
+                .map(|h| h.trim().to_owned())
+                .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+                .collect()
+        };
+        if all {
+            tracing::info!("WINMAC_RAY_QUERIES=1: walks of a ray-tracing structure the translator explains are translated as host ray queries");
+        } else if !only.is_empty() {
+            tracing::info!(programs = ?only, "WINMAC_RAY_QUERIES: walks are translated as host ray queries in these programs only");
+        }
+        (all, only)
+    })
+}
+
 /// Whether every BVH node test misses without reading the node
 /// (`winmac_shader::emit::Options::bvh_miss`): `WINMAC_BVH_MISS=1`. Off by default. This line holds the structure
 /// builder back, so the title's reflection rays walk memory that was never
@@ -730,6 +950,25 @@ pub(crate) fn metal_rt() -> bool {
     })
 }
 
+/// mac, `WINMAC_METAL_RT_POSITIONS_MB` (1 to 4095: an offset is a dword): the size asked for the pool of the
+/// triangles' positions, with [`metal_rt`] on; 0 for no pool. One rule for the game, which makes the pool
+/// (`crate::metal::rt`), and for the native shader preparation, which has none but must name its cache entries as the
+/// game does (`crate::shader_cache`).
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn rt_positions_mb() -> u64 {
+    let asked = std::env::var("WINMAC_METAL_RT_POSITIONS_MB").ok();
+    rt_positions_rule(metal_rt(), asked.as_deref())
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn rt_positions_rule(structures: bool, asked: Option<&str>) -> u64 {
+    asked
+        .filter(|_| structures)
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|mb| (1..=4095).contains(mb))
+        .unwrap_or(0)
+}
+
 /// [`metal_rt`]'s rule: `WINMAC_METAL_RT` is `1` and `WINMAC_BVH_BUILDER` is `1` or `keep`.
 /// Or it is `only`, whatever the builder's switch says.
 fn metal_rt_setting(asked: Option<&str>, builder: Option<&str>) -> bool {
@@ -793,6 +1032,35 @@ pub(crate) fn metal_rt_sizes() -> bool {
 pub(crate) fn metal_rt_refit() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     metal_rt_and(&ON, "WINMAC_METAL_RT_REFIT", "a bottom level's update where it stands is a Metal refit")
+}
+
+/// mac, `WINMAC_METAL_RT_TOP_REFIT` (0 unless set; needs [`metal_rt`]): the title builds its top levels anew each frame. A
+/// number: while their entries keep their places a top level is refitted where it stands, at most so many times in a row,
+/// then built in full. The rays meet the same triangles either way.
+pub(crate) fn metal_rt_top_refit() -> u32 {
+    static ON: OnceLock<u32> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("WINMAC_METAL_RT_TOP_REFIT").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        if metal_rt() { asked } else { 0 }
+    })
+}
+
+/// mac, `WINMAC_METAL_RT_FAST_TRACE` (0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
+/// which structures are built for faster ray traversal (`MTLAccelerationStructureUsagePreferFastIntersection`)
+/// at the cost of slower builds. `1`: every top level. `2`: also the bottom levels the title asks to trace fast
+/// (D3D12 `PREFER_FAST_TRACE`) and never updates, which are built once; they may grow.
+pub(crate) fn metal_rt_fast_trace() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("WINMAC_METAL_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0);
+        let on = if metal_rt() { asked.min(2) } else { 0 };
+        if on != 0 {
+            tracing::info!("WINMAC_METAL_RT_FAST_TRACE={on}: ray structures built for fast traversal (1 top levels, 2 static bottom levels too)");
+        } else if asked != 0 {
+            tracing::warn!("WINMAC_METAL_RT_FAST_TRACE is ignored: it needs WINMAC_METAL_RT=1");
+        }
+        on
+    })
 }
 
 /// mac, `WINMAC_METAL_RT_COPY=1` (off unless set; needs [`metal_rt`]; Stage 3): the title's copy of
@@ -916,11 +1184,11 @@ pub(crate) fn wide_loads() -> bool {
         let on = match env.as_deref() {
             Some(v) => shader_opt_wide(Some(v)),
             None => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     crate::metal::on()
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     false
                 }
@@ -947,7 +1215,8 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
 /// pass unless `WINMAC_SHADER_CLEAN_PASSES` names some (a mask of
 /// `winmac_shader::emit::clean`'s bits, decimal or `0x` hex: 1 dead code,
 /// 2 constants and identities, 4 one instruction for one value, 8 what a
-/// branch taken says, 16 one read for one place within a block). Off by
+/// branch taken says, 16 one read for one place within a block, 32 one read for one place of the host's
+/// own tables wherever an earlier one reaches). Off by
 /// default. Exact: fewer instructions, the same results. It changes every
 /// translation, so the first run with it translates every program again.
 pub(crate) fn shader_clean() -> u32 {
@@ -2055,6 +2324,17 @@ pub(crate) mod tests {
         heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
+
+    #[test]
+    fn a_positions_pool_needs_structures_and_a_size_a_dword_can_address() {
+        for (asked, mb) in [(Some("512"), 512), (Some(" 1 "), 1), (Some("4095"), 4095)] {
+            assert_eq!(super::rt_positions_rule(true, asked), mb, "{asked:?}");
+            assert_eq!(super::rt_positions_rule(false, asked), 0, "{asked:?} without structures");
+        }
+        for none in [None, Some(""), Some("0"), Some("4096"), Some("-1"), Some("on")] {
+            assert_eq!(super::rt_positions_rule(true, none), 0, "{none:?}");
+        }
+    }
 
     #[test]
     fn alias_physical_counts_only_when_set() {

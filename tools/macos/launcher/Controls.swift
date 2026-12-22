@@ -3,6 +3,21 @@ import SwiftUI
 struct Controls: View {
     let settings: Settings
     @State private var editing = false
+    @State private var custom: [String] = []
+    @State private var confirmReset = false
+    @State private var resetError = ""
+
+    private func reload() {
+        custom = (try? Bindings(root: root, environment: settings.process(root: root).environment ?? [:]))?.customized ?? []
+    }
+
+    private func resetKeys() {
+        do {
+            try Bindings(root: root, environment: settings.process(root: root).environment ?? [:]).resetKeys()
+            resetError = ""
+        } catch { resetError = error.localizedDescription }
+        reload()
+    }
 
     var body: some View {
         Panel {
@@ -17,15 +32,32 @@ struct Controls: View {
                     Text("Button mappings").font(.headline)
                     Spacer()
                     Button("View and edit…") { editing = true }
-                        .sheet(isPresented: $editing) { BindingEditor(settings: settings) }
+                        .sheet(isPresented: $editing, onDismiss: reload) { BindingEditor(settings: settings) }
                 }
+                if !custom.isEmpty {
+                    HStack(alignment: .firstTextBaseline) {
+                        Image(systemName: "keyboard.badge.exclamationmark").foregroundStyle(.orange)
+                        Text(custom.count == 1
+                             ? "1 key is set by you and differs from the current defaults. New defaults never replace your keys."
+                             : "\(custom.count) keys are set by you and differ from the current defaults. New defaults never replace your keys.")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Reset keys…") { confirmReset = true }
+                            .confirmationDialog("Reset all keyboard and mouse keys to the defaults?", isPresented: $confirmReset) {
+                                Button("Reset keys", role: .destructive) { resetKeys() }
+                            } message: {
+                                Text("Your own keys stay in controls.ini as comments. Mouse speed, other options and controller buttons are kept. Restart the game to use them.")
+                            }
+                    }
+                }
+                if !resetError.isEmpty { Text(resetError).foregroundStyle(.orange) }
                 if settings.values["WINMAC_KEYMAP"] != "legacy" {
                     Text("WASD drives. Use the arrows to navigate the phone and Backspace to go back.")
                 }
                 Text("Click the game window to capture the mouse. F6 or Option + Esc releases it. Open settings with F10 or View + Menu.")
                     .foregroundStyle(.secondary)
             }
-        }
+        }.onAppear(perform: reload)
     }
 }
 
@@ -44,7 +76,8 @@ private struct BindingEditor: View {
         "right_stick_mouse": "Mouse as right stick", "interact": "Interact (D-pad right)",
         "drive_gas": "Extra gas key", "drive_brake": "Extra brake key",
         "drive_left": "Extra steer left key", "drive_right": "Extra steer right key",
-        "menu": "Pause / back", "cancel": "Back / cancel (B)", "view": "View / map"
+        "menu": "Pause / back", "cancel": "Back / cancel (B)", "view": "View / map",
+        "soft_trigger": "Half trigger pressure (held)", "look_behind": "Look behind (R3)", "cover": "Cover (RB)"
     ]
     private static let symbols = [
         "A": "A / ✕", "B": "B / ◯", "X": "X / □", "Y": "Y / △", "LB": "LB / L1",
@@ -77,7 +110,7 @@ private struct BindingEditor: View {
                     .accessibilityLabel(label(key))
             }
             Button { model?.values[key] = map.defaults[key] } label: { Image(systemName: "arrow.counterclockwise") }
-                .help("Restore " + (map.defaults[key] ?? "")).disabled(map.values[key] == map.defaults[key])
+                .help("Restore " + (map.defaults[key] ?? "")).disabled(Bindings.same(map.values[key], map.defaults[key]))
         }
     }
 
@@ -113,6 +146,12 @@ private struct BindingEditor: View {
             HStack {
                 Text("Changes apply on the next launch.").foregroundStyle(.secondary)
                 Spacer()
+                if let map = model {
+                    Button("Reset all") {
+                        for key in map.actions where key.hasPrefix("pad_") == controller { model?.values[key] = map.defaults[key] }
+                    }.help(controller ? "Put every controller button back to its default" : "Put every key back to its default")
+                        .disabled(map.actions.allSatisfy { $0.hasPrefix("pad_") != controller || Bindings.same(map.values[$0], map.defaults[$0]) })
+                }
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 if let map = model {
                     Button("Save") {

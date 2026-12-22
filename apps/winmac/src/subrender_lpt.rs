@@ -1,6 +1,6 @@
 //! Opt-in Dynamic LPT render-phase scheduler, 4-way Lighting split, Phase 11
 //! split, and critical-path thread priority boost (Lighting & RT phase 78) on
-//! byte-verified retail `1.0.2.1`.
+//! the byte-verified supported build.
 //!
 //! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
@@ -64,11 +64,9 @@ fn env_opt_in(name: &str) -> bool {
 // ============================================================================
 // Dynamic LPT Scheduler, 4-Way Lighting Split, P11 Split & RT P78 Boost
 // Adapted from earlier GPL-3.0-or-later projects (see NOTICE); strictly gated
-// and byte-verified against retail 1.0.2.1.
+// and byte-verified against the supported build.
 // ============================================================================
 
-/// Retail `1.0.2.1` executable BLAKE3 digest (`winmac_game::hooks`).
-const RETAIL_1_0_2_1_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const RETAIL_RUN_PHASES_RVA: usize = 0x43C_38A0;
 
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
@@ -102,9 +100,9 @@ unsafe extern "system" {
     ) -> usize;
 }
 
-/// Returns true only for the exact byte-verified retail `1.0.2.1` executable.
-fn is_retail_1_0_2_1(blake3_hex: &str, run_phases_rva: usize) -> bool {
-    blake3_hex.eq_ignore_ascii_case(RETAIL_1_0_2_1_BLAKE3) && run_phases_rva == RETAIL_RUN_PHASES_RVA
+/// True only for the table of the supported build; every site's bytes are compared before it is patched.
+fn is_supported_table(run_phases_rva: usize) -> bool {
+    run_phases_rva == RETAIL_RUN_PHASES_RVA
 }
 
 #[derive(Clone, Copy)]
@@ -180,7 +178,7 @@ unsafe fn verify_call_sites(base: usize, sites: &[CallSitePatch]) -> Result<(), 
     Ok(())
 }
 
-// Retail 1.0.2.1 byte-verified call sites and target prologues.
+// Byte-verified call sites and target prologues of the supported build.
 const SITE_LOCK: CallSitePatch = CallSitePatch { name: "lpt_lock_and_wake", rva: 0x43C_3B41, expected: [0xE8, 0xFA, 0x7A, 0xAD, 0x00] };
 const SITE_WAKE: CallSitePatch = CallSitePatch { name: "lpt_defer_wake", rva: 0x43C_407A, expected: [0xE8, 0xB1, 0x18, 0xC4, 0xFB] };
 const SITE_POP_LOCK: CallSitePatch = CallSitePatch { name: "lpt_worker_lock_and_pick", rva: 0x43C_42AC, expected: [0xE8, 0x8F, 0x73, 0xAD, 0x00] };
@@ -1992,7 +1990,7 @@ unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usiz
     }
 }
 
-/// Evaluates retail `1.0.2.1` (`0x15b4dd8..0x15b4e09`) Part A2 live boolean
+/// Evaluates the supported build's (`0x15b4dd8..0x15b4e09`) Part A2 live boolean
 /// `dil = (*(u64*)(p + 0x248) != 0) && (*(u32*)(p + 0x8) != 0)`.
 #[inline]
 unsafe fn read_light_a2_dil(ptr_slot: *const usize) -> usize {
@@ -2739,11 +2737,10 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
 }
 
 /// Installs the Dynamic LPT scheduler, 4-way Lighting split, P11 split, and
-/// RT P78 / Lighting priority boost on retail `1.0.2.1`. Every feature group
+/// RT P78 / Lighting priority boost on the supported build. Every feature group
 /// pre-verifies all its byte signatures before patching any site and fails
 /// closed cleanly on any mismatch.
 pub(super) fn install_lpt_scheduler(
-    blake3_hex: &str,
     s: &Subrender,
     base: usize,
     threads: usize,
@@ -2760,8 +2757,8 @@ pub(super) fn install_lpt_scheduler(
     if !want_exec {
         return;
     }
-    if !is_retail_1_0_2_1(blake3_hex, s.run_phases) {
-        tracing::warn!("subrender LPT/splits: skipping (build is not byte-verified retail 1.0.2.1)");
+    if !is_supported_table(s.run_phases) {
+        tracing::warn!("subrender LPT/splits: skipping (the table is not the supported build's)");
         return;
     }
 
@@ -2787,7 +2784,7 @@ pub(super) fn install_lpt_scheduler(
     let call = |f: usize| SiteHook::Call(f);
     let jump = |f: usize| SiteHook::Jump(f);
 
-    // SAFETY: image is retail `1.0.2.1` mapped at `base`, before any title thread runs.
+    // SAFETY: the image is mapped at `base`, before any title thread runs.
     // Every group pre-verifies all expected bytes before patching any site and
     // is placed whole or not at all (`install_sites`).
     unsafe {
@@ -3147,10 +3144,8 @@ mod tests {
 
     #[test]
     fn byte_signature_verification_fails_closed_on_mismatched_bytes_and_non_retail_builds() {
-        assert!(is_retail_1_0_2_1(RETAIL_1_0_2_1_BLAKE3, RETAIL_RUN_PHASES_RVA));
-        assert!(is_retail_1_0_2_1(&RETAIL_1_0_2_1_BLAKE3.to_ascii_uppercase(), RETAIL_RUN_PHASES_RVA));
-        assert!(!is_retail_1_0_2_1("0000000000000000000000000000000000000000000000000000000000000000", RETAIL_RUN_PHASES_RVA));
-        assert!(!is_retail_1_0_2_1(RETAIL_1_0_2_1_BLAKE3, RETAIL_RUN_PHASES_RVA + 0x10));
+        assert!(is_supported_table(RETAIL_RUN_PHASES_RVA));
+        assert!(!is_supported_table(RETAIL_RUN_PHASES_RVA + 0x10));
 
         // Synthetic image buffer exercising `verify_call_sites` and `verify_byte_checks`.
         let mut image = vec![0x90u8; 0x100];

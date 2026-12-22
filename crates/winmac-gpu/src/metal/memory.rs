@@ -43,6 +43,8 @@ pub(crate) struct Wrap {
     /// mac (`WINMAC_METAL_LAZY_RESIDENCY`): true while this wrap's buffer
     /// is not resident: a step of a large commit that nothing has used yet.
     pub(crate) lazy: AtomicBool,
+    /// Last frame this wrap was handed to GPU work (`WINMAC_METAL_EVICT_IDLE_WRAPS`).
+    pub(crate) last_used: AtomicU64,
 }
 
 impl Wrap {
@@ -52,6 +54,10 @@ impl Wrap {
     fn used(&self) {
         if !self.touched.load(Ordering::Relaxed) {
             self.touched.store(true, Ordering::Release);
+        }
+        let now = crate::frame::current();
+        if self.last_used.load(Ordering::Relaxed) != now {
+            self.last_used.store(now, Ordering::Relaxed);
         }
         if self.lazy.load(Ordering::Acquire) && !self.owned {
             // A view of a physical section made without residency
@@ -103,8 +109,12 @@ pub(crate) fn section_lazy(handle: Handle, len: usize) {
 
 /// The section whose buffer is `handle` is gone.
 pub(crate) fn section_gone(handle: Handle) {
-    if !LAZY_SECTIONS.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        LAZY_SECTIONS.write().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    if LAZY_SECTIONS.read().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let mut sections = LAZY_SECTIONS.write().unwrap_or_else(|e| e.into_inner());
+    if sections.remove(&handle).is_some() {
+        SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     }
 }
 
@@ -139,19 +149,23 @@ pub(crate) fn resident_now(handle: Handle, why: usize) {
 }
 
 /// The 64 KiB pages of sections made without residency that a view handed
-/// to GPU work or named in the page tables has shown (by GPU address): what
-/// sections of one page each would have had resident.
-static SECTION_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+/// to GPU work or named in the page tables has shown (by GPU address), keyed
+/// by section handle so released sections drop their tracked pages.
+static SECTION_PAGES: Mutex<BTreeMap<Handle, std::collections::BTreeSet<u64>>> = Mutex::new(BTreeMap::new());
 
 /// A view of `len` bytes at GPU address `gpu` of the section whose buffer is
 /// `handle` is used for the first time: its pages are counted.
 pub(crate) fn section_pages_used(handle: Handle, gpu: u64, len: usize) {
-    if !LAZY_SECTIONS.read().unwrap_or_else(|e| e.into_inner()).contains_key(&handle) {
+    // Keep the section live through insertion. Otherwise section_gone can
+    // remove the last pages between the membership check and the insert.
+    let sections = LAZY_SECTIONS.read().unwrap_or_else(|e| e.into_inner());
+    if len == 0 || !sections.contains_key(&handle) {
         return;
     }
     let mut pages = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = pages.entry(handle).or_default();
     for page in (gpu >> 16)..(gpu + len as u64).div_ceil(1 << 16) {
-        pages.insert(page);
+        entry.insert(page);
     }
 }
 
@@ -164,8 +178,9 @@ static SECTION_WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// lookup has handed to GPU work; then the bytes of the distinct pages used
 /// ([`SECTION_PAGES`]).
 pub(crate) fn lazy_section_use() -> [u64; 5] {
-    let sections = LAZY_SECTIONS.read().unwrap_or_else(|e| e.into_inner());
+    // Match the order in wrap_slice, which checks section_waits under WRAPS.
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let sections = LAZY_SECTIONS.read().unwrap_or_else(|e| e.into_inner());
     let (mut mapped, mut touched) = (0u64, 0u64);
     for w in map.values().filter(|w| !w.owned && sections.contains_key(&w.handle)) {
         mapped += w.len as u64;
@@ -173,7 +188,17 @@ pub(crate) fn lazy_section_use() -> [u64; 5] {
             touched += w.len as u64;
         }
     }
-    let pages = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+    drop(map);
+    // Snapshot page numbers under the locks. Count overlapping sections
+    // only once, without rebuilding a tree while GPU work waits on us.
+    let mut snapshot: Vec<u64> = {
+        let pages = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        pages.values().flatten().copied().collect()
+    };
+    drop(sections);
+    snapshot.sort_unstable();
+    snapshot.dedup();
+    let pages = snapshot.len() as u64;
     [SECTION_WHY[0].load(Ordering::Relaxed), SECTION_WHY[1].load(Ordering::Relaxed), mapped, touched, pages << 16]
 }
 
@@ -323,13 +348,32 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     // hand-out runs from one step into the next: each step is a buffer of its own, and a window over two is a
     // third buffer of 64 MiB over both.
     let (lo_limit, hi_limit) = crate::pager::within_step(va_u, lo_limit, hi_limit);
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let (&first, w) = match map.range(..=va_u).next_back() {
         Some((s, w)) if va_u - *s < w.len => (s, w),
         _ => {
-            MISSES.fetch_add(1, Ordering::Relaxed);
-            note_miss();
-            return None;
+            if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
+                drop(map);
+                if try_rewrap_unwired(va) {
+                    map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                    match map.range(..=va_u).next_back() {
+                        Some((s, w)) if va_u - *s < w.len => (s, w),
+                        _ => {
+                            MISSES.fetch_add(1, Ordering::Relaxed);
+                            note_miss();
+                            return None;
+                        }
+                    }
+                } else {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                    note_miss();
+                    return None;
+                }
+            } else {
+                MISSES.fetch_add(1, Ordering::Relaxed);
+                note_miss();
+                return None;
+            }
         }
     };
     let first_end = first + w.len;
@@ -492,120 +536,155 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
         run_start = prev_start;
     }
     let first_wrap = map.get(&run_start)?;
-    first_wrap.used();
     let (first_handle, first_base, first_gpu) = (first_wrap.handle, first_wrap.base_offset, first_wrap.gpu);
     let mut same_section = true;
     let mut next_base = first_base + first_wrap.len;
     let mut cur = run_start + first_wrap.len;
     while cur < run_end {
         let Some(next) = map.get(&cur) else { break };
-        next.used();
         if next.handle != first_handle || next.base_offset != next_base {
             same_section = false;
         }
         next_base = next.base_offset + next.len;
         cur += next.len;
     }
-    let run_len = cur - run_start;
     if cur <= va {
         return None;
     }
-    let (mut wrap, new_handle) = if same_section {
-        (
-            Wrap {
-                len: run_len,
-                handle: first_handle,
-                base_offset: first_base,
-                gpu: first_gpu,
-                id: None,
-                wrap_id: next_wrap_id(),
-                owned: false,
-                touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
-            },
-            None,
-        )
-    } else {
-        let m = super::metal()?;
-        // mac (`WINMAC_PAGER_ARENA`): a span over steps, said (the first of them).
-        crate::pager::span_made(va, cur - va, run_start, run_len);
-        note_span_made(run_signature(map, run_start, cur), run_len);
-        let made = wrap_writable(m, run_start, run_len, false)?;
-        (
-            Wrap {
-                len: run_len,
-                handle: made.handle,
-                base_offset: 0,
-                gpu: made.gpu,
-                id: None,
-                wrap_id: next_wrap_id(),
-                owned: true,
-                touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
-            },
-            Some((m, made.handle)),
-        )
-    };
-    let existing = {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(key) = find_key(&spans, cur) {
-            let (p, sync_owned) = {
-                let w = spans.get_mut(&key).unwrap();
+    loop {
+        let (mut span_start, mut span_end, mut span_same_section) = (run_start, cur, same_section);
+        if canonical && may_overlap_owned_span_raw(span_start, span_end) {
+            let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+            let (ms, me, overlapped) = coalesced_owned_bounds(map, &spans, span_start, span_end);
+            if overlapped || (ms, me) != (span_start, span_end) {
+                span_start = ms;
+                span_end = me;
+                span_same_section = false;
+            }
+        }
+        let span_len = span_end - span_start;
+        let (mut wrap, new_handle) = if span_same_section {
+            mark_wraps_used(map, span_start, span_end, true);
+            (
+                Wrap {
+                    len: span_len,
+                    handle: first_handle,
+                    base_offset: first_base,
+                    gpu: first_gpu,
+                    id: None,
+                    wrap_id: next_wrap_id(),
+                    owned: false,
+                    touched: AtomicBool::new(true),
+                    lazy: AtomicBool::new(false),
+                    last_used: AtomicU64::new(crate::frame::current()),
+                },
+                None,
+            )
+        } else {
+            mark_wraps_used(map, span_start, span_end, !canonical);
+            let m = super::metal()?;
+            // mac (`WINMAC_PAGER_ARENA`): a span over steps, said (the first of them).
+            crate::pager::span_made(va, span_end - va, span_start, span_len);
+            note_span_made(run_signature(map, span_start, span_end), span_len);
+            let made = wrap_writable(m, span_start, span_len, false)?;
+            (
+                Wrap {
+                    len: span_len,
+                    handle: made.handle,
+                    base_offset: 0,
+                    gpu: made.gpu,
+                    id: None,
+                    wrap_id: next_wrap_id(),
+                    owned: true,
+                    touched: AtomicBool::new(true),
+                    lazy: AtomicBool::new(false),
+                    last_used: AtomicU64::new(crate::frame::current()),
+                },
+                Some((m, made.handle)),
+            )
+        };
+        let mut retry = false;
+        let mut superseded = Vec::new();
+        let outcome = {
+            let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(key) = find_key(&spans, cur) {
+                let (p, sync_owned) = {
+                    let w = spans.get_mut(&key).unwrap();
+                    let changed = w.id.is_none();
+                    if changed {
+                        w.id = if w.owned && canonical {
+                            super::pages::take_over_pages(key.0 as u64, key.1 as u64, w.gpu, None)
+                        } else {
+                            super::pages::add_pair(w.gpu, w.len as u64)
+                        };
+                    }
+                    w.used();
+                    (place_of(key.0, w), changed && w.owned && canonical)
+                };
+                if sync_owned {
+                    sync_owned_index_from_spans(&spans);
+                }
+                Some((p, true))
+            } else if let Some(w) = spans.get_mut(&(span_start, span_len)) {
                 let changed = w.id.is_none();
                 if changed {
                     w.id = if w.owned && canonical {
-                        super::pages::take_over_pages(key.0 as u64, key.1 as u64, w.gpu, None)
+                        super::pages::take_over_pages(span_start as u64, span_len as u64, w.gpu, None)
                     } else {
                         super::pages::add_pair(w.gpu, w.len as u64)
                     };
                 }
                 w.used();
-                (place_of(key.0, w), changed && w.owned && canonical)
-            };
-            if sync_owned {
-                sync_owned_index_from_spans(&spans);
-            }
-            Some(p)
-        } else if let Some(w) = spans.get_mut(&(run_start, run_len)) {
-            let changed = w.id.is_none();
-            if changed {
-                w.id = if w.owned && canonical {
-                    super::pages::take_over_pages(run_start as u64, run_len as u64, w.gpu, None)
-                } else {
-                    super::pages::add_pair(w.gpu, w.len as u64)
-                };
-            }
-            w.used();
-            let p = place_of(run_start, w);
-            let sync_owned = changed && w.owned && canonical;
-            if sync_owned {
-                sync_owned_index_from_spans(&spans);
-            }
-            Some(p)
-        } else {
-            let is_owned_canon = wrap.owned && canonical;
-            let w_wrap_id = wrap.wrap_id;
-            if is_owned_canon {
-                wrap.id = super::pages::take_over_pages(run_start as u64, run_len as u64, wrap.gpu, None);
-                record_subsumed_wraps(map, &spans, run_start, run_len, w_wrap_id);
+                let p = place_of(span_start, w);
+                let sync_owned = changed && w.owned && canonical;
+                if sync_owned {
+                    sync_owned_index_from_spans(&spans);
+                }
+                Some((p, true))
+            } else if wrap.owned && canonical && has_extending_owned_overlap(&spans, span_start, span_end) {
+                retry = true;
+                None
             } else {
-                wrap.id = super::pages::add_pair(wrap.gpu, run_len as u64);
+                let is_owned_canon = wrap.owned && canonical;
+                let w_wrap_id = wrap.wrap_id;
+                if is_owned_canon {
+                    record_subsumed_wraps(map, &spans, span_start, span_len, w_wrap_id);
+                    wrap.id = super::pages::take_over_pages(span_start as u64, span_len as u64, wrap.gpu, None);
+                    if wrap.id.is_some() {
+                        superseded = take_superseded_owned_spans(&mut spans, span_start, span_end);
+                    }
+                } else {
+                    wrap.id = super::pages::add_pair(wrap.gpu, span_len as u64);
+                }
+                let p = place_of(span_start, &wrap);
+                spans.insert((span_start, span_len), wrap);
+                SPAN_MAX.fetch_max(span_len as u64, Ordering::AcqRel);
+                if is_owned_canon {
+                    sync_owned_index_from_spans(&spans);
+                    OWNED_SPAN_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                }
+                Some((p, false))
             }
-            let p = place_of(run_start, &wrap);
-            spans.insert((run_start, run_len), wrap);
-            SPAN_MAX.fetch_max(run_len as u64, Ordering::AcqRel);
-            if is_owned_canon {
-                sync_owned_index_from_spans(&spans);
-                OWNED_SPAN_EPOCH.fetch_add(1, Ordering::AcqRel);
-                MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        };
+        if retry {
+            if let Some((m, handle)) = new_handle {
+                m.release(handle);
+            }
+            continue;
+        }
+        if let Some((p, used_existing)) = outcome {
+            if used_existing {
+                if let Some((m, handle)) = new_handle {
+                    m.release(handle);
+                }
+            } else {
+                retire_superseded_spans(superseded);
             }
             return Some(p);
         }
-    };
-    if let Some((m, handle)) = new_handle {
-        m.release(handle);
+        return None;
     }
-    existing
 }
 
 /// mac, diagnostics (`WINMAC_METAL_HITCH_MS`): the physical pages a run of
@@ -908,6 +987,134 @@ fn record_subsumed_wraps(
     SUBSUMED_COUNT.fetch_add(added, Ordering::Release);
 }
 
+/// Returns `true` when every byte of `[start, end)` is contiguously covered by
+/// wraps in `map`.
+fn wraps_contiguous(map: &BTreeMap<usize, Wrap>, start: usize, end: usize) -> bool {
+    if end <= start {
+        return false;
+    }
+    let mut at = start;
+    while at < end {
+        let Some((&s, w)) = map.range(..=at).next_back() else {
+            return false;
+        };
+        let w_end = s.saturating_add(w.len);
+        if w_end <= at {
+            return false;
+        }
+        at = w_end;
+    }
+    true
+}
+
+/// Lock-free prefilter: returns `false` when no `owned: true` span can
+/// possibly overlap `[start, end)`.
+#[inline]
+fn may_overlap_owned_span_raw(start: usize, end: usize) -> bool {
+    if OWNED_SPAN_COUNT.load(Ordering::Acquire) == 0 || end <= start {
+        return false;
+    }
+    (start as u64) < OWNED_SPAN_HI.load(Ordering::Acquire) && (end as u64) > OWNED_SPAN_LO.load(Ordering::Acquire)
+}
+
+/// Expands `[start, end)` to the fixed-point union with every `owned: true`
+/// span in `spans` that overlaps it (not merely adjacent), verifying that the
+/// resulting range remains contiguously covered by wraps in `map`. Returns
+/// `(merged_start, merged_end, overlapped_owned)`.
+fn coalesced_owned_bounds(
+    map: &BTreeMap<usize, Wrap>,
+    spans: &BTreeMap<(usize, usize), Wrap>,
+    mut start: usize,
+    mut end: usize,
+) -> (usize, usize, bool) {
+    let max_owned = OWNED_SPAN_MAX.load(Ordering::Acquire) as usize;
+    if max_owned == 0 || end <= start {
+        return (start, end, false);
+    }
+    let orig = (start, end);
+    let mut overlapped = false;
+    loop {
+        let lowest = start.saturating_sub(max_owned);
+        let mut next_start = start;
+        let mut next_end = end;
+        for (&(s, l), w) in spans.range((lowest, 0)..(end, 0)) {
+            if w.owned && l > 0 && s + l > start {
+                overlapped = true;
+                next_start = next_start.min(s);
+                next_end = next_end.max(s + l);
+            }
+        }
+        if next_start == start && next_end == end {
+            break;
+        }
+        start = next_start;
+        end = next_end;
+    }
+    if (start, end) != orig && !wraps_contiguous(map, start, end) {
+        return (orig.0, orig.1, false);
+    }
+    (start, end, overlapped)
+}
+
+/// Returns `true` when any `owned: true` span in `spans` overlaps `[start, end)`
+/// and extends strictly below `start` or strictly above `end`.
+fn has_extending_owned_overlap(spans: &BTreeMap<(usize, usize), Wrap>, start: usize, end: usize) -> bool {
+    let max_owned = OWNED_SPAN_MAX.load(Ordering::Acquire) as usize;
+    if max_owned == 0 || end <= start {
+        return false;
+    }
+    let lowest = start.saturating_sub(max_owned);
+    spans
+        .range((lowest, 0)..(end, 0))
+        .any(|(&(s, l), w)| w.owned && l > 0 && s + l > start && (s < start || s + l > end))
+}
+
+/// Removes every `owned: true` span strictly inside `[start, end)` from `spans`
+/// so no superseded overlapping owned `MTLBuffer` remains active in `SPANS` or
+/// `OWNED_SPANS`. Caller must have already called `record_subsumed_wraps` and
+/// `pages::take_over_pages` for the replacement span.
+fn take_superseded_owned_spans(spans: &mut BTreeMap<(usize, usize), Wrap>, start: usize, end: usize) -> Vec<(usize, Wrap)> {
+    let keys: Vec<(usize, usize)> = spans
+        .range((start, 0)..(end, 0))
+        .filter(|&(&(s, l), w)| w.owned && s >= start && s + l <= end)
+        .map(|(&k, _)| k)
+        .collect();
+    let mut retired = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(w) = spans.remove(&key) {
+            retired.push((key.0, w));
+        }
+    }
+    retired
+}
+
+/// Defers release of superseded owned spans' page-table pair slots and Metal
+/// buffers once `SPANS.write()` has been dropped.
+fn retire_superseded_spans(superseded: Vec<(usize, Wrap)>) {
+    for (start, old) in superseded {
+        if let Some(id) = old.id {
+            bury_pair(id, start as u64, old.len as u64);
+        }
+        if old.owned {
+            bury_wrap(&old);
+        }
+    }
+}
+
+/// Marks constituent wraps in `[start, end)` as touched; when `wake_lazy` is
+/// `true`, also makes lazy constituent buffers resident. Canonical owned spans
+/// pass `wake_lazy = false` so still-lazy step buffers that are immediately
+/// superseded are not wired redundantly into the residency set.
+fn mark_wraps_used(map: &BTreeMap<usize, Wrap>, start: usize, end: usize, wake_lazy: bool) {
+    for (_, w) in map.range(start..end) {
+        if wake_lazy {
+            w.used();
+        } else if !w.touched.load(Ordering::Relaxed) {
+            w.touched.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Forgets descriptor-heap uses and typed buffer views referencing constituent
 /// wraps subsumed by newly created canonical owned spans, so
 /// `descriptor::sync_heaps()` re-mirrors those slots onto the canonical
@@ -929,10 +1136,23 @@ pub(crate) fn drain_subsumed_wraps() -> bool {
         taken.dedup();
         taken
     };
-    let (views, any_forgotten) = {
+    let (views, deferred_slots, any_forgotten) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
-        crate::descriptor::metal::wrap_gone_batch(&ids)
+        crate::descriptor::metal::wrap_gone_batch(&ids, crate::descriptor::metal::ForgetMode::DeferUntilComplete)
     };
+    if !deferred_slots.is_empty() {
+        let token = super::queue::pending_token();
+        if super::queue::token_finished(token) {
+            crate::descriptor::metal::finish_forgotten_slots(deferred_slots);
+        } else {
+            DEFERRED_UNMAPS.lock().unwrap_or_else(|e| e.into_inner()).push_back(DeferredUnmap {
+                token,
+                ids: Vec::new(),
+                retired_unmaps: Vec::new(),
+                deferred_slots,
+            });
+        }
+    }
     for v in views {
         bury_view(v);
     }
@@ -1094,8 +1314,16 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle);
         return Some((hit, true));
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let place = find(&map, va as usize);
+    let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut place = find(&map, va as usize);
+    if place.is_none() && UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
+        drop(map);
+        let rewrapped = try_rewrap_unwired(va);
+        map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        if rewrapped {
+            place = find(&map, va as usize);
+        }
+    }
     let mut is_single = true;
     let found = match place {
         Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
@@ -1221,7 +1449,6 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
     }
     // The run: wraps each starting where the last ended, up to `end`.
     let (&first, w) = map.range(..=va).next_back()?;
-    w.used();
     let first_handle = w.handle;
     let first_base = w.base_offset;
     let first_gpu = w.gpu;
@@ -1231,7 +1458,6 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
     while run_end < end {
         match map.get(&run_end) {
             Some(next) => {
-                next.used();
                 if next.handle != first_handle || next.base_offset != next_base {
                     same_section = false;
                 }
@@ -1241,107 +1467,138 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
             None => return None,
         }
     }
-    let run_len = run_end - first;
-    // Fast path: all views in the run are consecutive slices of the same
-    // physical-section MTLBuffer. Record a virtual span (zero Metal wrap, zero
-    // residency churn) so unmapping any constituent view still invalidates
-    // slots/typed views made from it.
-    let (mut wrap, new_handle) = if same_section {
-        (
-            Wrap {
-                len: run_len,
-                handle: first_handle,
-                base_offset: first_base,
-                gpu: first_gpu,
-                id: None,
-                wrap_id: next_wrap_id(),
-                owned: false,
-                touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
-            },
-            None,
-        )
-    } else {
-        let m = super::metal()?;
-        // mac (`WINMAC_PAGER_ARENA`): a span over steps of the pager's arena, said (the first of them).
-        crate::pager::span_made(va, len, first, run_len);
-        note_span_made(run_signature(map, first, run_end), run_len);
-        let made = wrap_writable(m, first, run_len, false)?;
-        (
-            Wrap {
-                len: run_len,
-                handle: made.handle,
-                base_offset: 0,
-                gpu: made.gpu,
-                id: None,
-                wrap_id: next_wrap_id(),
-                owned: true,
-                touched: AtomicBool::new(true),
-                lazy: AtomicBool::new(false),
-            },
-            Some((m, made.handle)),
-        )
-    };
-    let (w_handle, w_base, w_gpu, w_len, w_wrap_id, w_owned) =
-        (wrap.handle, wrap.base_offset, wrap.gpu, wrap.len, wrap.wrap_id, wrap.owned);
-    let mut w_id = None;
-    let existing = {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = find_span(&spans) {
-            Some(p)
-        } else if let Some(w) = spans.get(&(first, run_len)) {
-            w.used();
-            let offset = va - first;
-            Some((
-                Place {
-                    handle: w.handle,
-                    offset: (w.base_offset + offset) as u64,
-                    wrap_offset: offset as u64,
-                    gpu: w.gpu + offset as u64,
-                    left: w.len - offset,
-                    id: w.id,
-                    wrap_id: w.wrap_id,
+    loop {
+        let (mut span_start, mut span_end, mut span_same_section) = (first, run_end, same_section);
+        if canonical && may_overlap_owned_span_raw(span_start, span_end) {
+            let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+            let (ms, me, overlapped) = coalesced_owned_bounds(map, &spans, span_start, span_end);
+            if overlapped || (ms, me) != (span_start, span_end) {
+                span_start = ms;
+                span_end = me;
+                span_same_section = false;
+            }
+        }
+        let span_len = span_end - span_start;
+        // Fast path: all views in the run are consecutive slices of the same
+        // physical-section MTLBuffer. Record a virtual span (zero Metal wrap, zero
+        // residency churn) so unmapping any constituent view still invalidates
+        // slots/typed views made from it.
+        let (mut wrap, new_handle) = if span_same_section {
+            mark_wraps_used(map, span_start, span_end, true);
+            (
+                Wrap {
+                    len: span_len,
+                    handle: first_handle,
+                    base_offset: first_base,
+                    gpu: first_gpu,
+                    id: None,
+                    wrap_id: next_wrap_id(),
+                    owned: false,
+                    touched: AtomicBool::new(true),
+                    lazy: AtomicBool::new(false),
+                    last_used: AtomicU64::new(crate::frame::current()),
                 },
-                w.owned,
-            ))
+                None,
+            )
         } else {
-            let is_owned_canon = w_owned && canonical;
-            if is_owned_canon {
-                wrap.id = super::pages::take_over_pages(first as u64, run_len as u64, wrap.gpu, None);
-                w_id = wrap.id;
-                record_subsumed_wraps(map, &spans, first, run_len, w_wrap_id);
+            mark_wraps_used(map, span_start, span_end, !canonical);
+            let m = super::metal()?;
+            // mac (`WINMAC_PAGER_ARENA`): a span over steps of the pager's arena, said (the first of them).
+            crate::pager::span_made(va, len, span_start, span_len);
+            note_span_made(run_signature(map, span_start, span_end), span_len);
+            let made = wrap_writable(m, span_start, span_len, false)?;
+            (
+                Wrap {
+                    len: span_len,
+                    handle: made.handle,
+                    base_offset: 0,
+                    gpu: made.gpu,
+                    id: None,
+                    wrap_id: next_wrap_id(),
+                    owned: true,
+                    touched: AtomicBool::new(true),
+                    lazy: AtomicBool::new(false),
+                    last_used: AtomicU64::new(crate::frame::current()),
+                },
+                Some((m, made.handle)),
+            )
+        };
+        let (w_handle, w_base, w_gpu, w_len, w_wrap_id, w_owned) =
+            (wrap.handle, wrap.base_offset, wrap.gpu, wrap.len, wrap.wrap_id, wrap.owned);
+        let mut w_id = None;
+        let mut retry = false;
+        let mut superseded = Vec::new();
+        let existing = {
+            let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = find_span(&spans) {
+                Some(p)
+            } else if let Some(w) = spans.get(&(span_start, span_len)) {
+                w.used();
+                let offset = va - span_start;
+                Some((
+                    Place {
+                        handle: w.handle,
+                        offset: (w.base_offset + offset) as u64,
+                        wrap_offset: offset as u64,
+                        gpu: w.gpu + offset as u64,
+                        left: w.len - offset,
+                        id: w.id,
+                        wrap_id: w.wrap_id,
+                    },
+                    w.owned,
+                ))
+            } else if w_owned && canonical && has_extending_owned_overlap(&spans, span_start, span_end) {
+                retry = true;
+                None
+            } else {
+                let is_owned_canon = w_owned && canonical;
+                if is_owned_canon {
+                    record_subsumed_wraps(map, &spans, span_start, span_len, w_wrap_id);
+                    wrap.id = super::pages::take_over_pages(span_start as u64, span_len as u64, wrap.gpu, None);
+                    w_id = wrap.id;
+                    if wrap.id.is_some() {
+                        superseded = take_superseded_owned_spans(&mut spans, span_start, span_end);
+                    }
+                }
+                spans.insert((span_start, span_len), wrap);
+                SPAN_MAX.fetch_max(span_len as u64, Ordering::AcqRel);
+                if is_owned_canon {
+                    sync_owned_index_from_spans(&spans);
+                    OWNED_SPAN_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                }
+                None
             }
-            spans.insert((first, run_len), wrap);
-            SPAN_MAX.fetch_max(run_len as u64, Ordering::AcqRel);
-            if is_owned_canon {
-                sync_owned_index_from_spans(&spans);
-                OWNED_SPAN_EPOCH.fetch_add(1, Ordering::AcqRel);
-                MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        };
+        if retry {
+            if let Some((m, handle)) = new_handle {
+                m.release(handle);
             }
-            None
+            continue;
         }
-    };
-    if let Some(p) = existing {
-        // Another thread raced and inserted a covering span first; nobody
-        // has seen `made.handle` yet, so release it immediately.
-        if let Some((m, handle)) = new_handle {
-            m.release(handle);
+        if let Some(p) = existing {
+            // Another thread raced and inserted a covering span first; nobody
+            // has seen `made.handle` yet, so release it immediately.
+            if let Some((m, handle)) = new_handle {
+                m.release(handle);
+            }
+            return Some(p);
         }
-        return Some(p);
+        retire_superseded_spans(superseded);
+        let offset = va - span_start;
+        return Some((
+            Place {
+                handle: w_handle,
+                offset: (w_base + offset) as u64,
+                wrap_offset: offset as u64,
+                gpu: w_gpu + offset as u64,
+                left: w_len - offset,
+                id: w_id,
+                wrap_id: w_wrap_id,
+            },
+            w_owned,
+        ));
     }
-    let offset = va - first;
-    Some((
-        Place {
-            handle: w_handle,
-            offset: (w_base + offset) as u64,
-            wrap_offset: offset as u64,
-            gpu: w_gpu + offset as u64,
-            left: w_len - offset,
-            id: w_id,
-            wrap_id: w_wrap_id,
-        },
-        w_owned,
-    ))
 }
 
 /// `WINMAC_METAL_WRAP_FAST=1` (off unless set). A
@@ -1419,8 +1676,10 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 owned: false,
                 touched: AtomicBool::new(false),
                 lazy: AtomicBool::new(lazy),
+                last_used: AtomicU64::new(crate::frame::current()),
             },
         );
+        prune_unwired_overlap(at, len);
         WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         if adj_touched {
@@ -1539,8 +1798,10 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
                         owned: true,
                         touched: AtomicBool::new(false),
                         lazy: AtomicBool::new(lazy),
+                        last_used: AtomicU64::new(crate::frame::current()),
                     },
                 );
+                prune_unwired_overlap(at, len);
                 WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
                 WRAP_EPOCH.fetch_add(1, Ordering::Release);
                 if adj_touched {
@@ -1578,38 +1839,11 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
 /// even when the write watch currently guards them read-only.
 fn wrap_writable(m: &super::Metal, at: usize, len: usize, lazy: bool) -> Option<super::Wrapped> {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
-    };
-    let end = at.saturating_add(len);
-    let mut changed = Vec::new();
-    let mut here = at;
-    while here < end {
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a query of our own address space.
-        if unsafe { VirtualQuery(here as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            break;
-        }
-        let region_end = (info.BaseAddress as usize + info.RegionSize).min(end);
-        if info.State == MEM_COMMIT && info.Protect != PAGE_READWRITE && info.Protect != PAGE_EXECUTE_READWRITE {
-            let mut old = 0;
-            // SAFETY: committed title memory, given its protection back below.
-            if unsafe { VirtualProtect(here as *const _, region_end - here, PAGE_READWRITE, &mut old) } != 0 {
-                changed.push((here, region_end - here, old));
-            }
-        }
-        here = region_end.max(here + 1);
-    }
-    let made = if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) };
-    for (from, bytes, old) in changed {
-        let mut was = 0;
-        // SAFETY: as above.
-        unsafe { VirtualProtect(from as *const _, bytes, old, &mut was) };
-        // Any CPU write that landed while the page was temporarily read-write
-        // did not fault into `watch`; mark trackers over the range dirty.
-        crate::watch::notify_written(from, bytes);
-    }
-    made
+    // Read-only pages (the write watch's guards among them) are writable
+    // while the wrap is made, and given back what the watch decides then.
+    crate::watch::writable_while(at, len, || {
+        if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) }
+    })
 }
 
 /// Taken shared while a heap slot is built from title memory (the wrap
@@ -1628,10 +1862,12 @@ pub(crate) static BUILDING: RwLock<()> = RwLock::new(());
 /// run everything submitted by then.
 static GRAVE: Mutex<VecDeque<(u64, Gone)>> = Mutex::new(VecDeque::new());
 
-/// What [`GRAVE`] keeps: a Metal object, or memory of ours to free.
+/// What [`GRAVE`] keeps: a Metal object, a superseded page-table pair id, or
+/// memory of ours to free.
 enum Gone {
     Object(super::Handle),
     Memory(usize),
+    Pair { id: u32, va: u64, len: u64 },
 }
 
 /// Frames a gone object waits before its release.
@@ -1665,6 +1901,12 @@ fn bury_wrap(w: &Wrap) {
 /// read it, as [`bury`] releases objects.
 pub(crate) fn bury_memory(at: *mut u8) {
     GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::frame::current(), Gone::Memory(at as usize)));
+}
+
+/// Clears and recycles a superseded span's page-table pair id once no
+/// in-flight GPU work may still index it ([`GRAVE`]).
+fn bury_pair(id: u32, va: u64, len: u64) {
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::frame::current(), Gone::Pair { id, va, len }));
 }
 
 /// Objects lists or in-flight submissions still name, under one lock so
@@ -1805,24 +2047,41 @@ fn collect(handle: super::Handle) {
 /// Each present's frame and the serial submitted by then, oldest first.
 static PRESENTS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 
-/// Page-table ids removed from unmapped wraps whose GPU work has not yet
-/// completed: freed once their submission token has finished on the GPU so no
-/// in-flight shader can read a reused pair slot.
-static DEFERRED_IDS: Mutex<VecDeque<(u64, Vec<u32>)>> = Mutex::new(VecDeque::new());
+/// Deferred unmap cleanup waiting for its GPU submission token to complete so
+/// no in-flight shader can observe a reused page-table pair slot, a cleared
+/// page-table entry, or a cleared descriptor heap slot.
+struct DeferredUnmap {
+    token: u64,
+    ids: Vec<u32>,
+    retired_unmaps: Vec<(u32, u64, u64)>,
+    deferred_slots: crate::descriptor::metal::DeferredSlots,
+}
+
+static DEFERRED_UNMAPS: Mutex<VecDeque<DeferredUnmap>> = Mutex::new(VecDeque::new());
 
 fn drain_deferred_ids() {
     super::queue::advance_finished_tokens();
-    let mut ready = Vec::new();
+    let mut ready_ids = Vec::new();
+    let mut ready_retired = Vec::new();
+    let mut ready_slots = Vec::new();
     {
-        let mut q = DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner());
-        while q.front().is_some_and(|(token, _)| super::queue::token_finished(*token)) {
-            if let Some((_, ids)) = q.pop_front() {
-                ready.extend(ids);
+        let mut q = DEFERRED_UNMAPS.lock().unwrap_or_else(|e| e.into_inner());
+        while q.front().is_some_and(|entry| super::queue::token_finished(entry.token)) {
+            if let Some(entry) = q.pop_front() {
+                ready_ids.extend(entry.ids);
+                ready_retired.extend(entry.retired_unmaps);
+                ready_slots.extend(entry.deferred_slots);
             }
         }
     }
-    if !ready.is_empty() {
-        super::pages::free_ids(&ready);
+    if !ready_ids.is_empty() {
+        super::pages::free_ids(&ready_ids);
+    }
+    if !ready_retired.is_empty() {
+        super::pages::finish_deferred_unmaps(&ready_retired);
+    }
+    if !ready_slots.is_empty() {
+        crate::descriptor::metal::finish_forgotten_slots(ready_slots);
     }
 }
 
@@ -1837,15 +2096,154 @@ pub(crate) fn finished_frame() -> u64 {
     FINISHED.load(Ordering::Relaxed)
 }
 
-/// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
-/// a frame whose submitted work the GPU has run (it runs frames behind:
-/// waiting for all of it to be done, the grave never emptied).
-pub(crate) fn reap(frame: u64, last_serial: u64) {
+/// `WINMAC_METAL_ASYNC_REAP=1`: opt-in background worker (`winmac-metal-reap`)
+/// that drains `GRAVE`, deferred unmaps, and periodic eviction off the submit
+/// thread so `m.completed()` / `m.release()` / `VirtualFree` do not stall frame
+/// pacing.
+fn async_reap_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_ASYNC_REAP");
+        if on {
+            tracing::info!("WINMAC_METAL_ASYNC_REAP=1: offloading grave reaping and periodic eviction to winmac-metal-reap");
+        }
+        on
+    })
+}
+
+#[derive(Default)]
+struct ReapPending {
+    presents: Vec<(u64, u64)>,
+    latest_frame: u64,
+    run_governor: bool,
+    run_evict_tex: bool,
+    run_evict_typed: bool,
+}
+
+struct ReapBatch {
+    presents: Vec<(u64, u64)>,
+    latest_frame: u64,
+    run_governor: bool,
+    run_evict_tex: bool,
+    run_evict_typed: bool,
+}
+
+struct AsyncReapQueue {
+    state: Mutex<ReapPending>,
+    cvar: std::sync::Condvar,
+    stopping: AtomicBool,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AsyncReapQueue {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(ReapPending {
+                presents: Vec::new(),
+                latest_frame: 0,
+                run_governor: false,
+                run_evict_tex: false,
+                run_evict_typed: false,
+            }),
+            cvar: std::sync::Condvar::new(),
+            stopping: AtomicBool::new(false),
+            handle: Mutex::new(None),
+        }
+    }
+
+    fn enqueue(&self, frame: u64, last_serial: u64, run_evict_tex: bool, run_evict_typed: bool) {
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if frame > st.latest_frame {
+            st.latest_frame = frame;
+        }
+        st.run_governor = true;
+        st.run_evict_tex |= run_evict_tex;
+        st.run_evict_typed |= run_evict_typed;
+        st.presents.push((frame, last_serial));
+        self.cvar.notify_one();
+    }
+
+    fn take_batch(&self) -> Option<ReapBatch> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.stopping.load(Ordering::Acquire) {
+                return None;
+            }
+            if !st.presents.is_empty() {
+                let presents = std::mem::take(&mut st.presents);
+                let batch = ReapBatch {
+                    presents,
+                    latest_frame: st.latest_frame,
+                    run_governor: st.run_governor,
+                    run_evict_tex: st.run_evict_tex,
+                    run_evict_typed: st.run_evict_typed,
+                };
+                st.run_governor = false;
+                st.run_evict_tex = false;
+                st.run_evict_typed = false;
+                return Some(batch);
+            }
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn start<F>(&self, worker: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let mut slot = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() || self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(h) = std::thread::Builder::new()
+            .name("winmac-metal-reap".into())
+            .spawn(worker)
+        {
+            *slot = Some(h);
+        }
+    }
+
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.cvar.notify_all();
+        let h = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = h {
+            let _ = h.join();
+        }
+    }
+}
+
+static ASYNC_REAP: AsyncReapQueue = AsyncReapQueue::new();
+
+/// Signals the optional async reap worker to exit and joins it cleanly.
+#[allow(dead_code)]
+pub(crate) fn stop_reap_worker() {
+    ASYNC_REAP.stop();
+}
+
+fn reap_batch(
+    presents: &[(u64, u64)],
+    latest_frame: u64,
+    run_governor: bool,
+    run_evict_tex: bool,
+    run_evict_typed: bool,
+) {
     // mac (`WINMAC_METAL_GOVERNOR`): the device's memory, looked at once a frame; past its target the pass runs
     // without waiting for its turn.
-    let for_target = super::governor::look(frame);
-    if (frame.is_multiple_of(15) || for_target) && frame > 0 {
-        super::texture::evict_unused(frame);
+    let for_target = if run_governor {
+        super::governor::look(latest_frame)
+    } else {
+        false
+    };
+    if (run_evict_tex || for_target) && latest_frame > 0 {
+        super::texture::evict_unused(latest_frame);
+    }
+    if (run_evict_typed || for_target) && latest_frame > 0 {
+        crate::descriptor::metal::evict_unused_typed(latest_frame);
+        evict_cold_unexposed_wraps(latest_frame);
     }
     let Some(m) = super::metal() else { return };
     let done = m.completed();
@@ -1853,10 +2251,12 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     // The newest present whose work has all run.
     let mut finished = None;
     {
-        let mut presents = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        presents.push_back((frame, last_serial));
-        while presents.front().is_some_and(|&(_, serial)| serial <= done) {
-            finished = presents.pop_front().map(|(f, _)| f);
+        let mut queue = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+        for &(frame, last_serial) in presents {
+            queue.push_back((frame, last_serial));
+        }
+        while queue.front().is_some_and(|&(_, serial)| serial <= done) {
+            finished = queue.pop_front().map(|(f, _)| f);
         }
     }
     let Some(finished) = finished else { return };
@@ -1875,10 +2275,12 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     }
     let mut objects = Vec::new();
     let mut memories = Vec::new();
+    let mut pairs = Vec::new();
     for item in popped {
         match item {
             Gone::Object(h) => objects.push(h),
             Gone::Memory(at) => memories.push(at),
+            Gone::Pair { id, va, len } => pairs.push((id, va, len)),
         }
     }
     // Never release a handle that is still pinned; move it to `buried` so
@@ -1902,6 +2304,54 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         // SAFETY: memory of ours, no longer read.
         unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
     }
+    if !pairs.is_empty() {
+        let mut to_free = Vec::with_capacity(pairs.len());
+        let mut to_finish = Vec::with_capacity(pairs.len());
+        for (id, va, len) in pairs {
+            let (live, deferred) = super::pages::unmap_pair_deferred(id);
+            if deferred {
+                to_finish.push((id, va, len));
+            } else if live {
+                to_free.push(id);
+            }
+        }
+        super::pages::free_ids(&to_free);
+        super::pages::finish_deferred_unmaps(&to_finish);
+    }
+}
+
+/// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
+/// a frame whose submitted work the GPU has run (it runs frames behind:
+/// waiting for all of it to be done, the grave never emptied).
+pub(crate) fn reap(frame: u64, last_serial: u64) {
+    let evict_tex = frame > 0 && frame.is_multiple_of(15);
+    let evict_typed = frame > 0 && frame.is_multiple_of(30);
+    if async_reap_on() {
+        if ASYNC_REAP.stopping.load(Ordering::Acquire) || super::metal().is_none() {
+            return;
+        }
+        ASYNC_REAP.start(|| {
+            // SAFETY: a plain priority change on our own worker thread.
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            while let Some(batch) = ASYNC_REAP.take_batch() {
+                reap_batch(
+                    &batch.presents,
+                    batch.latest_frame,
+                    batch.run_governor,
+                    batch.run_evict_tex,
+                    batch.run_evict_typed,
+                );
+            }
+        });
+        ASYNC_REAP.enqueue(frame, last_serial, evict_tex, evict_typed);
+        return;
+    }
+    reap_batch(&[(frame, last_serial)], frame, true, evict_tex, evict_typed);
 }
 
 /// Waits for the GPU to finish the work submitted so far, however long it
@@ -1970,12 +2420,19 @@ struct Removed {
     needs_wait: bool,
     wraps: Vec<Wrap>,
     ids: Vec<u32>,
+    retired_unmaps: Vec<(u32, u64, u64)>,
     views: Vec<Handle>,
+    deferred_slots: crate::descriptor::metal::DeferredSlots,
 }
 
 impl Removed {
     fn is_empty(&self) -> bool {
-        !self.any_unmapped && self.wraps.is_empty() && self.ids.is_empty() && self.views.is_empty()
+        !self.any_unmapped
+            && self.wraps.is_empty()
+            && self.ids.is_empty()
+            && self.retired_unmaps.is_empty()
+            && self.views.is_empty()
+            && self.deferred_slots.is_empty()
     }
 }
 
@@ -1986,6 +2443,274 @@ static UNMAP_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// (waits, ms waited) since the last call.
 pub(crate) fn take_unmap_waits() -> (u64, f64) {
     (UNMAP_WAITS[0].swap(0, Ordering::Relaxed), UNMAP_WAITS[1].swap(0, Ordering::Relaxed) as f64 / 1e6)
+}
+
+/// `WINMAC_METAL_EVICT_IDLE_WRAPS=1`: opt-in eviction of cold, untouched,
+/// unexposed owned `WRAPS` entries under governor pressure, recorded in
+/// `UNWIRED_WRAPS` so later accesses re-wrap transparently.
+fn evict_idle_wraps_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_EVICT_IDLE_WRAPS");
+        if on {
+            tracing::info!("WINMAC_METAL_EVICT_IDLE_WRAPS=1: unwiring cold unexposed owned wraps under pressure");
+        }
+        on
+    })
+}
+
+/// Leaf lock strictly below `WRAPS`: `(start -> len)` ranges of cold owned
+/// wraps unwired under pressure so `try_rewrap_unwired` can restore them on
+/// demand if accessed later.
+static UNWIRED_WRAPS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+static UNWIRED_WRAPS_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn prune_unwired_overlap_in(unwired: &mut BTreeMap<usize, usize>, start: usize, len: usize) {
+    if len == 0 || unwired.is_empty() {
+        return;
+    }
+    let end = start.saturating_add(len);
+    let keys: Vec<usize> = unwired
+        .range(..end)
+        .rev()
+        .take_while(|&(&s, &l)| s.saturating_add(l) > start)
+        .map(|(&s, _)| s)
+        .collect();
+    for k in keys {
+        unwired.remove(&k);
+    }
+}
+
+fn find_unwired_covering_in(unwired: &BTreeMap<usize, usize>, va: usize) -> Option<(usize, usize)> {
+    unwired
+        .range(..=va)
+        .next_back()
+        .and_then(|(&s, &l)| (s.saturating_add(l) > va).then_some((s, l)))
+}
+
+fn prune_unwired_overlap(start: usize, len: usize) {
+    if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut unwired = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    prune_unwired_overlap_in(&mut unwired, start, len);
+    UNWIRED_WRAPS_LEN.store(unwired.len(), Ordering::Release);
+}
+
+fn find_unwired_covering(va: usize) -> Option<(usize, usize)> {
+    if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let unwired = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    find_unwired_covering_in(&unwired, va)
+}
+
+#[derive(Clone, Copy)]
+struct ColdWrapCandidate {
+    start: usize,
+    len: usize,
+    wrap_id: u64,
+    page_id: Option<u32>,
+    owned: bool,
+    lazy: bool,
+    touched: bool,
+    last_used: u64,
+}
+
+fn select_cold_unexposed_wraps(
+    entries: &[ColdWrapCandidate],
+    frame: u64,
+    min_age: u64,
+    exposed_or_covered: &std::collections::HashSet<u32>,
+    pinned_wids: &std::collections::HashSet<u64>,
+    max_evict: usize,
+) -> Vec<(usize, usize, u64)> {
+    let mut eligible: Vec<(u64, usize, usize, u64)> = entries
+        .iter()
+        .filter(|c| {
+            c.owned
+                && !c.lazy
+                && !c.touched
+                && frame.saturating_sub(c.last_used) >= min_age
+                && !c.page_id.is_some_and(|id| exposed_or_covered.contains(&id))
+                && !pinned_wids.contains(&c.wrap_id)
+        })
+        .map(|c| (c.last_used, c.start, c.len, c.wrap_id))
+        .collect();
+    eligible.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
+    eligible.into_iter().take(max_evict).map(|(_, s, l, wid)| (s, l, wid)).collect()
+}
+
+fn evict_cold_unexposed_wraps(frame: u64) {
+    if !evict_idle_wraps_on() || super::governor::over() == 0 {
+        return;
+    }
+    const MIN_AGE: u64 = 300;
+    const MAX_EVICT_WRAPS: usize = 32;
+    let cands: Vec<ColdWrapCandidate> = {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (&start, w) in map.iter() {
+            if !w.owned || w.lazy.load(Ordering::Acquire) || w.touched.load(Ordering::Acquire) {
+                continue;
+            }
+            let last_used = w.last_used.load(Ordering::Relaxed);
+            if frame.saturating_sub(last_used) < MIN_AGE {
+                continue;
+            }
+            out.push(ColdWrapCandidate {
+                start,
+                len: w.len,
+                wrap_id: w.wrap_id,
+                page_id: w.id,
+                owned: true,
+                lazy: false,
+                touched: false,
+                last_used,
+            });
+        }
+        out
+    };
+    if cands.is_empty() {
+        return;
+    }
+    let page_ids: Vec<u32> = cands.iter().filter_map(|c| c.page_id).collect();
+    let wids: Vec<u64> = cands.iter().map(|c| c.wrap_id).collect();
+    let exposed = super::pages::exposed_or_covered_ids(&page_ids);
+    let pinned = crate::descriptor::metal::live_uses_in_batch(&wids);
+    let chosen = select_cold_unexposed_wraps(&cands, frame, MIN_AGE, &exposed, &pinned, MAX_EVICT_WRAPS);
+    if chosen.is_empty() {
+        return;
+    }
+    let mut retired_handles: Vec<Handle> = Vec::new();
+    let mut live_ids: Vec<u32> = Vec::new();
+    let mut deferred_unmaps: Vec<(u32, u64, u64)> = Vec::new();
+    {
+        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut still_ok = Vec::with_capacity(chosen.len());
+        let mut recheck_pids = Vec::with_capacity(chosen.len());
+        let mut recheck_wids = Vec::with_capacity(chosen.len());
+        for (start, len, wid) in chosen {
+            let Some(w) = map.get(&start) else { continue };
+            if w.wrap_id != wid
+                || w.len != len
+                || !w.owned
+                || w.lazy.load(Ordering::Acquire)
+                || w.touched.load(Ordering::Acquire)
+                || frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < MIN_AGE
+            {
+                continue;
+            }
+            if let Some(pid) = w.id {
+                recheck_pids.push(pid);
+            }
+            recheck_wids.push(wid);
+            still_ok.push((start, len, wid));
+        }
+        if still_ok.is_empty() {
+            return;
+        }
+        let exposed2 = super::pages::exposed_or_covered_ids(&recheck_pids);
+        let pinned2 = crate::descriptor::metal::live_uses_in_batch(&recheck_wids);
+        let mut unwired_ranges = Vec::new();
+        let mut total_bytes = 0u64;
+        for (start, len, wid) in still_ok {
+            let Some(w) = map.get(&start) else { continue };
+            if w.id.is_some_and(|id| exposed2.contains(&id)) || pinned2.contains(&wid) {
+                continue;
+            }
+            if let Some(w) = map.remove(&start) {
+                if let Some(id) = w.id {
+                    let (live, _exposed, deferred) = super::pages::unmap_deferred(
+                        id,
+                        start as u64,
+                        len as u64,
+                        false,
+                        |lo, hi| best_for_page_fast(&map, lo as usize, hi as usize),
+                    );
+                    if deferred {
+                        deferred_unmaps.push((id, start as u64, len as u64));
+                    } else if live {
+                        live_ids.push(id);
+                    }
+                }
+                total_bytes = total_bytes.saturating_add(len as u64);
+                unwired_ranges.push((start, len));
+                retired_handles.push(w.handle);
+            }
+        }
+        if retired_handles.is_empty() {
+            return;
+        }
+        WRAPPED.fetch_sub(total_bytes, Ordering::Relaxed);
+        WRAP_EPOCH.fetch_add(1, Ordering::Release);
+        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        let mut unwired = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        for (s, l) in unwired_ranges {
+            prune_unwired_overlap_in(&mut unwired, s, l);
+            unwired.insert(s, l);
+        }
+        UNWIRED_WRAPS_LEN.store(unwired.len(), Ordering::Release);
+    }
+    if !live_ids.is_empty() || !deferred_unmaps.is_empty() {
+        let token = super::queue::pending_token();
+        if super::queue::token_finished(token) {
+            super::pages::free_ids(&live_ids);
+            super::pages::finish_deferred_unmaps(&deferred_unmaps);
+        } else {
+            DEFERRED_UNMAPS.lock().unwrap_or_else(|e| e.into_inner()).push_back(DeferredUnmap {
+                token,
+                ids: live_ids,
+                retired_unmaps: deferred_unmaps,
+                deferred_slots: Vec::new(),
+            });
+        }
+    }
+    for handle in retired_handles {
+        bury(handle);
+    }
+}
+
+fn try_rewrap_unwired(va: u64) -> bool {
+    if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Some((orig_s, orig_l)) = find_unwired_covering(va as usize) else {
+        return false;
+    };
+    let Some(m) = super::metal() else {
+        return false;
+    };
+    let orig_e = orig_s.saturating_add(orig_l);
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
+    let mut cur = orig_s;
+    let mut ok = orig_l > 0 && orig_e > orig_s;
+    while ok && cur < orig_e {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: query of our own address space.
+        if unsafe { VirtualQuery(cur as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            ok = false;
+            break;
+        }
+        let prot_ok = (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+            && (info.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || !prot_ok || region_end <= cur {
+            ok = false;
+            break;
+        }
+        cur = region_end;
+    }
+    if !ok {
+        prune_unwired_overlap(orig_s, orig_l);
+        return false;
+    }
+    wrap_range(m, orig_s, orig_l, 0, false);
+    true
 }
 
 fn finish_removed(removed: Removed) {
@@ -2000,6 +2725,8 @@ fn finish_removed(removed: Removed) {
         UNMAP_WAITS[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     super::pages::free_ids(&removed.ids);
+    super::pages::finish_deferred_unmaps(&removed.retired_unmaps);
+    crate::descriptor::metal::finish_forgotten_slots(removed.deferred_slots);
     for v in removed.views {
         bury_view(v);
     }
@@ -2042,7 +2769,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     finish_deferred(removed)
 }
 
-/// `WINMAC_METAL_UNMAP_BATCH=1` (off unless set). An
+/// `WINMAC_METAL_UNMAP_BATCH=1` (off unless set, or `WINMAC_FRAME_BUDGET=adaptive` is). An
 /// `XMemUnmap` over many physical-page views (the title's GPU heaps are mapped
 /// one 64 KiB view at a time) released each view by itself, taking
 /// [`BUILDING`], the wraps and the spans for writing once a view; every heap
@@ -2052,7 +2779,13 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
 pub(crate) fn unmap_batch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("WINMAC_METAL_UNMAP_BATCH");
+        // Adaptive sizing (`crate::frame_budget`) gives the render targets back at every size change, a
+        // thousand views at once: joined there unless the switch says 0 (810 -> 270 ms a change on M5 Pro,
+        // with the overlap index).
+        let on = match std::env::var_os("WINMAC_METAL_UNMAP_BATCH") {
+            None => crate::frame_budget::adaptive(),
+            set => crate::switch::value_is_on(set.as_deref()),
+        };
         if on {
             tracing::info!("WINMAC_METAL_UNMAP_BATCH=1: the views of one unmap are released in one hold of the slot builders' lock");
         }
@@ -2112,15 +2845,24 @@ fn finish_deferred(removed: Removed) -> Option<u64> {
         let token = super::queue::pending_token();
         if super::queue::token_finished(token) {
             super::pages::free_ids(&removed.ids);
+            super::pages::finish_deferred_unmaps(&removed.retired_unmaps);
+            crate::descriptor::metal::finish_forgotten_slots(removed.deferred_slots);
             None
         } else {
-            if !removed.ids.is_empty() {
-                DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, removed.ids));
+            if !removed.ids.is_empty() || !removed.retired_unmaps.is_empty() || !removed.deferred_slots.is_empty() {
+                DEFERRED_UNMAPS.lock().unwrap_or_else(|e| e.into_inner()).push_back(DeferredUnmap {
+                    token,
+                    ids: removed.ids,
+                    retired_unmaps: removed.retired_unmaps,
+                    deferred_slots: removed.deferred_slots,
+                });
             }
             Some(token)
         }
     } else {
         super::pages::free_ids(&removed.ids);
+        super::pages::finish_deferred_unmaps(&removed.retired_unmaps);
+        crate::descriptor::metal::finish_forgotten_slots(removed.deferred_slots);
         None
     };
     for v in removed.views {
@@ -2193,14 +2935,25 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
             removed.needs_wait = true;
             if let Some(id) = w.id {
                 if w.owned && canonical {
-                    let (live, _) = super::pages::unmap(id, key.0 as u64, key.1 as u64, |lo, hi| {
-                        best_for_page_fast(map, lo as usize, hi as usize)
-                    });
-                    if live {
+                    let (live, _, deferred) = super::pages::unmap_deferred(
+                        id,
+                        key.0 as u64,
+                        key.1 as u64,
+                        true,
+                        |lo, hi| best_for_page_fast(map, lo as usize, hi as usize),
+                    );
+                    if deferred {
+                        removed.retired_unmaps.push((id, key.0 as u64, key.1 as u64));
+                    } else if live {
                         removed.ids.push(id);
                     }
-                } else if super::pages::unmap_pair(id) {
-                    removed.ids.push(id);
+                } else {
+                    let (live, deferred) = super::pages::unmap_pair_deferred(id);
+                    if deferred {
+                        removed.retired_unmaps.push((id, 0, 0));
+                    } else if live {
+                        removed.ids.push(id);
+                    }
                 }
             }
             gone_wids.push(w.wrap_id);
@@ -2210,6 +2963,7 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
         }
     }
     for &(at, len) in ranges {
+        prune_unwired_overlap(at, len);
         // Wraps never overlap: walking back from the end, the ones that reach
         // past `at` come first, and the first that ends before it ends the run.
         let end = at.saturating_add(len);
@@ -2218,18 +2972,25 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
         for start in overlapping {
             if let Some(w) = map.remove(&start) {
                 removed.any_unmapped = true;
+                let touched = w.touched.load(Ordering::Acquire);
                 let mut exposed = false;
                 if let Some(id) = w.id {
                     let left = &*map;
-                    let (live, was_exposed) =
-                        super::pages::unmap(id, start as u64, w.len as u64, |lo, hi| most_of(left, lo as usize, hi as usize));
-                    if live {
+                    let (live, was_exposed, deferred) = super::pages::unmap_deferred(
+                        id,
+                        start as u64,
+                        w.len as u64,
+                        touched,
+                        |lo, hi| most_of(left, lo as usize, hi as usize),
+                    );
+                    if deferred {
+                        removed.retired_unmaps.push((id, start as u64, w.len as u64));
+                    } else if live {
                         removed.ids.push(id);
                     }
                     exposed = was_exposed;
                 }
                 gone_wids.push(w.wrap_id);
-                let touched = w.touched.load(Ordering::Acquire);
                 if touched || exposed {
                     removed.needs_wait = true;
                 }
@@ -2242,11 +3003,15 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
         }
     }
     if !gone_wids.is_empty() {
-        let (views, any_forgotten) = crate::descriptor::metal::wrap_gone_batch(&gone_wids);
+        let (views, deferred_slots, any_forgotten) = crate::descriptor::metal::wrap_gone_batch(
+            &gone_wids,
+            crate::descriptor::metal::ForgetMode::DeferUntilComplete,
+        );
         if !views.is_empty() || any_forgotten {
             removed.needs_wait = true;
         }
         removed.views.extend(views);
+        removed.deferred_slots.extend(deferred_slots);
     }
     if removed.needs_wait {
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -2409,6 +3174,7 @@ mod tests {
                         owned: true,
                         touched: AtomicBool::new(false),
                         lazy: AtomicBool::new(false),
+                        last_used: AtomicU64::new(0),
                     },
                 )
             })
@@ -2478,7 +3244,11 @@ mod tests {
         assert_ne!(short.handle, long.handle, "longer range made a second span");
         {
             let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-            assert!(spans.contains_key(&(base, 2 << 16)), "shorter span stays tracked");
+            if canonical_spans_on() {
+                assert!(!spans.contains_key(&(base, 2 << 16)), "canonical longer span supersedes shorter span");
+            } else {
+                assert!(spans.contains_key(&(base, 2 << 16)), "shorter span stays tracked");
+            }
             assert!(spans.contains_key(&(base, 3 << 16)), "longer span is tracked");
         }
         unwrap(base, 3 << 16);
@@ -2597,6 +3367,7 @@ mod tests {
             owned,
             touched: AtomicBool::new(true),
             lazy: AtomicBool::new(false),
+            last_used: AtomicU64::new(0),
         };
         let mut spans = BTreeMap::new();
         spans.insert((base, 8 * PAGE), mk(8 * PAGE, 10, 0x100_0000, false, 100));
@@ -2631,6 +3402,7 @@ mod tests {
             owned: true,
             touched: AtomicBool::new(true),
             lazy: AtomicBool::new(false),
+            last_used: AtomicU64::new(0),
         };
         let mut spans = BTreeMap::new();
         spans.insert((a, 4 * MIB), mk(4 * MIB, 11, 0x1100_0000, 1001));
@@ -2652,5 +3424,318 @@ mod tests {
         sync_owned_index_from_spans(&BTreeMap::new());
         assert_eq!(OWNED_SPAN_COUNT.load(Ordering::Acquire), 0);
         assert!(!may_hit_owned_span_raw(a + 4096, a + 8192));
+    }
+
+    #[test]
+    fn coalesced_owned_bounds_merges_two_way_and_chained_overlaps() {
+        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const STEP: usize = 32 << 20;
+        let base = 0xf_0000_0000usize;
+        let step = |k: usize| base + k * STEP;
+        let m = map(&[
+            (step(0), STEP, 0x1000_0000),
+            (step(1), STEP, 0x2000_0000),
+            (step(2), STEP, 0x3000_0000),
+            (step(3), STEP, 0x4000_0000),
+            (step(4), STEP, 0x5000_0000),
+            (step(5), STEP, 0x6000_0000),
+        ]);
+        let mk = |len, handle, gpu, owned, wrap_id| Wrap {
+            len,
+            handle,
+            base_offset: 0,
+            gpu,
+            id: Some(wrap_id as u32),
+            wrap_id,
+            owned,
+            touched: AtomicBool::new(true),
+            lazy: AtomicBool::new(false),
+            last_used: AtomicU64::new(0),
+        };
+        let mut spans = BTreeMap::new();
+        spans.insert((step(0), 2 * STEP), mk(2 * STEP, 10, 0xa000_0000, true, 101));
+        spans.insert((step(3), 2 * STEP), mk(2 * STEP, 20, 0xb000_0000, true, 102));
+        sync_owned_index_from_spans(&spans);
+
+        // 2-way overlap: `[step 1..3)` overlaps `[step 0..2)` -> `[step 0..3)`.
+        assert_eq!(
+            coalesced_owned_bounds(&m, &spans, step(1), step(3)),
+            (step(0), step(3), true),
+            "2-way partial overlap must expand to union"
+        );
+        // 3-way chained bridge: `[step 1..4)` bridges `[step 0..2)` and `[step 3..5)` -> `[step 0..5)`.
+        assert_eq!(
+            coalesced_owned_bounds(&m, &spans, step(1), step(4)),
+            (step(0), step(5), true),
+            "chained bridge must expand transitively across both existing owned spans"
+        );
+        // Adjacent non-overlapping `[step 2..3)` touches edges of both without overlapping either.
+        assert_eq!(
+            coalesced_owned_bounds(&m, &spans, step(2), step(3)),
+            (step(2), step(3), false),
+            "adjacent non-overlapping span must not merge"
+        );
+
+        // Non-contiguous gap in `map` falls back safely without expanding across an unmapped hole.
+        let mut gapped = m;
+        gapped.remove(&step(0));
+        assert_eq!(
+            coalesced_owned_bounds(&gapped, &spans, step(1), step(3)),
+            (step(1), step(3), false),
+            "must not expand across a gap in WRAPS"
+        );
+
+        sync_owned_index_from_spans(&BTreeMap::new());
+    }
+
+    #[test]
+    fn has_extending_owned_overlap_detects_only_out_of_bounds_overlaps() {
+        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const STEP: usize = 32 << 20;
+        let base = 0xe_0000_0000usize;
+        let step = |k: usize| base + k * STEP;
+        let mk = |len, owned, wrap_id| Wrap {
+            len,
+            handle: wrap_id,
+            base_offset: 0,
+            gpu: wrap_id << 20,
+            id: Some(wrap_id as u32),
+            wrap_id,
+            owned,
+            touched: AtomicBool::new(true),
+            lazy: AtomicBool::new(false),
+            last_used: AtomicU64::new(0),
+        };
+        let mut spans = BTreeMap::new();
+        spans.insert((step(1), 2 * STEP), mk(2 * STEP, true, 201)); // `[step 1..3)` owned
+        spans.insert((step(0), 6 * STEP), mk(6 * STEP, false, 202)); // virtual span extending outside
+        sync_owned_index_from_spans(&spans);
+
+        // Strictly contained inside `[step 0..4)` -> false (can be superseded directly).
+        assert!(!has_extending_owned_overlap(&spans, step(0), step(4)));
+        // Exact match -> false.
+        assert!(!has_extending_owned_overlap(&spans, step(1), step(3)));
+        // Disjoint / merely adjacent -> false.
+        assert!(!has_extending_owned_overlap(&spans, step(3), step(5)));
+        assert!(!has_extending_owned_overlap(&spans, step(0), step(1)));
+        // Existing owned span extends left of `[step 2..4)` -> true.
+        assert!(has_extending_owned_overlap(&spans, step(2), step(4)));
+        // Existing owned span extends right of `[step 0..2)` -> true.
+        assert!(has_extending_owned_overlap(&spans, step(0), step(2)));
+
+        sync_owned_index_from_spans(&BTreeMap::new());
+    }
+
+    #[test]
+    fn take_superseded_owned_spans_maintains_disjoint_owned_index() {
+        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const STEP: usize = 32 << 20;
+        let base = 0xd_0000_0000usize;
+        let step = |k: usize| base + k * STEP;
+        let mk = |len, handle, gpu, owned, wrap_id| Wrap {
+            len,
+            handle,
+            base_offset: 0,
+            gpu,
+            id: Some(wrap_id as u32),
+            wrap_id,
+            owned,
+            touched: AtomicBool::new(true),
+            lazy: AtomicBool::new(false),
+            last_used: AtomicU64::new(0),
+        };
+        let mut spans = BTreeMap::new();
+        spans.insert((step(0), 2 * STEP), mk(2 * STEP, 11, 0x1100_0000, true, 301));
+        spans.insert((step(1), STEP), mk(STEP, 12, 0x1200_0000, false, 302)); // virtual inside merged range
+        spans.insert((step(2), 2 * STEP), mk(2 * STEP, 13, 0x1300_0000, true, 303));
+        spans.insert((step(4), 2 * STEP), mk(2 * STEP, 14, 0x1400_0000, true, 304)); // adjacent outside
+
+        let removed = take_superseded_owned_spans(&mut spans, step(0), step(4));
+        let mut removed_ids: Vec<u64> = removed.iter().map(|(_, w)| w.wrap_id).collect();
+        removed_ids.sort_unstable();
+        assert_eq!(removed_ids, vec![301, 303], "must remove both superseded owned spans");
+        assert!(spans.contains_key(&(step(1), STEP)), "virtual span must remain untouched");
+        assert!(spans.contains_key(&(step(4), 2 * STEP)), "adjacent outside owned span must remain");
+
+        // Insert merged canonical span `[step 0..4)` and verify strict disjointness.
+        spans.insert((step(0), 4 * STEP), mk(4 * STEP, 99, 0x9900_0000, true, 399));
+        sync_owned_index_from_spans(&spans);
+        {
+            let owned = OWNED_SPANS.read().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(owned.len(), 2);
+            assert!(owned[0].start + owned[0].len <= owned[1].start, "OWNED_SPANS must stay strictly disjoint");
+        }
+        for k in 0..4 {
+            let p = find_covering_owned_span_index(step(k) + 4096, step(k) + 8192).expect("covered by merged span");
+            assert_eq!(p.handle, 99, "step {k} must resolve to merged canonical span");
+            assert_eq!(p.gpu, 0x9900_0000 + (k * STEP + 4096) as u64);
+        }
+        let adj = find_covering_owned_span_index(step(4) + 4096, step(4) + 8192).expect("covered by adjacent span");
+        assert_eq!(adj.handle, 14);
+
+        sync_owned_index_from_spans(&BTreeMap::new());
+    }
+
+    #[test]
+    fn record_subsumed_wraps_captures_superseded_owned_spans_before_removal() {
+        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const STEP: usize = 32 << 20;
+        let base = 0xc_0000_0000usize;
+        let step = |k: usize| base + k * STEP;
+        let m = map(&[
+            (step(0), STEP, 0x1000_0000),
+            (step(1), STEP, 0x2000_0000),
+            (step(2), STEP, 0x3000_0000),
+        ]);
+        let mut spans = BTreeMap::new();
+        spans.insert(
+            (step(0), 2 * STEP),
+            Wrap {
+                len: 2 * STEP,
+                handle: 55,
+                base_offset: 0,
+                gpu: 0x5500_0000,
+                id: Some(55),
+                wrap_id: 9001,
+                owned: true,
+                touched: AtomicBool::new(true),
+                lazy: AtomicBool::new(false),
+                last_used: AtomicU64::new(0),
+            },
+        );
+        // Clear any residual state before measuring.
+        {
+            let mut q = SUBSUMED_WRAPS.lock().unwrap_or_else(|e| e.into_inner());
+            q.clear();
+            SUBSUMED_COUNT.store(0, Ordering::Release);
+        }
+
+        record_subsumed_wraps(&m, &spans, step(0), 3 * STEP, 9999);
+        let removed = take_superseded_owned_spans(&mut spans, step(0), step(3));
+        assert_eq!(removed.len(), 1);
+
+        let recorded = {
+            let mut q = SUBSUMED_WRAPS.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = std::mem::take(&mut *q);
+            SUBSUMED_COUNT.store(0, Ordering::Release);
+            taken
+        };
+        assert!(recorded.contains(&(step(0) as u64)), "constituent step 0 recorded");
+        assert!(recorded.contains(&(step(1) as u64)), "constituent step 1 recorded");
+        assert!(recorded.contains(&(step(2) as u64)), "constituent step 2 recorded");
+        assert!(recorded.contains(&9001), "superseded owned span wrap_id recorded");
+        assert!(!recorded.contains(&9999), "replacement span wrap_id not recorded");
+    }
+
+    #[test]
+    fn section_pages_cleared_on_section_gone() {
+        let h1: Handle = 0xfeed_0001;
+        let h2: Handle = 0xfeed_0002;
+        section_lazy(h1, 256 << 10);
+        section_lazy(h2, 256 << 10);
+        section_pages_used(h1, 0x1000_0000, 128 << 10);
+        section_pages_used(h2, 0x2000_0000, 64 << 10);
+        {
+            let map = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(map.get(&h1).map(|s| s.len()), Some(2));
+            assert_eq!(map.get(&h2).map(|s| s.len()), Some(1));
+        }
+        section_gone(h1);
+        {
+            let map = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!map.contains_key(&h1), "released section must drop its tracked pages");
+            assert_eq!(map.get(&h2).map(|s| s.len()), Some(1));
+        }
+        section_gone(h2);
+    }
+
+    #[test]
+    fn empty_views_and_late_reports_do_not_add_section_pages() {
+        let h: Handle = 0xfeed_0003;
+        section_lazy(h, 256 << 10);
+        section_pages_used(h, 0x1000_0001, 0);
+        // Cross a page boundary, then touch the second page again.
+        section_pages_used(h, 0x1001_ffff, 2);
+        section_pages_used(h, 0x1002_0000, 1);
+        let seen = SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner())[&h].clone();
+        section_gone(h);
+        section_pages_used(h, 0x1003_0000, 1);
+        assert!(!SECTION_PAGES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&h));
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0x1001, 0x1002]);
+    }
+
+    #[test]
+    fn unwired_wraps_interval_find_and_prune() {
+        let mut unwired = BTreeMap::new();
+        unwired.insert(0x10_0000, 0x4_0000);
+        unwired.insert(0x20_0000, 0x2_0000);
+        assert_eq!(find_unwired_covering_in(&unwired, 0x10_0000), Some((0x10_0000, 0x4_0000)));
+        assert_eq!(find_unwired_covering_in(&unwired, 0x13_ffff), Some((0x10_0000, 0x4_0000)));
+        assert_eq!(find_unwired_covering_in(&unwired, 0x14_0000), None);
+        assert_eq!(find_unwired_covering_in(&unwired, 0x21_0000), Some((0x20_0000, 0x2_0000)));
+
+        // Overlapping prune removes only intersecting intervals.
+        prune_unwired_overlap_in(&mut unwired, 0x13_0000, 0x2_0000);
+        assert_eq!(find_unwired_covering_in(&unwired, 0x10_0000), None);
+        assert_eq!(find_unwired_covering_in(&unwired, 0x20_0000), Some((0x20_0000, 0x2_0000)));
+    }
+
+    #[test]
+    fn select_cold_unexposed_wraps_filters_and_orders_oldest_then_largest() {
+        let c = |start, len, wrap_id, page_id, owned, lazy, touched, last_used| ColdWrapCandidate {
+            start,
+            len,
+            wrap_id,
+            page_id,
+            owned,
+            lazy,
+            touched,
+            last_used,
+        };
+        let entries = vec![
+            c(0x1000, 0x1000, 1, Some(1), false, false, false, 10), // non-owned
+            c(0x2000, 0x1000, 2, Some(2), true, true, false, 10),   // lazy
+            c(0x3000, 0x1000, 3, Some(3), true, false, true, 10),   // touched
+            c(0x4000, 0x1000, 4, Some(4), true, false, false, 500), // too young
+            c(0x5000, 0x1000, 5, Some(5), true, false, false, 10),  // exposed
+            c(0x6000, 0x1000, 6, Some(6), true, false, false, 10),  // pinned
+            c(0x7000, 0x2000, 7, Some(7), true, false, false, 50),  // eligible: newer
+            c(0x8000, 0x1000, 8, Some(8), true, false, false, 20),  // eligible: oldest, smaller
+            c(0x9000, 0x4000, 9, Some(9), true, false, false, 20),  // eligible: oldest, largest
+        ];
+        let exposed = std::collections::HashSet::from([5u32]);
+        let pinned = std::collections::HashSet::from([6u64]);
+        let picked = select_cold_unexposed_wraps(&entries, 600, 300, &exposed, &pinned, 2);
+        assert_eq!(picked, vec![(0x9000, 0x4000, 9), (0x8000, 0x1000, 8)]);
+    }
+
+    #[test]
+    fn async_reap_queue_coalesces_batches_preserves_present_order_and_stops_cleanly() {
+        let q = std::sync::Arc::new(AsyncReapQueue::new());
+        q.enqueue(10, 100, false, false);
+        q.enqueue(11, 110, true, false);
+        q.enqueue(12, 120, false, true);
+
+        let batch = q.take_batch().expect("coalesced batch");
+        assert_eq!(batch.presents, vec![(10, 100), (11, 110), (12, 120)]);
+        assert_eq!(batch.latest_frame, 12);
+        assert!(batch.run_governor);
+        assert!(batch.run_evict_tex);
+        assert!(batch.run_evict_typed);
+
+        let q_worker = std::sync::Arc::clone(&q);
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen_worker = std::sync::Arc::clone(&seen);
+        q.start(move || {
+            while let Some(b) = q_worker.take_batch() {
+                seen_worker.lock().unwrap_or_else(|e| e.into_inner()).extend(b.presents);
+            }
+        });
+        q.enqueue(13, 130, false, false);
+        // Let worker observe the queued item or stop immediately; either way stop() joins cleanly.
+        q.stop();
+        assert!(q.take_batch().is_none());
+        let recorded = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(recorded.is_empty() || *recorded == vec![(13, 130)]);
     }
 }

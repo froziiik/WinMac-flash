@@ -132,7 +132,7 @@ pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u
             multinames.push(kind);
             put_u30(&mut multinames, ns);
             if selected {
-                let renamed = [b"LarpStored_".as_slice(), local].concat();
+                let renamed = [b"WmStored_".as_slice(), local].concat();
                 let index = index_of(&mut strings, renamed) - 1;
                 put_u30(&mut multinames, index);
                 changed = true;
@@ -680,7 +680,7 @@ mod tests {
         for ((package, old), (new_package, new)) in before.iter().zip(&after) {
             assert_eq!(package, new_package);
             let wanted = if package == b"platform_xbsx.input_icons" && old == b"Main_Button_30" {
-                b"LarpStored_Main_Button_30".as_slice()
+                b"WmStored_Main_Button_30".as_slice()
             } else {
                 old.as_slice()
             };
@@ -812,7 +812,7 @@ mod tests {
         );
         let renamed = rename_asset_classes(&body, &[b"platform_xbsx.input_icons.Main_Button_30"])
             .expect("int -1 and uint 2^30 entries do not make the pool unreadable");
-        let stored: &[u8] = b"LarpStored_Main_Button_30";
+        let stored: &[u8] = b"WmStored_Main_Button_30";
         assert!(
             renamed.windows(stored.len()).any(|w| w == stored),
             "the selected class was renamed"

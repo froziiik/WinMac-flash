@@ -1,6 +1,6 @@
 //! Mesh shader output signatures, counts and lane indices.
 
-use super::{Attr, Bin, HashMap, Lower, SigElement, V, Why, pred};
+use super::{Attr, Bin, Export, HashMap, Lower, SigElement, V, Why, pred};
 use crate::emit::mesh_size;
 use crate::emit::shader::{Mesh, Shader};
 
@@ -822,6 +822,51 @@ impl Lower<'_> {
         }
         let p = set_mesh_counts(&mut self.s, mesh, threads);
         self.mesh_pre_cull(mesh, p, threads > mesh.max_primitives);
+        Ok(())
+    }
+
+    /// Mesh: `exp prim` as the lane's primitive. Each corner takes ten
+    /// bits: a 9-bit vertex index and, above it, its edge flag (bits 9, 19
+    /// and 29), which only the console's edge-flag rasterisation reads and
+    /// which is no part of the index. Bit 31 culls it (all indices 0: no
+    /// area).
+    pub(super) fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
+        let v = e.values[0].ok_or("a primitive export without its indices")?;
+        let x = self.i32_of(v)?;
+        let guard = if let Some((_, p_cnt)) = self.mesh_counts {
+            let flat = self.mesh_thread();
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p_cnt);
+            Some(match guard {
+                Some(g) => self.s.m.bin(self.cur, Bin::And, g, in_bounds),
+                None => in_bounds,
+            })
+        } else {
+            guard
+        };
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let z = self.s.m.i32(0);
+        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+        let mut raw_idx = [z; 3];
+        for (k, slot) in raw_idx.iter_mut().enumerate() {
+            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
+            let i = self.s.m.bin(c, Bin::LShr, x, shift);
+            *slot = self.s.m.bin(c, Bin::And, i, mask);
+        }
+        if let Some((v_cnt, _)) = self.mesh_counts {
+            for &idx in &raw_idx {
+                let past = self.s.m.cmp(c, pred::IUGE, idx, v_cnt);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+        }
+        let mut args = vec![self.mesh_thread()];
+        for idx in raw_idx {
+            args.push(self.s.m.select(c, culled, z, idx));
+        }
+        let void = self.s.t.void;
+        self.s
+            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        self.end_guarded(at, &[]);
         Ok(())
     }
 

@@ -19,23 +19,28 @@ show_progress() {
     "$window" "$log" "$$" </dev/null >/dev/null 2>&1 &
 }
 
-# A Wine startup delay doesn't mean there's any translation work. Wait for
-# actual progress with new translations before opening a window.
+# A startup delay doesn't mean there's any translation work. Wait for
+# actual progress with new translations or compute PSO builds before opening a window.
 progress() {
     local line shown=0
     while IFS= read -r line || [[ -n "$line" ]]; do
         printf '%s\n' "$line" >&2
         if [[ $shown == 0 && ${WINMAC_PREWARM_WINDOW:-1} != 0 &&
               $line == *" containers ("* && $line != *" containers (100%)"* &&
-              $line =~ "cached, "[1-9][0-9]*" translated" ]]; then
+              ( $line =~ "cached, "[1-9][0-9]*" translated" || $line =~ "IR, "[1-9][0-9]*" compute" ) ]]; then
             shown=1
             show_progress
         fi
     done
 }
 
-WINMAC_PREWARM="${WINMAC_PREWARM:-auto}" "$wine" "$exe" translate --cache --jobs "$jobs" "$pack" 2>&1 |
-    tee -a "$log" | progress
+if [[ -n "$wine" ]]; then
+    WINMAC_PREWARM="${WINMAC_PREWARM:-auto}" "$wine" "$exe" translate --cache --jobs "$jobs" "$pack" 2>&1 |
+        tee -a "$log" | progress
+else
+    WINMAC_PREWARM="${WINMAC_PREWARM:-auto}" "$exe" translate --cache --jobs "$jobs" "$pack" 2>&1 |
+        tee -a "$log" | progress
+fi
 grep -Fq 'Shader pack scan skipped (previously processed).' "$log" && exit 0
 grep -Eq '^containers +[1-9][0-9]* in .*: ([1-9][0-9]* already cached|[0-9]+ already cached, [1-9][0-9]* translated)' "$log" ||
     { echo "No usable shader entries reported for $pack" >&2; exit 1; }

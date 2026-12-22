@@ -1,6 +1,5 @@
-//! Optional vehicle feedback for Series 1.0.2.1. Vehicle classification,
-//! offsets and throttle rule adapted from larpcity/larp (GPL-3.0-or-later),
-//! crates/larp-loader/src/vehicle_notch.rs at 9e562c07233a6c14c3f06236d5ee84b26b6dc8f2.
+//! Optional vehicle feedback for the supported build. Vehicle classification,
+//! offsets and throttle rule adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 //! The Mac reads the vehicle state on the producer thread. Only the controller
 //! receives an effect from the notch. The separately opted-in road speed
 //! controller is in vehicle_limiter.rs.
@@ -59,8 +58,8 @@ impl Notch {
     }
 }
 
-fn requested(build: &str, notch: bool, native: bool, feedback: bool, host: bool) -> bool {
-    build == super::SERIES_1021 && notch && native && feedback && host
+fn requested(notch: bool, native: bool, feedback: bool, host: bool) -> bool {
+    notch && native && feedback && host
 }
 
 #[cfg(windows)]
@@ -94,7 +93,7 @@ mod title {
             if player == 0 {
                 return None;
             }
-            // SAFETY: offsets are those of the checked Series 1.0.2.1
+            // SAFETY: offsets are those of the checked supported
             // player, vehicle holder, vehicle and optional components.
             unsafe {
                 let player_id = ((player + 156) as *const u32).read_unaligned();
@@ -162,13 +161,12 @@ mod title {
     const ORIGINAL: u32 = 0xd1_b510;
 
     /// # Safety
-    /// The hash must describe this mapped image. No title thread may run
+    /// `image` is the mapped title. No title thread may run
     /// during installation. The image remains loaded throughout play.
-    pub(crate) unsafe fn install(image: &LoadedImage, build: &str) {
+    pub(crate) unsafe fn install(image: &LoadedImage) {
         let flag = |name: &str| std::env::var(name).ok();
         let opt_in = flag("WINMAC_DUALSENSE_NOTCH").as_deref() == Some("1");
         if !super::requested(
-            build,
             opt_in,
             flag("WINMAC_DUALSENSE").as_deref() == Some("1"),
             flag("WINMAC_DUALSENSE_FEEDBACK").as_deref() != Some("0"),
@@ -176,12 +174,12 @@ mod title {
         ) {
             if opt_in {
                 println!(
-                    "DualSense      vehicle R2 off (requires Series 1.0.2.1 and native pad feedback)"
+                    "DualSense      vehicle R2 off (requires native pad feedback)"
                 );
             }
             return;
         }
-        // SAFETY: exact hash and startup conditions above.
+        // SAFETY: startup conditions above; place() compares the call first.
         match unsafe { place(image) } {
             Ok(()) => {
                 dualsense::Observer::Vehicle.installed();
@@ -314,14 +312,12 @@ mod tests {
     }
 
     #[test]
-    fn vehicle_notch_requires_the_known_build_and_native_feedback() {
-        let b = super::super::SERIES_1021;
-        assert!(requested(b, true, true, true, true));
-        assert!(!requested("other", true, true, true, true));
-        assert!(!requested(b, false, true, true, true));
-        assert!(!requested(b, true, false, true, true));
-        assert!(!requested(b, true, true, false, true));
-        assert!(!requested(b, true, true, true, false));
+    fn vehicle_notch_requires_native_feedback() {
+        assert!(requested(true, true, true, true));
+        assert!(!requested(false, true, true, true));
+        assert!(!requested(true, false, true, true));
+        assert!(!requested(true, true, false, true));
+        assert!(!requested(true, true, true, false));
     }
 
     #[test]

@@ -24,9 +24,9 @@ The repository ships one data file and GPL replacement shader sources.
 * `crates/winmac-formats/src/bcpack-tables.bin`: the BCPack texture format's
   constant tables. Nothing decodes without them and they cannot be derived.
   `WINMAC_BCPACK_TABLES=<file>` reads another copy instead.
-* `shaders/replace/` includes eight compute helpers and 64 hardware tracing replacements
-  from upstream contributors under GPL-3.0-or-later, including upstream HLSL translations.
-  [Source and changes](../shaders/replace/README.md) are documented alongside them.
+* `shaders/replace/` holds the replacement shader [format](../shaders/replace/README.md) and one
+  include, and no title shader: replacement shaders are a user's own, in a folder of theirs
+  (`WINMAC_SHADERS_DIR`).
   Keep compiled output and translations made from your own game files out of the repository.
 
 ## Title profiles
@@ -52,5 +52,4 @@ its extension or name is on the allowlist, it is at most 512 KiB, it is text,
 it holds no long hex or base64 runs and it starts with none of the signatures
 of executables, shader containers, textures, media or archives. The two
 exceptions above are listed with their reasons in `xtask/src/policy.rs`;
-`shaders/replace/` is exempt as a directory because some replacement programs
-are larger than 512 KiB.
+`shaders/replace/` is exempt as a directory.

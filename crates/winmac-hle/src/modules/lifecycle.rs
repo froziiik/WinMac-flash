@@ -409,7 +409,7 @@ fn make_stand_in(
 ) -> HWND {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     const CLASS: PCWSTR = w!("WinMac.title");
-    let title: Vec<_> = winmac_gpu::WINDOW_TITLE.encode_utf16().chain([0]).collect();
+    let title: Vec<_> = winmac_gpu::window_title().encode_utf16().chain([0]).collect();
     // SAFETY: registers our class (again is harmless) and creates a window
     // of it.
     unsafe {
@@ -934,9 +934,9 @@ mod tests {
                 wm::GetDesktopWindow()
             );
             assert_eq!(wm::IsWindowVisible(hwnd), 0);
-            let mut text = vec![0u16; winmac_gpu::WINDOW_TITLE.len() + 2];
+            let mut text = vec![0u16; winmac_gpu::window_title().len() + 2];
             let n = wm::GetWindowTextW(stand_in, text.as_mut_ptr(), text.len() as i32);
-            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), winmac_gpu::WINDOW_TITLE);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), winmac_gpu::window_title());
         }
         assert_ne!(thread_of(stand_in), thread_of(hwnd));
         assert!(!answers(hwnd, 200), "The title's thread is not reading");
@@ -980,9 +980,9 @@ mod tests {
             assert_eq!(wm::IsWindowVisible(hwnd), 0);
             // Renaming the hidden window leaves the visible caption alone.
             wm::SetWindowTextW(hwnd, w!("renamed"));
-            let mut text = vec![0u16; winmac_gpu::WINDOW_TITLE.len() + 2];
+            let mut text = vec![0u16; winmac_gpu::window_title().len() + 2];
             let n = wm::GetWindowTextW(stand_in, text.as_mut_ptr(), text.len() as i32);
-            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), winmac_gpu::WINDOW_TITLE);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), winmac_gpu::window_title());
             wm::DestroyWindow(hwnd);
         }
     }

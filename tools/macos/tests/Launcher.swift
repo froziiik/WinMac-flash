@@ -387,7 +387,11 @@ struct LauncherTests {
         precondition(settings.process(root: repo).environment?["WINMAC_PREWARM"] == "only")
         let recent = settings.process(root: repo, prepareRecent: true)
         precondition(recent.environment?["WINMAC_PREWARM"] == "recent")
+        let pipelines = settings.process(root: repo, prewarmMode: "pipelines")
+        precondition(pipelines.environment?["WINMAC_PREWARM"] == "pipelines")
         precondition(settings.process(root: repo).environment?["WINMAC_PREWARM"] == "only")
+        settings.values["WINMAC_PREWARM"] = "full"
+        precondition(settings.process(root: repo).environment?["WINMAC_PREWARM"] == "full")
         settings.values["WINMAC_PREWARM"] = nil
         let aspect = "WINMAC_METAL_ASPECT_16_9"
         precondition(settings.environment[aspect] == nil)
@@ -503,10 +507,15 @@ struct LauncherTests {
         precondition(restored.process(root: repo).environment?["WINMAC_GPU"] == "metal")
         precondition(restored.command.contains("WINMAC_GPU='metal'"))
         precondition(restored.environment["RAYS"] == "compute" && restored.keepLog)
-        // Exercise real shader discovery with the project sources and a stub game.
-        let pack = URL(fileURLWithPath: "shaders/replace", isDirectory: true)
-        try fm.createDirectory(at: repo.appendingPathComponent("shaders"), withIntermediateDirectories: true)
-        try fm.createSymbolicLink(at: repo.appendingPathComponent("shaders/replace"), withDestinationURL: pack)
+        // Exercise shader discovery with a folder given (WINMAC_SHADERS_DIR) and a stub game.
+        let pack = temp.appendingPathComponent("my-shaders", isDirectory: true)
+        try fm.createDirectory(at: pack.appendingPathComponent("rt"), withIntermediateDirectories: true)
+        let given = ["0873f80dd84a3c5c", "f22a76fcb967ee59", "34fb51b8a0312e82"]
+        for hash in given.prefix(2) {
+            try "void main() {}".write(to: pack.appendingPathComponent("rt/\(hash).compute.hlsl"), atomically: false, encoding: .utf8)
+            try "0 1 8".write(to: pack.appendingPathComponent("rt/\(hash).compute.views"), atomically: false, encoding: .utf8)
+        }
+        try "void main() {}".write(to: pack.appendingPathComponent("\(given[2]).compute.hlsl"), atomically: false, encoding: .utf8)
         try """
         #!/bin/bash
         printf '%s\\n' "$RAYS" "$RAYS_PLUS" "$WINMAC_METAL_RT" "$WINMAC_RAY_SKIP" "$WINMAC_SHADER_REPLACE"
@@ -514,17 +523,16 @@ struct LauncherTests {
         settings.values["RAYS"] = "1"
         settings.values["RAYS_PLUS"] = "0"
         settings.extra = ["WINMAC_SHADER_REPLACE": "off", "WINMAC_SHADER_REPLACE_DIR": "/missing",
-                          "WINMAC_METAL_RT": "0", "WINMAC_RAY_SKIP": "shadow"]
+                          "WINMAC_METAL_RT": "0", "WINMAC_RAY_SKIP": "shadow", "WINMAC_SHADERS_DIR": pack.path]
         let hardware = try run(settings.process(root: repo))
         let lines = hardware.components(separatedBy: "\n")
         precondition(Array(lines.prefix(4)) == ["1", "1", "only", "0"])
-        let hashes = Set(lines[4].components(separatedBy: ","))
-        for dir in [pack, pack.appendingPathComponent("rt")] {
-            for name in try fm.contentsOfDirectory(atPath: dir.path) where name.hasSuffix(".compute.hlsl") {
-                precondition(hashes.contains(String(name.prefix(16))))
-            }
-        }
-        precondition(hashes.count >= 72)
+        precondition(Set(lines[4].components(separatedBy: ",")) == Set(given))
+        // With no folder given, hardware rays take no replacement: the title's ray programs trace by translation.
+        var bare = settings
+        bare.extra["WINMAC_SHADERS_DIR"] = nil
+        let alone = try run(bare.process(root: repo)).components(separatedBy: "\n")
+        precondition(Array(alone.prefix(5)) == ["1", "1", "only", "0", ""])
         let hardwareCopy = Process()
         hardwareCopy.currentDirectoryURL = repo
         hardwareCopy.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -540,7 +548,7 @@ struct LauncherTests {
         precondition(fill == "0\n\n\nactivate,shadow\n\n")
         settings.values["RAYS"] = "compute"
         let compute = try run(settings.process(root: repo))
-        precondition(compute.hasPrefix("compute\n\n\n0\n") && compute.split(separator: ",").count == 8)
+        precondition(compute == "compute\n\n\n0\n\n")
         settings = Settings(exe: exe.path, folder: temp.path)
         try """
         #!/bin/bash
@@ -578,9 +586,15 @@ struct LauncherTests {
             let mode = try run(launch)
             precondition(mode == expected + "\n")
         }
+        // A label keeps the colons after the first one (the 16:10 choice once showed as "10, fills a MacBook screen)").
+        let wide = quick.first { $0.id == "WINMAC_OUTPUT" }!.choices.first { $0.0 == "1728x1080" }!
+        precondition(wide.1 == "1728 × 1080 (16:10, fills a MacBook screen)")
+        // Both 16:10 sizes run on Series S too; the 16:9 sizes above 1920 × 1080 are Series X sizes.
+        var sx = Settings(); precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("1728x1080") && !sx.supportsOutput("2560x1440"))
+        sx.values["WINMAC_CONSOLE"] = "series-x"; precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("2560x1440"))
         let percentages = renderQuality.choices.map(\.0).filter { $0.hasSuffix("%") }
-        precondition(percentages == (50...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
-        for override in ["quality", "50%", "57%", "60%", "66%"] {
+        precondition(percentages == (44...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
+        for override in ["quality", "44%", "50%", "57%", "60%", "66%"] {
             settings.values[renderQuality.id] = override
             let explicit = try run(settings.process(root: repo))
             precondition(explicit == override + "\n")
@@ -693,7 +707,114 @@ struct LauncherTests {
         """.write(to: scripts.appendingPathComponent("fsr4/install.sh"), atomically: true, encoding: .utf8)
         let fsrInstall = try run(Settings.fsrProcess(root: repo))
         precondition(fsrInstall == "\(scripts.path)/fsr4/install.sh\nunset\n", fsrInstall)
-        print("Launcher tests passed with \(hashes.count) hardware replacements")
+        // Optional Native ARM64 Wine runtime (macOS 27+): hidden and ignored on older macOS,
+        // Rosetta 2 stays the default on macOS 27+, and selecting CrossArch or FEX translates
+        // into WINMAC_WINE_ARM64 + WINMAC_ARM64_TRANSLATOR while preserving FSR 4 support.
+        settings = Settings(exe: exe.path, folder: temp.path)
+        Settings.arm64Supported = false
+        settings.values[wineRuntime.id] = "arm64-crossarch"
+        precondition(!settings.active.contains { $0.id == wineRuntime.id })
+        precondition(!settings.wineArm64 && settings.arm64Translator == nil)
+        precondition(settings.environment["WINMAC_WINE_ARM64"] == nil)
+        precondition(settings.environment[wineRuntime.id] == nil)
+
+        Settings.arm64Supported = true
+        Settings.fsrNative = true
+        precondition(settings.active.contains { $0.id == wineRuntime.id })
+        precondition(settings.wineArm64 && settings.arm64Translator == "crossarch")
+        precondition(settings.environment["WINMAC_WINE_ARM64"] == "1")
+        precondition(settings.environment["WINMAC_ARM64_TRANSLATOR"] == "crossarch")
+        precondition(settings.environment[wineRuntime.id] == nil)
+        precondition(settings.environment["WINMAC_FSR4"] == "412" && settings.environment["WINMAC_FSR4_MODE"] == "lite")
+        precondition(settings.environment[upscaler.id] == "temporal")
+        precondition(settings.upscalerDefault(fsrInstalled: true) == "FSR 4 Lite (default)")
+
+        settings.values[wineRuntime.id] = "arm64-fex"
+        precondition(settings.arm64Translator == "fex")
+        precondition(settings.environment["WINMAC_WINE_ARM64"] == "1")
+        precondition(settings.environment["WINMAC_ARM64_TRANSLATOR"] == "fex")
+
+        settings.values[wineRuntime.id] = nil
+        precondition(!settings.wineArm64 && settings.environment["WINMAC_WINE_ARM64"] == nil)
+        precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: false, crossArch: false).hasSuffix("(not installed)"))
+        precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: false).hasSuffix("(not installed)"))
+        precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: true) == "Native ARM64 (CrossArch)")
+        precondition(settings.runtimeLabel("arm64-fex", "Native ARM64 (FEX)", arm64Installed: true, crossArch: false) == "Native ARM64 (FEX)")
+        precondition(settings.runtimeHint(arm64Installed: false, crossArch: false).contains("System → Native ARM64 Wine"))
+        precondition(settings.runtimeHint(arm64Installed: true, crossArch: false).contains("FEX-darwin"))
+        precondition(settings.runtimeHint(arm64Installed: true, crossArch: true).contains("CrossArchitecture.framework"))
+
+        // Detection of installed ARM64 Wine, CrossArchitecture.framework, stale bridge, and setup process env.
+        let arm64Cache = temp.appendingPathComponent("arm64-cache")
+        let fakeMsc = temp.appendingPathComponent("libmetalirconverter.dylib")
+        precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        try Data().write(to: fakeMsc)
+        let arm64Wine = arm64Cache.appendingPathComponent("target/wine-arm64")
+        for exeRel in ["bin/wine", "lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"] {
+            let f = arm64Wine.appendingPathComponent(exeRel)
+            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "#!/bin/sh\n".write(to: f, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.path)
+        }
+        precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
+            let f = repo.appendingPathComponent("target/metal-arm64/" + part)
+            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: f)
+        }
+        precondition(Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        precondition(!Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
+        try fm.createDirectory(at: arm64Wine.appendingPathComponent("lib/external/CrossArchitecture.framework"), withIntermediateDirectories: true)
+        for part in ["lib/wine/aarch64-unix/libcrossarchitecture.so", "lib/wine/aarch64-windows/libcrossarchitecture.dll"] {
+            let f = arm64Wine.appendingPathComponent(part)
+            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: f)
+        }
+        precondition(Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
+        let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
+        try Data().write(to: bridgeSource)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
+        precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        try fm.removeItem(at: bridgeSource)
+
+        // Native ARM64 FSR 4 bridge detection (target/metal-arm64-fsr4).
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
+            let f = repo.appendingPathComponent("target/metal-arm64-fsr4/" + part)
+            try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: f)
+        }
+        precondition(Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        try Data().write(to: bridgeSource)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime, arm64: true))
+        try fm.removeItem(at: bridgeSource)
+
+        let arm64Setup = scripts.appendingPathComponent("setup-arm64.sh")
+        try """
+        [[ -f ./setup.sh ]] || exit 1
+        printf '%s\\n' "${GPTK_DMG-unset}" "${WINE_SIGNED_LOADER-unset}" "${WINE_PROVISIONING_PROFILE-unset}"
+        """.write(to: arm64Setup, atomically: true, encoding: .utf8)
+        let fakeLoader = temp.appendingPathComponent("wine.app")
+        let fakeProf = temp.appendingPathComponent("test.provisionprofile")
+        let arm64Run = try run(Settings.arm64SetupProcess(root: repo, dmg: image, signedLoader: fakeLoader, profile: fakeProf))
+        precondition(arm64Run == "\(image.path)\n\(fakeLoader.path)\n\(fakeProf.path)\n", arm64Run)
+
+        let checkScript = scripts.appendingPathComponent("build-wine-arm64.sh")
+        try """
+        if [[ "${1:-}" == "--check-loader" && "$(basename "${2:-}")" == "good-wine.app" ]]; then
+            echo "valid signed ARM64 wine.app loader: $2"
+            exit 0
+        fi
+        echo "wine.app was linked against macOS SDK 12.0 (< 13.0): ${2:-}" >&2
+        exit 1
+        """.write(to: checkScript, atomically: true, encoding: .utf8)
+        let goodLoader = temp.appendingPathComponent("good-wine.app")
+        let badLoader = temp.appendingPathComponent("bad-wine.app")
+        precondition(Settings.arm64LoaderProblem(root: repo, loader: goodLoader) == nil)
+        let badProblem = Settings.arm64LoaderProblem(root: repo, loader: badLoader)
+        precondition(badProblem?.contains("macOS SDK 12.0 (< 13.0)") == true, badProblem ?? "nil")
+        print("Launcher tests passed with \(given.count) replacements of a folder given")
     }
 }
 

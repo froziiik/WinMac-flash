@@ -42,7 +42,7 @@ static inline bool no_headphones(const uint8_t *data, CFIndex size)
 
 // The neutral USB output report has no rumble-selection flags set.
 // No valid bits for triggers, LEDs, speaker, mic or power controls.
-// Compare SDL HIDAPI_DriverPS5_UpdateEffects and Vodka PR 1002.
+// Compare SDL HIDAPI_DriverPS5_UpdateEffects.
 static void neutral_report(uint8_t report[48])
 {
     memset(report, 0, 48);

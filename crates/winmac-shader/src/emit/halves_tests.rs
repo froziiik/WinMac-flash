@@ -164,6 +164,56 @@ fn lowered_with(
     })
 }
 
+/// A wave32 program (no halves) that reads the first lane of `v<reg>` (`v3` holds 4 in every lane, `v0` the
+/// thread id) and stores it; whether its translation has a wave operation, with `uniform_first` or without.
+fn first_lane_wave_ops(reg: u32, uniform_first: bool) -> bool {
+    let mut w = PROLOGUE.to_vec();
+    w.extend([
+        0x3420_0085,       // v_lshlrev_b32 v16, 5, v0
+        0x7E06_0284,       // v_mov_b32 v3, 4
+        0x7E18_0500 | reg, // v_readfirstlane_b32 s12, v<reg>
+        0x7E0A_020C,       // v_mov_b32 v5, s12
+    ]);
+    w.extend(store(5, 0));
+    w.push(S_ENDPGM);
+    let native = native(&w, false, 32, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        view_marks: false,
+        atomic_locks: false,
+        atomic_lock_rounds: false,
+        atomic_umax: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        halves_local: Default::default(),
+        mac: lower::Mac { uniform_first, ..Default::default() },
+        host_wave32: true,
+    })
+    .expect("translated")
+    .wave_ops
+}
+
+/// Outside halves a first-lane read is the host wave's first lane; with `uniform_first` one of a value the same
+/// in every lane is the lane's own value, with no wave operation, and one of the thread id stays a wave read.
+#[test]
+fn a_first_lane_read_of_a_value_every_lane_holds_needs_no_wave_operation() {
+    assert!(first_lane_wave_ops(3, false));
+    assert!(!first_lane_wave_ops(3, true));
+    assert!(first_lane_wave_ops(0, true));
+}
+
 fn shader(l: lower::Lowered) -> super::HostShader {
     super::HostShader {
         stage: HwStage::Cs,

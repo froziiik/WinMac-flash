@@ -47,10 +47,12 @@
 //! public); programs use the ratios and the denominator's sign.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Bin, Cast, Term, V, pred};
+use crate::emit::bitcode::{Bin, Cast, Module, Term, V, pred};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
+use crate::emit::UserData;
 use crate::resource::Source;
+use crate::RootType;
 
 const INVALID: u32 = u32::MAX;
 
@@ -94,6 +96,20 @@ impl Lower<'_> {
         else {
             unreachable!()
         };
+        // Mac (`Options::ray_queries`): the instruction stands for a whole
+        // walk, taken out of the program: a host ray query.
+        if let Some(plan) = crate::emit::queries::current() {
+            let at = inst.machine.offset;
+            for q in &plan.queries {
+                match &q.query.candidates {
+                    None if q.query.at == at => return self.query(inst, q, b, i),
+                    Some(c) if c.trace == at => return self.query_trace(inst, q, c, b, i),
+                    Some(c) if q.query.at == at => return self.query_step(inst, q, c, b, i),
+                    Some(c) if c.commit == at => return self.query_commit(inst, q, c, b, i),
+                    _ => {}
+                }
+            }
+        }
         if *a16 {
             return Err("a BVH intersection with 16-bit directions");
         }
@@ -215,6 +231,735 @@ impl Lower<'_> {
         let r = self.end_guarded(at, &r.map(|x| (x, zero)));
         for (k, &x) in r.iter().enumerate() {
             self.write(inst, Reg::V(out + k as u8), x, guard);
+        }
+        Ok(())
+    }
+
+    /// A walk as a host ray query (`emit::queries`; `ir::sites::substitute`
+    /// says what `inst` reads and writes). D3D12's inline query: allocated
+    /// in the entry block with its constant flags, traced with the walk's
+    /// ray, t min and instance mask, and proceeded to its end. The walks
+    /// taken have no candidate code: either every triangle is opaque to
+    /// the query (a walk with no opacity test) or the non-opaque ones are
+    /// left out (a walk that takes only opaque triangles), and the query
+    /// commits the closest by itself.
+    ///
+    /// What the code after the walk finds in its registers:
+    /// * the extent, or a t the walk computed: the committed t, or the
+    ///   value on entry (the ray's t max) on a miss;
+    /// * a barycentric: the committed triangle's, I its x and J its y;
+    /// * the hit kind: 0xFE where the committed triangle faces the ray,
+    ///   else 0xFF (the query's own facing, which takes the instance's
+    ///   winding into account);
+    /// * a node pointer: 1 on a hit (the code tests it against 0), the
+    ///   value on entry on a miss;
+    /// * a pass count: the value on entry. The count is of the console
+    ///   walk's node tests against the title's cap on them, past which the
+    ///   code takes the ray as a hit; the host's structure is another tree
+    ///   whose traversal is not counted and not capped;
+    /// * a flag that the walk reached its cap on passes: the constant it is
+    ///   under the cap;
+    /// * a register nothing reads, or one the walk leaves as it was: its
+    ///   value on entry.
+    fn query_structure(&mut self, structure: crate::emit::queries::Structure) -> Result<V, Why> {
+        use crate::emit::queries::{SLOT_STRUCTURE, Structure, USER_STRUCTURE};
+        match structure {
+            Structure::Table { k, slot, dword } => {
+                let free = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
+                let index = free + 4 + u32::from(k);
+                self.user_reads.insert(
+                    index,
+                    UserData { index, slot, root: RootType::Other(USER_STRUCTURE + u32::from(k)), dword },
+                );
+                self.s.user_data = self.s.user_data.max(index + 1);
+                Ok(self.s.structure_handle(SLOT_STRUCTURE + k))
+            }
+            Structure::Heap { load } => {
+                self.heap[0] = true;
+                let index = self.heap_index(load, 0, false)?;
+                Ok(self.s.heap_structure_handle(self.cur, index, false))
+            }
+        }
+    }
+
+    fn query(&mut self, inst: &Inst, q: &crate::emit::queries::Planned, b: usize, i: usize) -> Result<(), Why> {
+        use crate::emit::bitcode::Attr;
+        use crate::ir::sites::{Cull, Opaque, Role, TMin};
+        const FORCE_OPAQUE: u32 = 0x01;
+        const ACCEPT_FIRST_HIT: u32 = 0x04;
+        const CULL_BACK: u32 = 0x10;
+        const CULL_FRONT: u32 = 0x20;
+        const CULL_NON_OPAQUE: u32 = 0x80;
+        const SKIP_PROCEDURAL: u32 = 0x200;
+        /// `COMMITTED_TRIANGLE_HIT`.
+        const TRIANGLE_HIT: u32 = 1;
+        let guard = self.guard(b, i)?;
+        let mut ray = Vec::new();
+        for v in q.query.ray {
+            let x = self.i32_of(v)?;
+            ray.push(self.as_float(x));
+        }
+        let t_min = match q.query.t_min {
+            TMin::Zero => self.s.m.f32(0),
+            TMin::Value(v) => {
+                let x = self.i32_of(v)?;
+                self.as_float(x)
+            }
+        };
+        let mut entry = Vec::new();
+        for out in &q.query.results {
+            entry.push(match out.entry {
+                Some(v) => self.i32_of(v)?,
+                None => self.s.m.i32(0),
+            });
+        }
+        // The host is told which of the title's views the structure is: a
+        // table slot (user-data dword it does not fill) or a heap index.
+        let structure = self.query_structure(q.structure)?;
+        // Occlusion-only walks that read no distance, barycentrics, facing, or
+        // committed hit fields can end BVH traversal on the first opaque hit.
+        let accept_first = q.query.fields.is_empty()
+            && q.query.results.iter().all(|o| {
+                matches!(
+                    o.role,
+                    Role::Pointer(_) | Role::Count | Role::Exec | Role::Kept | Role::Fixed(_)
+                )
+            });
+        let flags = match q.query.opaque {
+            Opaque::Force => FORCE_OPAQUE,
+            Opaque::Only => CULL_NON_OPAQUE,
+            Opaque::Found => 0,
+            Opaque::ForceNon => 0x02,
+        } | SKIP_PROCEDURAL
+            | if accept_first { ACCEPT_FIRST_HIT } else { 0 }
+            | match q.query.cull {
+                Cull::None => 0,
+                Cull::Back => CULL_BACK,
+                Cull::Front => CULL_FRONT,
+            };
+        let flags = self.s.m.i32(flags);
+        let (i32t, f32t, i1t, void) = (self.s.t.i32, self.s.t.f32, self.s.t.i1, self.s.t.void);
+        let top = self.s.entry;
+        let rq = self.s.op(top, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        self.query_handles.push((q.query.at, rq));
+        // Only a ray the host can be given is traced; another is a miss.
+        let dyn_flags = match q.query.flags {
+            None => self.s.m.i32(0),
+            Some(v) => {
+                let x = self.i32_of(v)?;
+                let valid_bits = self.s.m.i32(0x3FF);
+                self.s.m.bin(self.cur, Bin::And, x, valid_bits)
+            }
+        };
+        let valid = self.ray_valid(&ray, t_min);
+        let traced = match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
+            None => valid,
+        };
+        let at = self.begin_guarded(Some(traced));
+        let c = self.cur;
+        let mask = self.s.m.i32(u32::from(q.query.mask));
+        self.s.op(
+            c,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            179,
+            &[rq, structure, dyn_flags, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
+        );
+        let (step, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::Br(step));
+        let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[rq]);
+        self.s.m.terminate(step, Term::CondBr(more, step, done));
+        self.cur = done;
+        let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        let committed = self.s.m.i32(TRIANGLE_HIT);
+        let hit = self.s.m.cmp(done, pred::EQ, status, committed);
+        let roles: Vec<Role> = q.query.results.iter().map(|o| o.role).collect();
+        let t = (roles.contains(&Role::Extent) || roles.contains(&Role::T)).then(|| {
+            let f = self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            self.as_int(f)
+        });
+        // The committed triangle's barycentrics and facing, read where a
+        // result asks for them.
+        let mut bary = [None, None];
+        for (k, role) in [Role::BaryI, Role::BaryJ].into_iter().enumerate() {
+            if roles.contains(&role) {
+                let component = self.s.m.i8(k as u8);
+                let f = self.s.op(done, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, component]);
+                bary[k] = Some(self.as_int(f));
+            }
+        }
+        let kind = roles.contains(&Role::HitKind).then(|| {
+            let front = self.s.op(done, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 192, &[rq]);
+            let (fe, ff) = (self.s.m.i32(0xFE), self.s.m.i32(0xFF));
+            self.s.m.select(done, front, fe, ff)
+        });
+        let mut values = Vec::new();
+        for (out, &entry) in q.query.results.iter().zip(&entry) {
+            let x = match out.role {
+                Role::Extent | Role::T => self.s.m.select(done, hit, t.unwrap(), entry),
+                Role::BaryI => self.s.m.select(done, hit, bary[0].unwrap(), entry),
+                Role::BaryJ => self.s.m.select(done, hit, bary[1].unwrap(), entry),
+                Role::HitKind => self.s.m.select(done, hit, kind.unwrap(), entry),
+                Role::Pointer(_) => {
+                    let pointer = self.s.m.i32(crate::emit::queries::pointer(q.id));
+                    self.s.m.select(done, hit, pointer, entry)
+                }
+                Role::Fixed(k) => self.s.m.i32(k),
+                _ => entry,
+            };
+            // (A ray that is not traced: the walk's constants all the
+            // same, and each other result as on a miss.)
+            values.push((x, if matches!(out.role, Role::Fixed(_)) { x } else { entry }));
+        }
+        let values = self.end_guarded(at, &values);
+        for (out, x) in q.query.results.iter().zip(values) {
+            self.write(inst, out.reg, x, guard);
+        }
+        Ok(())
+    }
+
+    /// Whether a ray is one to trace on the host: t min not above t max and
+    /// no component a NaN. The console's walk of any other ray tests
+    /// nodes and commits nothing; the host's answer to one is not defined.
+    /// With [`Mac::ray_strict`] also every component finite and a direction
+    /// that is not zero (a denormal counts as zero: the host flushes it),
+    /// read from the exponent bits, which no float optimisation folds.
+    fn ray_valid(&mut self, ray: &[V], t_min: V) -> V {
+        let (c, strict) = (self.cur, self.x.mac.ray_strict);
+        let mut ok = self.s.m.cmp(c, pred::OLE, t_min, ray[0]);
+        // The strict test reads the exponent bits itself and finds NaNs too.
+        if strict || !self.x.mac.nan_bits {
+            return parts_valid(&mut self.s.m, c, strict, ok, &ray[1..7]);
+        }
+        for &x in &ray[1..7] {
+            let nan = self.is_nan(x);
+            let yes = self.s.m.bool(true);
+            let ordered = self.s.m.bin(c, Bin::Xor, nan, yes);
+            ok = self.s.m.bin(c, Bin::And, ok, ordered);
+        }
+        ok
+    }
+
+    /// The tracing instruction of a walk whose candidate code stays
+    /// (`ir::sites::feed`): allocates the query and traces it with the ray
+    /// in the walk's registers.
+    fn query_trace(
+        &mut self,
+        inst: &Inst,
+        q: &crate::emit::queries::Planned,
+        c: &crate::ir::sites::Candidates,
+        b: usize,
+        i: usize,
+    ) -> Result<(), Why> {
+        use crate::emit::bitcode::Attr;
+        use crate::ir::sites::{Cull, Mask, Opaque};
+        let guard = self.guard(b, i)?;
+        let read = |l: &mut Self, reg: Reg| -> Result<V, Why> {
+            let v = inst.read(reg).ok_or("a query's register that is not read")?;
+            l.i32_of(v)
+        };
+        let mut ray = Vec::new();
+        for reg in c.ray {
+            let x = read(self, reg)?;
+            ray.push(self.as_float(x));
+        }
+        let t_min = match c.t_min {
+            None => self.s.m.f32(0),
+            Some(reg) => {
+                let x = read(self, reg)?;
+                self.as_float(x)
+            }
+        };
+        let mask = match c.mask {
+            Mask::Fixed(m) => self.s.m.i32(u32::from(m)),
+            Mask::Register(reg) => {
+                let x = read(self, reg)?;
+                let low = self.s.m.i32(0xFF);
+                self.s.m.bin(self.cur, Bin::And, x, low)
+            }
+        };
+        let dyn_flags = match c.flags {
+            None => self.s.m.i32(0),
+            Some(reg) => {
+                let x = read(self, reg)?;
+                let valid_bits = self.s.m.i32(0x3FF);
+                self.s.m.bin(self.cur, Bin::And, x, valid_bits)
+            }
+        };
+        let structure = self.query_structure(q.structure)?;
+        let flags = match q.query.opaque {
+            Opaque::Force => 0x01,
+            Opaque::Only => 0x80,
+            Opaque::Found => 0,
+            Opaque::ForceNon => 0x02,
+        } | 0x200
+            // A walk that ends a lane at its first commit: the host's
+            // search ends there too (accept the first hit).
+            | if c.state_kept { 0x04 } else { 0 }
+            | match q.query.cull {
+                Cull::None => 0,
+                Cull::Back => 0x10,
+                Cull::Front => 0x20,
+            };
+        let flags = self.s.m.i32(flags);
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let top = self.s.entry;
+        let rq = self.s.op(top, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        self.query_handles.push((q.query.at, rq));
+        // Only a ray the host can be given is traced, and only a traced
+        // query is stepped: the stepping instruction reads which in the
+        // pass's register.
+        let valid = self.ray_valid(&ray, t_min);
+        let traced = match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, valid),
+            None => valid,
+        };
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let pass = self.s.m.select(self.cur, traced, one, zero);
+        self.write(inst, crate::ir::sites::SCRATCH, pass, None);
+        let at = self.begin_guarded(Some(traced));
+        self.s.op(
+            self.cur,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            179,
+            &[rq, structure, dyn_flags, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
+        );
+        self.end_guarded(at, &[]);
+        for &(reg, k) in &c.fixed {
+            let x = self.s.m.i32(k);
+            self.write(inst, reg, x, None);
+        }
+        for &(reg, scalar) in &c.copied {
+            let x = read(self, scalar)?;
+            self.write(inst, reg, x, None);
+        }
+        for &reg in &c.pointers {
+            let x = self.s.m.i32(crate::emit::queries::pointer(q.id));
+            self.write(inst, reg, x, None);
+        }
+        Ok(())
+    }
+
+    /// The ID (202, 208) or the contribution (214, 215) of a query's instance: 24 bits, with [`super::super::ray_places`] under
+    /// half of the title's index.
+    fn instance_word(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        let i32t = self.s.t.i32;
+        let word = self.s.op(block, "rayQuery_StateScalar.i32", super::Attr::ReadOnly, i32t, opcode, &[rq]);
+        if !super::super::ray_places() {
+            return word;
+        }
+        let low = self.s.m.i32(0x00FF_FFFF);
+        self.s.m.bin(block, Bin::And, word, low)
+    }
+
+    /// The stepping instruction: the query's next candidate, or once its
+    /// committed hit where the walk has not seen it, as what the walk's
+    /// triangle code reads of a triangle node (`ir::sites::Fed`).
+    fn query_step(
+        &mut self,
+        inst: &Inst,
+        q: &crate::emit::queries::Planned,
+        c: &crate::ir::sites::Candidates,
+        b: usize,
+        i: usize,
+    ) -> Result<(), Why> {
+        use crate::emit::bitcode::Attr;
+        use crate::ir::sites::{Fed, SCRATCH};
+        let Some(&(_, rq)) = self.query_handles.iter().find(|h| h.0 == q.query.at) else {
+            return Err("a ray query stepped before it is traced");
+        };
+        let guard = self.guard(b, i)?;
+        let extent = inst.read(c.ray[0]).ok_or("a query's extent that is not read")?;
+        let extent = self.i32_of(extent)?;
+        let extent = self.as_float(extent);
+        let (i32t, f32t, i1t) = (self.s.t.i32, self.s.t.f32, self.s.t.i1);
+        // Only a query that was traced and has not ended (the pass before
+        // was a candidate's, or this is the first).
+        let before = inst.read(SCRATCH).ok_or("a query's pass that is not read")?;
+        let before = self.i32_of(before)?;
+        let one_ = self.s.m.i32(1);
+        let live = self.s.m.cmp(self.cur, pred::EQ, before, one_);
+        let stepped = match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, live),
+            None => live,
+        };
+        let at = self.begin_guarded(Some(stepped));
+        let c0 = self.cur;
+        let more = self.s.op(c0, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[rq]);
+        let (cand, last, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c0, Term::CondBr(more, cand, last));
+        let (x0, x1) = (self.s.m.i8(0), self.s.m.i8(1));
+        // The candidate: t, the facing, the barycentrics, the instance's
+        // contribution.
+        let t_c = self.s.op(cand, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
+        let front_c = self.s.op(cand, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 191, &[rq]);
+        let u_c = self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x0]);
+        let v_c = self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x1]);
+        let n_c = self.instance_word(cand, rq, 214);
+        let g_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 203, &[rq]);
+        let p_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 204, &[rq]);
+        self.s.m.terminate(cand, Term::Br(join));
+        // No candidate: the committed hit, where it is nearer than the
+        // walk's extent (an opaque triangle the host committed itself).
+        let status = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        let one = self.s.m.i32(1);
+        let hit = self.s.m.cmp(last, pred::EQ, status, one);
+        let t_l = self.s.op(last, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let front_l = self.s.op(last, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 192, &[rq]);
+        let u_l = self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x0]);
+        let v_l = self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x1]);
+        let n_l = self.instance_word(last, rq, 215);
+        let g_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let p_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 210, &[rq]);
+        let nearer = self.s.m.cmp(last, pred::OLT, t_l, extent);
+        let unseen = self.s.m.bin(last, Bin::And, hit, nearer);
+        let (zero, two) = (self.s.m.i32(0), self.s.m.i32(2));
+        let pass_l = self.s.m.select(last, unseen, two, zero);
+        self.s.m.terminate(last, Term::Br(join));
+        self.cur = join;
+        let joined = |l: &mut Self, ty, a: V, b2: V| {
+            let phi = l.s.m.phi(join, ty);
+            l.s.m.set_phi(phi, vec![(a, cand), (b2, last)]);
+            phi
+        };
+        let t = joined(self, f32t, t_c, t_l);
+        let front = joined(self, i1t, front_c, front_l);
+        let u = joined(self, f32t, u_c, u_l);
+        let v = joined(self, f32t, v_c, v_l);
+        let n = joined(self, i32t, n_c, n_l);
+        let geometry = joined(self, i32t, g_c, g_l);
+        let primitive = joined(self, i32t, p_c, p_l);
+        let pass = joined(self, i32t, one, pass_l);
+        // The node test's dwords: the sign 1.0 for a front face and -1.0
+        // for a back face, and the others times it, so the walk's own
+        // division by it gives them back exactly.
+        let (plus, minus, sign) = (self.s.m.i32(0x3F80_0000), self.s.m.i32(0xBF80_0000), self.s.m.i32(0x8000_0000));
+        let flip = self.s.m.select(join, front, zero, sign);
+        let den = self.s.m.select(join, front, plus, minus);
+        let signed = |l: &mut Self, f: V| {
+            let x = l.as_int(f);
+            l.s.m.bin(l.cur, Bin::Xor, x, flip)
+        };
+        let dwords = [signed(self, t), den, signed(self, u), signed(self, v)];
+        let none = self.s.m.cmp(join, pred::EQ, pass, zero);
+        let seven = self.s.m.i32(7);
+        let kind = self.s.m.select(join, none, seven, zero);
+        let is_last = self.s.m.cmp(join, pred::EQ, pass, two);
+        let opaque = self.s.m.select(join, is_last, one, zero);
+        // The triangle node's words from +48: the geometry's index above
+        // the low byte with the opaque bit below, the primitive's index
+        // (twice: a node holds two triangles), and the order of the
+        // vertices, each triangle's as stored.
+        let eight = self.s.m.i32(8);
+        let word = self.s.m.bin(join, Bin::Shl, geometry, eight);
+        let word = self.s.m.bin(join, Bin::Or, word, opaque);
+        let order = self.s.m.i32(crate::ir::sites::TRIANGLE_ORDER);
+        // A node pointer: 1 while there is a triangle, 0 when the walk is
+        // over (it ends at the top level, in no instance).
+        let pointer = self.s.m.i32(crate::emit::queries::pointer(q.id));
+        let pointer = self.s.m.select(join, none, zero, pointer);
+        let low = self.s.m.i32(0x00FF_FFFF);
+        let n = self.s.m.bin(join, Bin::And, n, low);
+        let instance = self.s.m.bin(join, Bin::Shl, n, seven);
+        let mut values: Vec<(V, V)> = Vec::new();
+        for &(_, fed) in &c.fed {
+            values.push(match fed {
+                Fed::Dword(k) => (dwords[usize::from(k)], zero),
+                Fed::Kind => (kind, seven),
+                Fed::Pointer => (pointer, zero),
+                Fed::Node(0) => (word, zero),
+                Fed::Node(1 | 2) => (primitive, zero),
+                Fed::Node(_) => (order, zero),
+                Fed::Instance => (instance, zero),
+            });
+        }
+        values.push((pass, zero));
+        let values = self.end_guarded(at, &values);
+        for (&reg, &x) in c.fed.iter().map(|f| &f.0).chain([&SCRATCH]).zip(&values) {
+            self.write(inst, reg, x, None);
+        }
+        Ok(())
+    }
+
+    /// The committing instruction: where the walk's triangle code
+    /// shortened its extent to the candidate's t, the candidate is
+    /// committed on the host. The lane goes round again after a candidate.
+    fn query_commit(
+        &mut self,
+        inst: &Inst,
+        q: &crate::emit::queries::Planned,
+        c: &crate::ir::sites::Candidates,
+        b: usize,
+        i: usize,
+    ) -> Result<(), Why> {
+        use crate::emit::bitcode::Attr;
+        use crate::ir::sites::SCRATCH;
+        let Some(&(_, rq)) = self.query_handles.iter().find(|h| h.0 == q.query.at) else {
+            return Err("a ray query committed before it is traced");
+        };
+        let guard = self.guard(b, i)?;
+        let extent = inst.read(c.ray[0]).ok_or("a query's extent that is not read")?;
+        let extent = self.i32_of(extent)?;
+        let pass = inst.read(SCRATCH).ok_or("a query's pass that is not read")?;
+        let pass = self.i32_of(pass)?;
+        let (f32t, void) = (self.s.t.f32, self.s.t.void);
+        let one = self.s.m.i32(1);
+        let candidate = self.s.m.cmp(self.cur, pred::EQ, pass, one);
+        let ran = match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, candidate),
+            None => candidate,
+        };
+        let at = self.begin_guarded(Some(ran));
+        let t = self.s.op(self.cur, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
+        let t = self.as_int(t);
+        let taken = self.s.m.cmp(self.cur, pred::EQ, t, extent);
+        let inner = self.begin_guarded(Some(taken));
+        self.s.op(self.cur, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
+        self.end_guarded(inner, &[]);
+        self.end_guarded(at, &[]);
+        // The lane goes round again after a candidate: by the triangle
+        // code's own state where it writes one (a walk that ends at its
+        // first commit), else always.
+        let go = if c.state_kept {
+            let old = inst.read(c.state.0).ok_or("a query's state that is not read")?;
+            self.i32_of(old)?
+        } else {
+            self.s.m.i32(c.state.1)
+        };
+        let stop = self.s.m.i32(u32::from(c.state.1 == 0));
+        let x = self.s.m.select(self.cur, ran, go, stop);
+        self.write(inst, c.state.0, x, None);
+        for &reg in &c.more {
+            self.write(inst, reg, one, None);
+        }
+        Ok(())
+    }
+
+    /// A load, after a walk taken as a query, of a field of the committed
+    /// hit (`ir::sites::Field`): the query's committed field. The load ran
+    /// where the walk left a node pointer, a hit; on a miss the code does
+    /// not use what it reads.
+    pub(super) fn query_field(
+        &mut self,
+        inst: &Inst,
+        queries: &[(usize, u32)],
+        field: crate::ir::sites::Field,
+        candidate: bool,
+        pointer: Option<crate::ir::Value>,
+        b: usize,
+        i: usize,
+    ) -> Result<(), Why> {
+        use crate::emit::bitcode::Attr;
+        use crate::ir::sites::Field;
+        let mut handles = Vec::new();
+        for &(at, id) in queries {
+            let Some(&(_, rq)) = self.query_handles.iter().find(|h| h.0 == at) else {
+                return Err("a committed field read before its ray query");
+            };
+            handles.push((rq, id));
+        }
+        let rq = handles[0].0;
+        let Fields::Flat { dst: Some(Operand::Vector { reg, .. }), addr, .. } = inst.fields else {
+            return Err("a global load result");
+        };
+        let guard = self.guard(b, i)?;
+        // A vertex: the slot's bytes in the node are the low bits of the
+        // address (a node is 64 bytes, at a multiple of 64 from its
+        // structure's address, which is 0).
+        let vertex = if field == Field::TriangleVertex {
+            let Some(Operand::Vector { reg: at, .. }) = addr else {
+                return Err("a vertex load's address");
+            };
+            let at = inst.read(Reg::V(at)).ok_or("a vertex load's address")?;
+            let at = self.i32_of(at)?;
+            let low = self.s.m.i32(63);
+            Some(self.s.m.bin(self.cur, Bin::And, at, low))
+        } else {
+            None
+        };
+        // Only in the lanes the load ran in: a query that was not traced,
+        // or committed nothing, has no field to read.
+        let guarded = self.begin_guarded(guard);
+        let i32t = self.s.t.i32;
+        let f32t = self.s.t.f32;
+        // The dwords of the field of the committed hit (`false`) or of the
+        // candidate, of the query `rq` whose structure is view `k`.
+        let of = |l: &mut Self, candidate: bool, rq: V, k: Option<u8>| -> Vec<V> {
+            let c = l.cur;
+            let state = |l: &mut Self, opcode: u32| l.s.op(l.cur, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq]);
+            match field {
+                Field::InstanceBase => vec![l.s.m.i32(0)],
+                // CommittedInstanceIndex / CandidateInstanceIndex; or the title's index out of the top bytes of the two below.
+                Field::InstanceIndex if super::super::ray_places() => {
+                    let (id, contribution) = (state(l, if candidate { 202 } else { 208 }), state(l, if candidate { 214 } else { 215 }));
+                    let (top, high, eight) = (l.s.m.i32(24), l.s.m.i32(0xFF00), l.s.m.i32(16));
+                    let id = l.s.m.bin(c, Bin::LShr, id, eight);
+                    let id = l.s.m.bin(c, Bin::And, id, high);
+                    let contribution = l.s.m.bin(c, Bin::LShr, contribution, top);
+                    vec![l.s.m.bin(c, Bin::Or, id, contribution)]
+                }
+                Field::InstanceIndex => vec![state(l, if candidate { 201 } else { 207 })],
+                // InstanceID.
+                Field::InstanceId => vec![l.instance_word(c, rq, if candidate { 202 } else { 208 })],
+                // InstanceContributionToHitGroupIndex.
+                Field::InstanceContribution => vec![l.instance_word(c, rq, if candidate { 214 } else { 215 })],
+                // GeometryIndex, in the node's place: above its low byte.
+                Field::TriangleGeometry => {
+                    let g = state(l, if candidate { 203 } else { 209 });
+                    let eight = l.s.m.i32(8);
+                    vec![l.s.m.bin(c, Bin::Shl, g, eight)]
+                }
+                // PrimitiveIndex.
+                Field::TrianglePrimitive => vec![state(l, if candidate { 204 } else { 210 })],
+                // A row of CommittedObjectToWorld3x4 /
+                // CandidateObjectToWorld3x4.
+                Field::InstanceTransform(row) => {
+                    let opcode = if candidate { 186 } else { 188 };
+                    let row = l.s.m.i32(u32::from(row));
+                    (0..4)
+                        .map(|col| {
+                            let col = l.s.m.i8(col);
+                            let x = l.s.op(c, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, opcode, &[rq, row, col]);
+                            l.as_int(x)
+                        })
+                        .collect()
+                }
+                Field::TriangleOrder => vec![l.s.m.i32(crate::ir::sites::TRIANGLE_ORDER)],
+                Field::BottomFrame => vec![l.s.m.i32(crate::ir::sites::BOTTOM_FRAME)],
+                // The vertex in the slot, from the host's copy of the
+                // bottom level's triangles (`winmac_gpu::rt`, `Range`; the
+                // host binds the top level's instance array and the pool
+                // as for a replacement that declares the view with
+                // `positions`). A copy: dword 0 the geometries G, dwords 1
+                // to G each geometry's first triangle, dword G + 1 the
+                // triangles, then 36 bytes a triangle, its vertices in the
+                // order of its indices. A query's triangle is of kind 1,
+                // whose vertices 0, 1 and 2 are in the node's slots 1, 3
+                // and 2. A hit whose bottom level has no copy, or whose
+                // triangle is not in it, reads zeros.
+                Field::TriangleVertex => {
+                    use crate::emit::queries::{NO_COPY, SLOT_INSTANCES, SLOT_POOL};
+                    let slot = vertex.expect("made above");
+                    let k = k.expect("triangle vertices require a table structure");
+                    let instances = l.s.root_uav_handle(SLOT_INSTANCES + k, false);
+                    let pool = l.s.root_uav_handle(SLOT_POOL, false);
+                    let instance = state(l, if candidate { 201 } else { 207 });
+                    let geometry = state(l, if candidate { 203 } else { 209 });
+                    let primitive = state(l, if candidate { 204 } else { 210 });
+                    let (zero, four) = (l.s.m.i32(0), l.s.m.i32(4));
+                    let at = l.s.m.bin(l.cur, Bin::Mul, instance, four);
+                    let copy = l.raw_dword(instances, at);
+                    let none = l.s.m.i32(NO_COPY);
+                    let has = l.s.m.cmp(l.cur, pred::NE, copy, none);
+                    let with_copy = l.begin_guarded(Some(has));
+                    let geometries = l.raw_dword(pool, copy);
+                    let in_copy = l.s.m.cmp(l.cur, pred::IULT, geometry, geometries);
+                    let with_geometry = l.begin_guarded(Some(in_copy));
+                    let c = l.cur;
+                    let g4 = l.s.m.bin(c, Bin::Mul, geometry, four);
+                    let g4 = l.s.m.bin(c, Bin::Add, g4, four);
+                    let firsts = l.s.m.bin(c, Bin::Add, copy, g4);
+                    let (first, next) = l.raw_pair(pool, firsts);
+                    let count = l.s.m.bin(c, Bin::Sub, next, first);
+                    let in_geometry = l.s.m.cmp(c, pred::IULT, primitive, count);
+                    let with_triangle = l.begin_guarded(Some(in_geometry));
+                    let c = l.cur;
+                    // Slot 1 (byte 12) vertex 0, slot 3 (36) vertex 1,
+                    // slot 2 (24) vertex 2.
+                    let (b12, b24, b36) = (l.s.m.i32(12), l.s.m.i32(24), l.s.m.i32(36));
+                    let is0 = l.s.m.cmp(c, pred::EQ, slot, b12);
+                    let is1 = l.s.m.cmp(c, pred::EQ, slot, b36);
+                    let v = l.s.m.select(c, is1, b12, b24);
+                    let v = l.s.m.select(c, is0, zero, v);
+                    let two = l.s.m.i32(2);
+                    let header = l.s.m.bin(c, Bin::Add, geometries, two);
+                    let header = l.s.m.bin(c, Bin::Mul, header, four);
+                    let n = l.s.m.bin(c, Bin::Add, first, primitive);
+                    let n = l.s.m.bin(c, Bin::Mul, n, b36);
+                    let at = l.s.m.bin(c, Bin::Add, copy, header);
+                    let at = l.s.m.bin(c, Bin::Add, at, n);
+                    let at = l.s.m.bin(c, Bin::Add, at, v);
+                    let (u, mask, al) = (l.s.m.undef(i32t), l.s.m.i8(7), four);
+                    let r = l.raw_buffer_load(c, &[pool, at, u, mask, al]);
+                    let mut xyz = Vec::new();
+                    for d in 0..3 {
+                        let x = l.s.m.extract(c, r, d);
+                        xyz.push(l.as_int(x));
+                    }
+                    for at in [with_triangle, with_geometry, with_copy] {
+                        let pairs: Vec<(V, V)> = xyz.iter().map(|&x| (x, zero)).collect();
+                        xyz = l.end_guarded(at, &pairs);
+                    }
+                    xyz
+                }
+            }
+        };
+        // The structure view of each query (`None` for a heap-indexed view).
+        let view = |at: usize| -> Option<u8> {
+            crate::emit::queries::current().and_then(|plan| {
+                plan.queries.iter().find(|q| q.query.at == at).and_then(|q| match q.structure {
+                    crate::emit::queries::Structure::Table { k, .. } => Some(k),
+                    crate::emit::queries::Structure::Heap { .. } => None,
+                })
+            })
+        };
+        let views: Vec<Option<u8>> = queries.iter().map(|q| view(q.0)).collect();
+        if field == Field::TriangleVertex && views.iter().any(Option::is_none) {
+            return Err("triangle vertices from a heap structure");
+        }
+        let zeros = |l: &mut Self, xs: &[V]| -> Vec<(V, V)> {
+            let zero = l.s.m.i32(0);
+            xs.iter().map(|&x| (x, zero)).collect()
+        };
+        let x = if candidate {
+            // Inside the loop of a walk whose candidate code stays: the
+            // candidate's, but in the last pass, which feeds the committed
+            // hit (the query has no candidate then), the committed hit's.
+            let pass = inst.read(crate::ir::sites::SCRATCH).ok_or("a candidate's field read with no pass")?;
+            let pass = self.i32_of(pass)?;
+            // (0 before 2, as the constants were first numbered.)
+            let (_, two) = (self.s.m.i32(0), self.s.m.i32(2));
+            let last = self.s.m.cmp(self.cur, pred::EQ, pass, two);
+            let one = self.s.m.i32(1);
+            let stepping = self.s.m.cmp(self.cur, pred::EQ, pass, one);
+            let at_last = self.begin_guarded(Some(last));
+            let committed = of(self, false, rq, views[0]);
+            let pairs = zeros(self, &committed);
+            let committed = self.end_guarded(at_last, &pairs);
+            let at_candidate = self.begin_guarded(Some(stepping));
+            let candidate = of(self, true, rq, views[0]);
+            let pairs = zeros(self, &candidate);
+            let candidate = self.end_guarded(at_candidate, &pairs);
+            committed.iter().zip(&candidate).map(|(&a, &b)| self.s.m.select(self.cur, last, a, b)).collect()
+        } else if let (Some(pointer), true) = (pointer, handles.len() > 1) {
+            // Of the query whose number the lane's node pointer holds.
+            let pointer = self.i32_of(pointer)?;
+            let three = self.s.m.i32(3);
+            let number = self.s.m.bin(self.cur, Bin::LShr, pointer, three);
+            let mut x: Vec<V> = Vec::new();
+            let zero = self.s.m.i32(0);
+            for (n, &(rq, id)) in handles.iter().enumerate() {
+                let id = self.s.m.i32(id);
+                let this = self.s.m.cmp(self.cur, pred::EQ, number, id);
+                let at = self.begin_guarded(Some(this));
+                let y = of(self, false, rq, views[n]);
+                let pairs = zeros(self, &y);
+                let y = self.end_guarded(at, &pairs);
+                x.resize(y.len(), zero);
+                x = y.iter().zip(&x).map(|(&y, &x)| self.s.m.select(self.cur, this, y, x)).collect();
+            }
+            x
+        } else {
+            of(self, false, rq, views[0])
+        };
+        let pairs = zeros(self, &x);
+        let x = self.end_guarded(guarded, &pairs);
+        for (d, &x) in x.iter().enumerate() {
+            self.write(inst, Reg::V(reg + d as u8), x, guard);
         }
         Ok(())
     }
@@ -753,4 +1498,76 @@ fn wide64(l: &mut Lower<'_>, lo: V, hi: V) -> V {
     let k32 = l.s.m.int_const(i64t, 32);
     let hi = l.s.m.bin(c, Bin::Shl, hi, k32);
     l.s.m.bin(c, Bin::Or, lo, hi)
+}
+
+/// `ok`, and each part of a ray (origin xyz, direction xyz) one the host
+/// takes ([`Lower::ray_valid`]).
+fn parts_valid(m: &mut Module, c: usize, strict: bool, mut ok: V, parts: &[V]) -> V {
+    if strict {
+        let (exponent, zero, int) = (m.i32(0x7F80_0000), m.i32(0), m.int(32));
+        let mut direction = zero;
+        for (k, &x) in parts.iter().enumerate() {
+            let bits = m.cast(c, Cast::Bitcast, x, int);
+            let e = m.bin(c, Bin::And, bits, exponent);
+            let finite = m.cmp(c, pred::NE, e, exponent);
+            ok = m.bin(c, Bin::And, ok, finite);
+            if k >= 3 {
+                direction = m.bin(c, Bin::Or, direction, e);
+            }
+        }
+        let moves = m.cmp(c, pred::NE, direction, zero);
+        return m.bin(c, Bin::And, ok, moves);
+    }
+    for &x in parts {
+        let ordered = m.cmp(c, pred::ORD, x, x);
+        ok = m.bin(c, Bin::And, ok, ordered);
+    }
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Module, V, parts_valid, pred};
+
+    const GOOD: [f32; 6] = [1.0, -2.0, 3.0, 0.0, 0.0, -1.0];
+
+    /// The check of a ray whose parts are constants.
+    fn check(strict: bool, ray: [f32; 6]) -> (Module, V) {
+        let mut m = Module::default();
+        let (c, ok) = (m.new_block(), m.bool(true));
+        let parts = ray.map(|x| m.f32(x.to_bits()));
+        let v = parts_valid(&mut m, c, strict, ok, &parts);
+        (m, v)
+    }
+
+    #[test]
+    fn a_strict_ray_is_finite_and_has_a_direction() {
+        let traced = |ray| {
+            let (m, v) = check(true, ray);
+            m.constant_value(v)
+        };
+        assert_eq!(traced(GOOD), Some(1));
+        assert_eq!(traced([0.0, 0.0, f32::MAX, f32::MIN_POSITIVE, 0.0, 0.0]), Some(1));
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for k in 0..6 {
+                let mut ray = GOOD;
+                ray[k] = bad;
+                assert_eq!(traced(ray), Some(0), "{bad} in part {k}");
+            }
+        }
+        // The largest denormal counts as zero.
+        for none in [0.0, -0.0, f32::from_bits(0x007F_FFFF)] {
+            assert_eq!(traced([1.0, 2.0, 3.0, none, none, none]), Some(0), "direction {none:e}");
+        }
+    }
+
+    /// Off, the parts are compared as floats; on, only their bits are read.
+    #[test]
+    fn only_the_strict_check_reads_the_exponent() {
+        for strict in [false, true] {
+            let (m, v) = check(strict, GOOD);
+            let ordered = m.describe(v, 16).matches(&format!("Cmp{}(", pred::ORD)).count();
+            assert_eq!((ordered, m.has_i32_const(0x7F80_0000)), if strict { (0, true) } else { (6, false) });
+        }
+    }
 }

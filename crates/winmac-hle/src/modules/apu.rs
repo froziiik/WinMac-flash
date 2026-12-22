@@ -9,9 +9,11 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::Instant;
@@ -124,6 +126,43 @@ pub struct ApuResult {
 // dereferenced after the result is made.
 unsafe impl Send for ApuResult {}
 
+/// One pending command result completed lock-free by an APU worker thread.
+struct Slot {
+    done: AtomicBool,
+    result: UnsafeCell<MaybeUninit<ApuResult>>,
+}
+
+// SAFETY: `result` is written once by the owning worker (or inline sync path)
+// before `done.store(true, Ordering::Release)` and read once by the consumer
+// after `done.load(Ordering::Acquire)` observes `true`.
+unsafe impl Send for Slot {}
+// SAFETY: as above.
+unsafe impl Sync for Slot {}
+
+impl Slot {
+    fn pending() -> Arc<Self> {
+        Arc::new(Self {
+            done: AtomicBool::new(false),
+            result: UnsafeCell::new(MaybeUninit::uninit()),
+        })
+    }
+
+    fn complete(&self, result: ApuResult) {
+        // SAFETY: sole writer before `done` becomes `true`.
+        unsafe { (*self.result.get()).write(result) };
+        self.done.store(true, Ordering::Release);
+    }
+
+    fn try_read(&self) -> Option<ApuResult> {
+        if !self.done.load(Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: `done` observed `true` with Acquire ordering, pairing with
+        // the single Release store after `result` was initialized.
+        Some(unsafe { (*self.result.get()).assume_init_read() })
+    }
+}
+
 pub struct Connection {
     memory: *mut u8,
     layout: Layout,
@@ -131,6 +170,8 @@ pub struct Connection {
     options: u32,
     per_stream: u32,
     state: Arc<Mutex<State>>,
+    /// Lock-free count of completed slots waiting to be dequeued.
+    ready: Arc<AtomicU32>,
     /// Sync-mode decoders + scratch (used only when `workers` is empty).
     sync: Mutex<SyncDecoders>,
     /// Sharded async worker channels (`stream % workers.len()`), dropped before
@@ -148,7 +189,7 @@ struct State {
     stream_count: usize,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
-    results: VecDeque<ApuResult>,
+    results: VecDeque<Arc<Slot>>,
     commands: u32,
     dequeued: u32,
 }
@@ -171,14 +212,20 @@ enum JobPayload {
 struct WorkerJob {
     id: CommandId,
     payload: JobPayload,
+    slot: Arc<Slot>,
 }
 
-/// Opus decoding on worker threads, off the title's audio mixer thread
-/// (`WINMAC_APU_ASYNC=1`; `WINMAC_APU_WORKERS=<n>`, at most 8, sets how
-/// many, 4 by default). Unset or `0`: every command is decoded on the
-/// caller's thread before `XApuEnqueueCommand` returns.
+/// Opus decoding on worker threads, off the title's audio mixer thread.
+/// On by default with `(logical_cpus / 4).clamp(1, 4)` workers; set
+/// `WINMAC_APU_ASYNC=0` to decode synchronously or `WINMAC_APU_WORKERS=<n>`
+/// (0..=8) to choose the worker count explicitly.
 fn async_worker_count() -> usize {
-    if std::env::var_os("WINMAC_APU_ASYNC").is_none_or(|v| v != "1") {
+    if let Ok(raw) = std::env::var("WINMAC_APU_ASYNC") {
+        let v = raw.trim();
+        if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") {
+            return 0;
+        }
+    } else if cfg!(test) {
         return 0;
     }
     if let Ok(raw) = std::env::var("WINMAC_APU_WORKERS")
@@ -186,7 +233,8 @@ fn async_worker_count() -> usize {
     {
         return n.min(8);
     }
-    4
+    let logical = std::thread::available_parallelism().map_or(2, usize::from);
+    (logical / 4).clamp(1, 4)
 }
 
 /// Promotes the calling real-time audio thread once to `THREAD_PRIORITY_HIGHEST`
@@ -383,8 +431,9 @@ pub extern "system" fn XApuConnect(
         commands: 0,
         dequeued: 0,
     }));
+    let ready = Arc::new(AtomicU32::new(0));
     let (workers, worker_threads) = if worker_count > 0 {
-        spawn_workers(worker_count, streams, input.options, event as usize, &state)
+        spawn_workers(worker_count, streams, input.options, event as usize, &ready)
     } else {
         (Vec::new(), Vec::new())
     };
@@ -407,6 +456,7 @@ pub extern "system" fn XApuConnect(
         options: input.options,
         per_stream: input.commands_per_stream,
         state,
+        ready,
         sync,
         workers,
         worker_threads,
@@ -427,13 +477,13 @@ fn spawn_workers(
     streams: usize,
     options: u32,
     event_addr: usize,
-    state: &Arc<Mutex<State>>,
+    ready: &Arc<AtomicU32>,
 ) -> (Vec<Option<mpsc::Sender<WorkerJob>>>, Vec<JoinHandle<()>>) {
     let mut senders = Vec::with_capacity(worker_count);
     let mut handles = Vec::with_capacity(worker_count);
     for idx in 0..worker_count {
         let (tx, rx) = mpsc::channel::<WorkerJob>();
-        let state = Arc::clone(state);
+        let ready = Arc::clone(ready);
         let handle = std::thread::Builder::new()
             .name(format!("winmac APU worker {idx}"))
             .spawn(move || {
@@ -449,10 +499,8 @@ fn spawn_workers(
                         &mut decoders[stream],
                         &mut pcm,
                     );
-                    {
-                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.results.push_back(result);
-                    }
+                    job.slot.complete(result);
+                    ready.fetch_add(1, Ordering::Release);
                     if job.id.options & SIGNAL != 0 && event_addr != 0 {
                         // SAFETY: event handle stays valid until `XApuDisconnect` joins workers.
                         unsafe { SetEvent(event_addr as HANDLE) };
@@ -600,6 +648,7 @@ pub extern "system" fn XApuEnqueueCommand(
     let is_process = id.kind == PROCESS;
     let t0 = (is_process && audio_diag_on()).then(Instant::now);
 
+    let slot = Slot::pending();
     let commands_after = {
         let mut state = lock(connection);
         if stream >= state.stream_count {
@@ -610,13 +659,14 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         state.queued[stream] += 1;
         state.commands = state.commands.wrapping_add(1);
+        state.results.push_back(Arc::clone(&slot));
         state.commands
     };
 
     if !connection.workers.is_empty() {
         let idx = stream % connection.workers.len();
         if let Some(tx) = &connection.workers[idx] {
-            let _ = tx.send(WorkerJob { id, payload });
+            let _ = tx.send(WorkerJob { id, payload, slot });
         }
     } else {
         let result = {
@@ -624,10 +674,8 @@ pub extern "system" fn XApuEnqueueCommand(
             let SyncDecoders { streams, pcm } = &mut *sync;
             run_job(id, payload, connection.options, &mut streams[stream], pcm)
         };
-        {
-            let mut state = lock(connection);
-            state.results.push_back(result);
-        }
+        slot.complete(result);
+        connection.ready.fetch_add(1, Ordering::Release);
         if id.options & SIGNAL != 0 && !connection.event.is_null() {
             // SAFETY: our event.
             unsafe { SetEvent(connection.event) };
@@ -715,10 +763,16 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
         return E_INVALIDARG;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let mut state = lock(unsafe { &*handle });
-    let Some(result) = state.results.pop_front() else {
+    let connection = unsafe { &*handle };
+    if connection.ready.load(Ordering::Acquire) == 0 {
+        return PENDING_RESULTS;
+    }
+    let mut state = lock(connection);
+    let Some(result) = state.results.front().and_then(|slot| slot.try_read()) else {
         return PENDING_RESULTS;
     };
+    state.results.pop_front();
+    connection.ready.fetch_sub(1, Ordering::AcqRel);
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);
@@ -789,12 +843,17 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         }
     }
     // SAFETY: a connection from `XApuConnect`.
-    let state = lock(unsafe { &*handle });
+    let connection = unsafe { &*handle };
+    let state = lock(connection);
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
     }
-    state.results.len() as u32
+    state
+        .results
+        .iter()
+        .take_while(|slot| slot.done.load(Ordering::Acquire))
+        .count() as u32
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1269,7 +1328,8 @@ mod tests {
             commands: 0,
             dequeued: 0,
         }));
-        let (workers, worker_threads) = spawn_workers(4, streams, 0, 0, &state);
+        let ready = Arc::new(AtomicU32::new(0));
+        let (workers, worker_threads) = spawn_workers(4, streams, 0, 0, &ready);
         let handle = Box::into_raw(Box::new(Connection {
             memory,
             layout,
@@ -1277,6 +1337,7 @@ mod tests {
             options: 0,
             per_stream: 4,
             state,
+            ready,
             sync: Mutex::new(SyncDecoders {
                 streams: Vec::new(),
                 pcm: Vec::new(),

@@ -59,7 +59,9 @@ fn first_chance_breakpoint_logging() {
             assert!(report.contains("  title said: synthetic title output"));
             assert!(!report.contains("unhandled exception"));
         } else {
-            assert!(!log.exists());
+            // The log is opened ahead of any crash (so the handler need not allocate);
+            // nothing may be written to it.
+            assert!(std::fs::metadata(&log).map_or(true, |m| m.len() == 0));
         }
     }
 }

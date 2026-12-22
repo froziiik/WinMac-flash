@@ -261,7 +261,8 @@ pub(crate) fn look(frame: u64) -> bool {
     let f = Figures::new(memory.working_set, memory.allocated, asked());
     said.peak = said.peak.max(f.used);
     add(LOOKS, 1);
-    let over = f.over(0) > 0;
+    let over_bytes = f.over(0);
+    let over = over_bytes > 0;
     if over {
         add(LOOKS_OVER, 1);
     }
@@ -273,6 +274,10 @@ pub(crate) fn look(frame: u64) -> bool {
         *said = Said { at: Some(Instant::now()), pruned: memory.pruned, peak: f.used };
     }
     drop(said);
+    if over {
+        crate::mips::trim_for_pressure(f.target(), over_bytes);
+    }
+    crate::pager::adjust_budget_for_headroom(frame, f.used, f.target());
     let pass = needs_pass(frame, over, ASKED_PASS.load(Relaxed), NO_COLD_TEXTURES.load(Relaxed));
     if pass {
         ASKED_PASS.store(false, Relaxed);

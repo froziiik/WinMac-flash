@@ -1,10 +1,9 @@
-//! Ultra GI reflection range repair for build 1.0.2.1.
+//! Ultra GI reflection range repair for the supported build.
 //!
 //! Covered by `NOTICE` for earlier GPL-3.0-or-later sources.
 //! Each frame reset computes reciprocals of the three range lengths; the
 //! unused Ultra preset ships with three zero denominators.
 
-pub(super) const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 pub(super) const TABLE: usize = 0x06b4_d760;
 const ROW: usize = 0x100;
 pub(super) const SIZE: usize = ROW * 4;
@@ -42,8 +41,8 @@ pub(super) fn repair(table: &mut [u8]) -> bool {
 /// Repairs the three zero-length Ultra GI ranges in the mapped image at `base`
 /// before any title thread runs.
 #[cfg(windows)]
-pub(super) fn install(hash: &str, base: usize, size_of_image: usize) {
-    if !hash.eq_ignore_ascii_case(BUILD) || TABLE + SIZE > size_of_image {
+pub(super) fn install(base: usize, size_of_image: usize) {
+    if TABLE + SIZE > size_of_image {
         return;
     }
     let ptr = (base + TABLE) as *const u8;

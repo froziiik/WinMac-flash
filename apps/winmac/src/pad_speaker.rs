@@ -1,5 +1,5 @@
 //! Opt-in observation of the Series mixer. Scanner identities and selector
-//! semantics cross-checked with larpcity/larp #3116 (8e3c7ba, GPL-3.0-or-later).
+//! semantics cross-checked with earlier GPL-3.0-or-later projects (see NOTICE).
 //! Preserve every original send. Never take the final mix or record samples.
 
 #[path = "pad_mix.rs"]

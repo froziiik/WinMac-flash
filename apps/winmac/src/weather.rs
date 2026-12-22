@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 
 use winmac_game::hooks::{Function, Weather};
 
-/// Executable BLAKE3 for the verified 1.0.2.1 layout.
-const IMAGE: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 const MAX_WEATHER_TYPES: usize = 256;
 const MAX_SUBSEASONS: usize = 8;
@@ -111,7 +109,7 @@ fn watchdog() -> &'static Mutex<WatchdogState> {
 }
 
 // ---------------------------------------------------------------------------
-// Title binary layouts (verified against build b99f876b)
+// Title binary layouts (the supported build)
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
@@ -1157,13 +1155,9 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
 /// Installs the dynamic weather and season fixes in the mapped image at `base`
 /// if this build has a weather hook table (`winmac_game::hooks::Hooks::weather`).
 /// Call before the title runs.
-pub fn install(blake3_hex: &str, base: usize) {
+pub fn install(base: usize) {
     if !env_enabled() {
         tracing::debug!("weather: not installed (WINMAC_WEATHER_FIX=1 installs the fixes)");
-        return;
-    }
-    if !blake3_hex.eq_ignore_ascii_case(IMAGE) {
-        tracing::debug!("weather: no hook table for this build");
         return;
     }
     let Some(w) = winmac_game::hooks::hooks().weather else {
@@ -1190,8 +1184,8 @@ pub fn install(blake3_hex: &str, base: usize) {
         ("weather_clock_load", w.weather_clock_load.rva, w.weather_clock_load.entry),
     ];
     for (name, rva, want) in expected {
-        // SAFETY: the table is for this exact image (its BLAKE3 hash), mapped
-        // at `base`, and no title code runs yet.
+        // SAFETY: the image is mapped at `base` and no title code runs yet;
+        // this comparison is what shows the table is this image's.
         let got = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, want.len()) };
         if got != want {
             tracing::warn!(

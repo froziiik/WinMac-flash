@@ -14,6 +14,7 @@ pub mod d3d12x;
 pub mod display;
 pub mod dsp;
 pub(crate) mod dscache;
+pub(crate) mod dsstore;
 #[cfg(windows)]
 pub mod dstorage;
 pub(crate) mod dstorage_zlib;
