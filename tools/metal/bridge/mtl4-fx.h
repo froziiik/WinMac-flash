@@ -45,8 +45,10 @@ static __strong id mtl4_at_pres_c;
 static id<MTLBuffer> mtl4_proj_res_map, mtl4_proj_res_cam;
 static id<MTLTexture> mtl4_proj_res_d, mtl4_proj_res_m;
 
+static void fg_flow_release(void);
 static void mtl4_fg_project_release(void)
 {
+    fg_flow_release();
     if (mtl4_proj_res_map) { defer_unresident(mtl4_proj_res_map); mtl4_proj_res_map = nil; }
     if (mtl4_proj_res_cam) { defer_unresident(mtl4_proj_res_cam); mtl4_proj_res_cam = nil; }
     if (mtl4_proj_res_d) { defer_unresident(mtl4_proj_res_d); mtl4_proj_res_d = nil; }
@@ -134,7 +136,7 @@ static void mtl4_fx_init(void)
         }
         mtl4_at_pres_v = mtl4_make_arg_table(2, 0, 0, NO);
         mtl4_at_pres_f = mtl4_make_arg_table(4, 8, 0, NO);
-        mtl4_at_pres_c = mtl4_make_arg_table(4, 8, 0, NO);
+        mtl4_at_pres_c = mtl4_make_arg_table(6, 8, 0, NO);
         if (!mtl4_at_pres_v || !mtl4_at_pres_f || !mtl4_at_pres_c) return;
 
         id<MTL4CommandQueue> dq4 = [device newMTL4CommandQueue];
@@ -223,6 +225,7 @@ static id<MTLTexture> mtl4_fx4_prepare(
     NSMutableArray **cb_retain) API_AVAILABLE(macos(26.0))
 {
     if (fx4_failed || !mtl4_fx_is_ready || !mtl4_fx_compiler || plane.width > width || plane.height > height) return nil;
+    if (plane.width == width && plane.height == height) return nil; // Nothing to scale: nearest is exact.
     if (fx4_scaler && fx4_iw == plane.width && fx4_ih == plane.height && fx4_ow == width && fx4_oh == height
         && fx4_ifmt == plane.pixelFormat && fx4_ofmt == format)
         return fx4_out;
@@ -519,11 +522,13 @@ static int fg_pass_capture_mtl4(
     return 1;
 }
 
+#include "fg-settle.h"
+
 static BOOL fg_project_encode_mtl4(
     id<MTL4CommandBuffer> cb_fg4, id<MTL4ArgumentTable> at_c, id<MTLBuffer> ubuf, size_t *uused,
     id<MTLTexture> current, id<MTLTexture> previous, id<MTLTexture> ui, id<MTLTexture> dst,
     id<MTLTexture> depth, id<MTLTexture> mv, float sx, float sy, float fov, BOOL reverse,
-    BOOL reset, NSMutableArray *fg_retain) API_AVAILABLE(macos(26.0))
+    BOOL reset, NSMutableArray *fg_retain, BOOL settle) API_AVAILABLE(macos(26.0))
 {
     BOOL valid = fg_project_ready && !reset;
     fg_project_ready = NO;
@@ -542,7 +547,7 @@ static BOOL fg_project_encode_mtl4(
         || (mv.pixelFormat != MTLPixelFormatRG16Float && mv.pixelFormat != MTLPixelFormatRG32Float)
         || !fg_project_match(mv, mv.pixelFormat, w, h, read))
         return NO;
-    if (!fg_project_init(device, depth, mv)) return NO;
+    if (!fg_project_init(device, depth, mv) || (settle && !fg_flow_init(outW, outH))) return NO;
     mtl4_fg_project_sync_residency();
 
     valid = valid && fg_project_previous.w == w && fg_project_previous.h == h
@@ -570,6 +575,7 @@ static BOOL fg_project_encode_mtl4(
     [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
                 visibilityOptions:MTL4VisibilityOptionDevice];
     [ce setArgumentTable:at_c];
+    if (settle) fg_flow_encode(ce, at_c, current, previous);
     [ce setComputePipelineState:fg_camera_pso];
     [at_c setTexture:depth.gpuResourceID atIndex:0];
     [at_c setTexture:mv.gpuResourceID atIndex:1];
@@ -586,7 +592,14 @@ static BOOL fg_project_encode_mtl4(
     [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:shape];
     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                 visibilityOptions:MTL4VisibilityOptionDevice];
-    [ce setComputePipelineState:fg_synthesize_pso];
+    if (settle) {
+        // Flow blocks across and down, luma's scale, and what is on: the flow, the scene check, the swap mode's dot.
+        int32_t flow[4] = { (int32_t)fg_flow_vec[0][0].width, (int32_t)fg_flow_vec[0][0].height, FG_FLOW_DIV, fg_settle_mode() == 2 ? 7 : 3 };
+        [at_c setAddress:fg_flow_field.gpuAddress atIndex:3];
+        [at_c setAddress:fg_flow_scene.gpuAddress atIndex:4];
+        [at_c setAddress:mtl4_pres_push(ubuf, uused, flow, sizeof(flow), fg_retain, NULL) atIndex:5];
+    }
+    [ce setComputePipelineState:settle ? fg_settle_pso : fg_synthesize_pso];
     [at_c setTexture:current.gpuResourceID atIndex:2];
     [at_c setTexture:previous.gpuResourceID atIndex:3];
     [at_c setTexture:ui.gpuResourceID atIndex:4];
@@ -604,6 +617,15 @@ static BOOL fg_project_encode_mtl4(
         [fg_retain addObject:fg_project_camera];
         [fg_retain addObject:fg_project_depth];
         [fg_retain addObject:fg_project_motion];
+        if (settle) {
+            for (int i = 0; i < 2; i++) {
+                [fg_retain addObject:fg_flow_pic[i]];
+                for (int k = 0; k < FG_FLOW_LEVELS; k++) { [fg_retain addObject:fg_flow_level[i][k]]; [fg_retain addObject:fg_flow_vec[i][k]]; }
+            }
+            [fg_retain addObject:fg_flow_field];
+            [fg_retain addObject:fg_flow_scene];
+            [fg_retain addObject:fg_flow_bins];
+        }
     }
     mtl4_rfence_armed = 0;
     mtl4_last_was_render = 0;
@@ -664,6 +686,7 @@ static BOOL present_mtl4_body_impl(
     BOOL disp_reset_fg = NO;
     BOOL disp_risky = NO;
     BOOL disp_projected = NO;
+    BOOL disp_settled = NO;
     float disp_mv_sx = 1.0f, disp_mv_sy = 1.0f;
     int disp_depth_rev = 0;
     double disp_half_dt = 0.0;
@@ -837,7 +860,8 @@ static BOOL present_mtl4_body_impl(
                             }
 
                             BOOL reset_fg = fg_need_reset || fg_snap_reset;
-                            BOOL risky = project && (reset_fg || atomic_load(&fg_motion_hold));
+                            BOOL settle = project && fg_settle_now(); // it takes fast motion too, so the motion guard does not count
+                            BOOL risky = project && (reset_fg || (!settle && atomic_load(&fg_motion_hold)));
                             if (project) {
                                 static int last_risk = -1;
                                 static unsigned notices;
@@ -860,15 +884,18 @@ static BOOL present_mtl4_body_impl(
                             BOOL projected = project && !risky && fg_project_encode_mtl4(
                                 cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fgubuf, &fguused,
                                 cur_c, prev_c, src, out_c, fg_depth_r32f, fg_motion_snap,
-                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain);
+                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain, settle);
                             if (!projected) {
                                 fg_project_ready = NO;
                                 fg4.colorTexture = cur_c;
                                 fg4.prevColorTexture = prev_c;
                                 fg4.depthTexture = fg_depth_r32f;
                                 fg4.motionTexture = fg_motion_snap;
-                                fg4.uiTexture = split ? src : nil;
-                                fg4.uiTextureComposited = split;
+                                // The cache keys on UI format. Unsplit entries never bind UI.
+                                if (split) {
+                                    fg4.uiTexture = src;
+                                    fg4.uiTextureComposited = YES;
+                                }
                                 fg4.outputTexture = out_c;
                                 fg4.motionVectorScaleX = mv_sx;
                                 fg4.motionVectorScaleY = mv_sy;
@@ -881,14 +908,22 @@ static BOOL present_mtl4_body_impl(
                                 fg4.aspectRatio = (float)out_w / (float)out_h;
                                 fg4.shouldResetHistory = reset_fg || fg_was_projected;
                                 fg4.depthReversed = fg_snap_depth_rev ? YES : NO;
-                                fg4.fence = mtl4_rfence_armed ? mtl4_rfence : mtl4_fence;
+                                mtl4_sync_before_fx(cb_fg4);
+                                fg4.fence = mtl4_fence;
                                 [fg4 encodeToCommandBuffer:cb_fg4];
                                 fg4.colorTexture = nil; fg4.prevColorTexture = nil;
                                 fg4.depthTexture = nil; fg4.motionTexture = nil;
-                                fg4.uiTexture = nil; fg4.outputTexture = nil;
+                                if (split) fg4.uiTexture = nil;
+                                fg4.outputTexture = nil;
                                 mtl4_need_queue_bar = 1;
                                 mtl4_rfence_armed = 0;
                                 mtl4_last_was_render = 0;
+                            } else if (settle) {
+                                static dispatch_once_t m4_settle_notice;
+                                dispatch_once(&m4_settle_notice, ^{
+                                    fprintf(stderr, "winmac_metal: FG settle active (mtl4, %lux%lu to %lux%lu%s)\n", (unsigned long)in_w, (unsigned long)in_h,
+                                            (unsigned long)out_w, (unsigned long)out_h, fg_settle_mode() == 2 ? ", swapped every 8 s" : "");
+                                });
                             } else if (!fg_was_projected) {
                                 static dispatch_once_t m4_proj_notice;
                                 dispatch_once(&m4_proj_notice, ^{
@@ -964,6 +999,7 @@ static BOOL present_mtl4_body_impl(
                             disp_reset_fg = reset_fg;
                             disp_risky = risky;
                             disp_projected = projected;
+                            disp_settled = projected && settle;
                             disp_mv_sx = mv_sx;
                             disp_mv_sy = mv_sy;
                             disp_depth_rev = fg_snap_depth_rev;
@@ -1121,12 +1157,14 @@ static BOOL present_mtl4_body_impl(
         [ienc setArgumentTable:at_f atStages:MTLRenderStageFragment];
         id<MTLRenderPipelineState> guard_pso = split ? fg_guard_split_pipeline : fg_guard_pipeline;
         id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
-        if (guard_pso && !disp_reset_fg && (!split || src)) {
+        if (guard_pso && !disp_reset_fg && !disp_settled && (!split || src)) {
             BOOL edge = edge_pso && disp_risky && !disp_projected && disp_depth_tex && disp_motion_tex;
-            uint32_t linear = (filter == 1);
-            [ienc setRenderPipelineState:edge ? edge_pso : guard_pso];
-            if (edge) {
-                float params[4] = { disp_mv_sx, disp_mv_sy, (float)disp_depth_rev, 0.0f };
+            id<MTLRenderPipelineState> moved = split ? fg_moved_split_pipeline : fg_moved_pipeline;
+            if (!disp_depth_tex || !disp_motion_tex) moved = nil;
+            uint32_t linear = filter != 0; // MetalFX too: read nearest, the frames around it press their pixel steps into the scaled one
+            [ienc setRenderPipelineState:moved ?: edge ? edge_pso : guard_pso];
+            if (edge || moved) {
+                float params[4] = { disp_mv_sx, disp_mv_sy, (float)disp_depth_rev, edge ? 1.0f : 0.0f };
                 [at_f setTexture:disp_motion_tex.gpuResourceID atIndex:3];
                 [at_f setTexture:disp_depth_tex.gpuResourceID atIndex:4];
                 if (split) [at_f setTexture:src.gpuResourceID atIndex:5];
@@ -1134,7 +1172,7 @@ static BOOL present_mtl4_body_impl(
                 [disp_i_retain addObject:disp_depth_tex];
                 [disp_i_retain addObject:disp_motion_tex];
                 static dispatch_once_t m4_edge_notice;
-                dispatch_once(&m4_edge_notice, ^{
+                if (edge) dispatch_once(&m4_edge_notice, ^{
                     fprintf(stderr, "winmac_metal: FG motion edge guard active (mtl4)\n");
                 });
             } else if (split) {
@@ -1189,7 +1227,8 @@ static BOOL present_mtl4_body_impl(
         }];
         if (!disp_bail_hold && spacing_enabled()) {
             int was_slow = spacing_slow;
-            spacing_slow = spacing_active(was_slow && !disp_reset_fg, fg_ema_dt);
+            if (disp_reset_fg) spacing_state = (SpacingGate){0};
+            spacing_slow = spacing_gate(&spacing_state, fg_ema_dt, spacing_gpu());
             if (spacing_slow) {
                 disp_half_dt = spacing_pair(drawable_interp, drawable, frame_id, fg_ema_dt, disp_reset_fg || !was_slow);
                 fg_pace_dt = disp_half_dt;
@@ -1338,6 +1377,7 @@ static BOOL present_mtl4_body_impl(
 
     if (!fg_paced_real && spacing_slow) {
         spacing_slow = 0;
+        spacing_state = (SpacingGate){0};
         os_unfair_lock_lock(&spacing_lock);
         spacing_delay(&spacing, 0, 1);
         os_unfair_lock_unlock(&spacing_lock);
