@@ -816,6 +816,9 @@ pub fn run(
     // (`WINMAC_RAIN_FIX=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::title_fixes::install(image.base()) };
+    // Opt-in: less contention on the title's lock, job queue and frame allocator (`WINMAC_SPIN_FIXES=1`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::spin_fixes::install(image.base()) };
     // Opt-in supported-build instance handle-table guard & lookup fix (`WINMAC_HANDLE_FIX=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::handle_table::install(image.base()) };

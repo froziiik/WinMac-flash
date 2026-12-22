@@ -32,6 +32,7 @@ mod tables;
 #[cfg(any(windows, target_os = "macos"))]
 mod translate;
 mod handle_table;
+mod spin_fixes;
 mod title_fixes;
 #[cfg(windows)]
 mod weather;
