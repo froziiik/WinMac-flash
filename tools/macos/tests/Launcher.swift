@@ -586,9 +586,15 @@ struct LauncherTests {
             let mode = try run(launch)
             precondition(mode == expected + "\n")
         }
+        // A label keeps the colons after the first one (the 16:10 choice once showed as "10, fills a MacBook screen)").
+        let wide = quick.first { $0.id == "WINMAC_OUTPUT" }!.choices.first { $0.0 == "1728x1080" }!
+        precondition(wide.1 == "1728 × 1080 (16:10, fills a MacBook screen)")
+        // Both 16:10 sizes run on Series S too; the 16:9 sizes above 1920 × 1080 are Series X sizes.
+        var sx = Settings(); precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("1728x1080") && !sx.supportsOutput("2560x1440"))
+        sx.values["WINMAC_CONSOLE"] = "series-x"; precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("2560x1440"))
         let percentages = renderQuality.choices.map(\.0).filter { $0.hasSuffix("%") }
-        precondition(percentages == (50...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
-        for override in ["quality", "50%", "57%", "60%", "66%"] {
+        precondition(percentages == (44...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
+        for override in ["quality", "44%", "50%", "57%", "60%", "66%"] {
             settings.values[renderQuality.id] = override
             let explicit = try run(settings.process(root: repo))
             precondition(explicit == override + "\n")

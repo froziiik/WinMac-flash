@@ -18,7 +18,7 @@ LC_ALL=C grep -Eoh 'WINMAC_[A-Z0-9_]+|WINEMSYNC' \
     tools/macos/launcher/CommunityModel.swift \
     tools/macos/sets/16gb.txt docs/{tuning,macos,macos-arm64}.md winmac.example.toml |
     LC_ALL=C sort -u > "$bundle/Resources/switches.txt"
-cp "$src/update.sh" "$bundle/Resources/"
+cp "$src"/{update.sh,mirror-update.sh,mirrors.txt,release-signers.txt} "$bundle/Resources/"
 cp "$src/Info.plist" "$bundle/"
 plutil -replace CFBundleShortVersionString -string "$version" "$bundle/Info.plist"
 mv -f "$work/WinMac" "$bundle/MacOS/"

@@ -47,7 +47,8 @@ static void replay_draw(id<MTLCommandBuffer> commands, id<MTLRenderPipelineState
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (barrier) [encoder waitForFence:barrier beforeStages:MTLRenderStageFragment];
-    if (fit) set_picture_viewport(encoder, picture_viewport(target.width, target.height, YES));
+    id<MTLTexture> shown = inputs[@"current"];
+    if (fit) set_picture_viewport(encoder, picture_viewport(target.width, target.height, YES, shown.width, shown.height));
     [encoder setRenderPipelineState:state];
     [encoder setFragmentTexture:inputs[guard ? @"middle" : @"current"] atIndex:0];
     if (guard) {

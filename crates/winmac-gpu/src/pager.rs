@@ -228,18 +228,139 @@ fn record_base_budgets(t: &Title, current: u64) {
     BUDGET_BASE.store(current, Ordering::Release);
 }
 
+#[cfg(any(windows, test))]
+const ELASTIC_SHRINK_STEP: u64 = 64 << 20;
+#[cfg(any(windows, test))]
+const ELASTIC_GROW_STEP: u64 = 32 << 20;
+#[cfg(any(windows, test))]
+const ELASTIC_GROW_HEADROOM: u64 = 256 << 20;
+#[cfg(any(windows, test))]
+const ELASTIC_MIN_FLOOR: u64 = 512 << 20;
+#[cfg(any(windows, test))]
+const ELASTIC_LIVE_CUSHION: u64 = 128 << 20;
+/// The most the elastic budget takes off the baseline (`WINMAC_ELASTIC_CUT_MB`).
+#[cfg(any(windows, test))]
+const ELASTIC_CUT: u64 = 512 << 20;
+/// This much cut is judged: did the device's use fall with it?
+#[cfg(any(windows, test))]
+const ELASTIC_JUDGE_CUT: u64 = 256 << 20;
+/// Frames from the last such cut to the look at the use: the title lets go of its pages over some frames.
+#[cfg(any(windows, test))]
+const ELASTIC_JUDGE_AFTER: u64 = 90;
+/// Frames without cuts after ones that freed little.
+#[cfg(any(windows, test))]
+const ELASTIC_HOLD: u64 = 1800;
+
+#[cfg(windows)]
+fn elastic_budget_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_ELASTIC_STREAM_BUDGET").as_deref() != Ok("0"))
+}
+
+#[cfg(windows)]
+fn elastic_cut() -> u64 {
+    static CUT: OnceLock<u64> = OnceLock::new();
+    *CUT.get_or_init(|| {
+        let asked = std::env::var("WINMAC_ELASTIC_CUT_MB").ok();
+        asked.and_then(|v| v.trim().parse::<u64>().ok()).map_or(ELASTIC_CUT, |mb| mb.min(1 << 20) << 20)
+    })
+}
+
+/// Whether cuts of the stream pool bring the device's use down. On a 16 GB Mac the use can stand over the target for a
+/// whole session because of memory no cut frees (title memory wrapped for Metal and not resident); a pool cut on and on
+/// then only starves the title. So each [`ELASTIC_JUDGE_CUT`] of cuts is judged after [`ELASTIC_JUDGE_AFTER`] frames, and
+/// when the use fell by less than a quarter of it, the pool grows back and no cut comes for [`ELASTIC_HOLD`] frames.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct CutJudge {
+    /// Bytes cut since the use below was read.
+    cut: u64,
+    /// The device's use before the first of them.
+    used: u64,
+    /// The frame to judge them in, once there are enough.
+    judge_at: Option<u64>,
+    /// No cuts before this frame.
+    hold_until: u64,
+}
+
+#[cfg(any(windows, test))]
+impl CutJudge {
+    /// Whether the budget may be cut in `frame`; with the judged cut and what the use fell by when that ends it.
+    fn look(&mut self, frame: u64, used: u64) -> (bool, Option<(u64, u64)>) {
+        if frame < self.hold_until {
+            return (false, None);
+        }
+        let Some(at) = self.judge_at else { return (true, None) };
+        if frame < at {
+            return (false, None);
+        }
+        let (cut, fell) = (self.cut, self.used.saturating_sub(used));
+        *self = Self::default();
+        if fell < cut / 4 {
+            self.hold_until = frame + ELASTIC_HOLD;
+            return (false, Some((cut, fell)));
+        }
+        (true, None)
+    }
+
+    /// `bytes` were cut in `frame`, with the device's use at `used`.
+    fn note(&mut self, frame: u64, used: u64, bytes: u64) {
+        if self.cut == 0 {
+            self.used = used;
+        }
+        self.cut += bytes;
+        if self.cut >= ELASTIC_JUDGE_CUT {
+            self.judge_at = Some(frame + ELASTIC_JUDGE_AFTER);
+        }
+    }
+
+    fn holds(&self, frame: u64) -> bool {
+        frame < self.hold_until
+    }
+}
+
+/// Computes the next elastic stream-pool budget given the baseline `base`,
+/// current pool budget `current`, live title stream usage `title_used`, and
+/// Metal device usage `dev_used` vs governor `target`.
+///
+/// Keeps a 128 MiB streaming cushion above `title_used` (clamped to `base`).
+/// If `current` was shrunk during a temporary low-usage dip and `title_used`
+/// later rises, lifts `current` back up to the live floor even while
+/// `dev_used` remains near or over `target` so streaming cannot lock out.
+/// Never cuts more than `cut` off `base`.
+#[cfg(any(windows, test))]
+fn next_elastic_budget(base: u64, current: u64, title_used: u64, dev_used: u64, target: u64, cut: u64) -> u64 {
+    let live_floor = title_used.saturating_add(ELASTIC_LIVE_CUSHION).min(base) & !0xFFFF;
+    let floor = ELASTIC_MIN_FLOOR
+        .min(base)
+        .max((base / 2) & !0xFFFF)
+        .max(base.saturating_sub(cut) & !0xFFFF)
+        .max(live_floor);
+    if current < floor {
+        return floor;
+    }
+    if dev_used > target {
+        current.saturating_sub(ELASTIC_SHRINK_STEP).max(floor) & !0xFFFF
+    } else if dev_used.saturating_add(ELASTIC_GROW_HEADROOM) <= target && current < base {
+        current.saturating_add(ELASTIC_GROW_STEP).min(base) & !0xFFFF
+    } else {
+        current
+    }
+}
+
 /// Adjusts the title's stream pool budget elastically based on Metal governor
 /// headroom so the title throttles streaming before hitting macOS working-set
 /// limits, and steps back up smoothly once headroom recovers.
+/// Set `WINMAC_ELASTIC_STREAM_BUDGET=0` to disable elastic shrinking while
+/// keeping `WINMAC_METAL_GOVERNOR=1` texture/RT eviction active.
 #[cfg(windows)]
 pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
-    const SHRINK_STEP: u64 = 64 << 20;
-    const GROW_STEP: u64 = 32 << 20;
-    const GROW_HEADROOM: u64 = 256 << 20;
-    const MIN_FLOOR: u64 = 512 << 20;
     const GROW_EVERY_FRAMES: u64 = 30;
     const SHRINK_EVERY_FRAMES: u64 = 5;
 
+    if !elastic_budget_enabled() {
+        return;
+    }
     let base = BUDGET_BASE.load(Ordering::Acquire);
     if base == 0 || target == 0 {
         return;
@@ -247,29 +368,40 @@ pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
     let Some(t) = TITLE.get() else {
         return;
     };
-    let last = LAST_BUDGET_FRAME.load(Relaxed);
-    let over = used > target;
-    let interval = if over { SHRINK_EVERY_FRAMES } else { GROW_EVERY_FRAMES };
-    if frame < last.saturating_add(interval) {
-        return;
-    }
-    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    // SAFETY: the title's pool budget and live stream usage, eight bytes each in its mapped image.
     let current = unsafe { (t.budget as *const u64).read_volatile() };
-    let floor = MIN_FLOOR.min(base).max((base / 2) & !0xFFFF);
-    let next = if over {
-        if current <= floor {
-            return;
-        }
-        current.saturating_sub(SHRINK_STEP).max(floor) & !0xFFFF
-    } else if used.saturating_add(GROW_HEADROOM) <= target && current < base {
-        current.saturating_add(GROW_STEP).min(base) & !0xFFFF
-    } else {
-        return;
-    };
+    let title_used = unsafe { (t.used as *const u64).read_volatile() };
+    static JUDGE: Mutex<CutJudge> = Mutex::new(CutJudge { cut: 0, used: 0, judge_at: None, hold_until: 0 });
+    let mut judge = JUDGE.lock().unwrap_or_else(|e| e.into_inner());
+    let (may_cut, freed_little) = judge.look(frame, used);
+    if let Some((cut, fell)) = freed_little {
+        tracing::info!(
+            "streamed memory: {} MiB less budget brought Metal's use down by {} MiB only: the budget grows back, no cuts for {ELASTIC_HOLD} frames",
+            cut >> 20,
+            fell >> 20
+        );
+    }
+    let mut next = next_elastic_budget(base, current, title_used, used, target, elastic_cut());
+    if next < current && !may_cut {
+        next = if judge.holds(frame) { current.saturating_add(ELASTIC_GROW_STEP).min(base) & !0xFFFF } else { current };
+    }
     if next == current {
         return;
     }
+    let live_floor = title_used.saturating_add(ELASTIC_LIVE_CUSHION).min(base) & !0xFFFF;
+    let rescue = current < live_floor;
+    if !rescue {
+        let last = LAST_BUDGET_FRAME.load(Relaxed);
+        let interval = if next < current { SHRINK_EVERY_FRAMES } else { GROW_EVERY_FRAMES };
+        if frame < last.saturating_add(interval) {
+            return;
+        }
+    }
     LAST_BUDGET_FRAME.store(frame, Relaxed);
+    if next < current {
+        judge.note(frame, used, current - next);
+    }
+    drop(judge);
     let cats = *BASE_CATEGORIES.lock().unwrap_or_else(|e| e.into_inner());
     let _lock = Locked::take();
     for (i, &base_cat) in cats.iter().enumerate() {
@@ -2280,5 +2412,70 @@ mod tests {
         reset_refusal_spin();
         assert_eq!(refusal_backoff(note_refusal(kind, epoch + 1)), RefusalBackoff::Spin);
         reset_refusal_spin();
+    }
+
+    #[test]
+    fn elastic_budget_lifts_out_of_low_water_ratchet_and_recovers() {
+        const MIB: u64 = 1 << 20;
+        const WHOLE: u64 = u64::MAX;
+        let base = 3977 * MIB;
+        let target = 11_100 * MIB;
+        let over = target + 200 * MIB;
+        let near_target = target - 100 * MIB; // under target, but inside 256 MiB GROW_HEADROOM
+        let clear = target - 300 * MIB;
+
+        // 1. Over target, shrinks in 64 MiB steps and stops at live_floor (title_used + 128 MiB).
+        let mut cur = base;
+        for _ in 0..40 {
+            cur = next_elastic_budget(base, cur, 2500 * MIB, over, target, WHOLE);
+        }
+        assert_eq!(cur, (2500 + 128) * MIB);
+
+        // 2. Low-water ratchet recovery: shrunk to base/2 during a quiet 1500 MiB dip,
+        // then live usage climbs to 2200 MiB while still over target (and also near target).
+        let shrunk = (base / 2) & !0xFFFF;
+        assert_eq!(next_elastic_budget(base, shrunk, 1500 * MIB, over, target, WHOLE), shrunk);
+        assert_eq!(next_elastic_budget(base, shrunk, 2200 * MIB, over, target, WHOLE), (2200 + 128) * MIB);
+        assert_eq!(next_elastic_budget(base, shrunk, 2200 * MIB, near_target, target, WHOLE), (2200 + 128) * MIB);
+
+        // 3. Never exceeds base even when title_used + 128 MiB > base.
+        assert_eq!(next_elastic_budget(base, shrunk, base - 32 * MIB, over, target, WHOLE), base);
+
+        // 4. Steps back up by 32 MiB toward base once headroom exceeds 256 MiB.
+        assert_eq!(next_elastic_budget(base, 2500 * MIB, 2000 * MIB, clear, target, WHOLE), 2532 * MIB);
+
+        // 5. A capped cut ends at its cap, and never over the live floor.
+        let mut cur = base;
+        for _ in 0..40 {
+            cur = next_elastic_budget(base, cur, 2500 * MIB, over, target, ELASTIC_CUT);
+        }
+        assert_eq!(cur, base - 512 * MIB);
+        assert_eq!(next_elastic_budget(base, cur, 3400 * MIB, over, target, ELASTIC_CUT), (3400 + 128) * MIB);
+    }
+
+    #[test]
+    fn cuts_that_free_little_stop_and_ones_that_free_enough_go_on() {
+        const MIB: u64 = 1 << 20;
+        let used = 11_400 * MIB;
+        for (fell, goes_on) in [(0, false), (46 * MIB, false), (63 * MIB, false), (64 * MIB, true), (256 * MIB, true)] {
+            let mut judge = CutJudge::default();
+            for frame in [10, 15, 20] {
+                assert_eq!(judge.look(frame, used), (true, None));
+                judge.note(frame, used, 64 * MIB);
+            }
+            assert_eq!(judge.look(25, used), (true, None), "less than 256 MiB is not judged");
+            judge.note(25, used - 10 * MIB, 64 * MIB);
+            assert_eq!(judge.look(26, used), (false, None), "waits for the title to let go");
+            assert_eq!(judge.look(114, used), (false, None));
+            let said = (!goes_on).then_some((256 * MIB, fell));
+            assert_eq!(judge.look(115, used - fell), (goes_on, said), "fell {} MiB", fell / MIB);
+            assert_eq!(judge.holds(115), !goes_on);
+            assert_eq!(judge.look(115 + ELASTIC_HOLD - 1, used), (goes_on, None));
+            assert_eq!(judge.look(115 + ELASTIC_HOLD, used), (true, None), "cuts again after the hold");
+        }
+        // More use after the cuts is no fall.
+        let mut judge = CutJudge::default();
+        judge.note(1, used, ELASTIC_JUDGE_CUT);
+        assert_eq!(judge.look(1 + ELASTIC_JUDGE_AFTER, used + MIB), (false, Some((256 * MIB, 0))));
     }
 }

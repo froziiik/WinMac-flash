@@ -115,11 +115,12 @@ To quit: the game's own menu, or close the window. If it hangs:
 
 ## Tuning
 
-- **F10** (fn+F10) opens the settings menu over the game. Every change is saved at once to `settings.ini`, inside
-  the Wine prefix: `target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/data/<title id>/settings.ini`.
+- **F10** (fn+F10) opens the settings menu over the game. Every change is saved at once to `settings.ini`, in the
+  saves folder that every Wine prefix shares: `~/Library/Application Support/WinMac/Saves/<title id>/settings.ini`
+  (`tools/macos/saves-folder.sh path` prints it; `WINMAC_SAVES_FOLDER=0` keeps the old place inside the Wine prefix).
   You can also edit that file before a start; `docs/tuning.md` lists every key.
 - Any `WINMAC_*` variable put in front of a launcher wins over the launcher's default and over `settings.ini`.
-- Crashes are noted in `.../winmac/data/<title id>/crashes.log`; a `play-logged.sh` log has the rest.
+- Crashes are noted in `<saves folder>/<title id>/crashes.log`; a `play-logged.sh` log has the rest.
 - Sound that stutters or crackles: run with `WINMAC_AUDIO_DIAG=1` and a kept log, then read it with the table in
   `docs/macos.md` ("Reading a stuttering run"). `mixer_hz` under 187 is the mixer held back; `ran dry` lines that keep
   coming are the output buffer, for which `WINMAC_AUDIO_CUSHION_MS=20` is the switch to try (it adds 20 ms of latency).

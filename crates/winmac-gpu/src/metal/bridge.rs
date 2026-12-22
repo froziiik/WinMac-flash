@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 36;
+pub(crate) const ABI: u64 = 40;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +58,7 @@ pub(crate) enum Call {
     VmRemap = 27,
     VmDetach = 28,
     HostMemory = 29,
+    HdrDisplay = 30,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -342,6 +343,22 @@ pub(crate) struct PresentArgs {
     /// counter's shader rows).
     pub(crate) pipes_left: u64,
     pub(crate) pipes_done: u64,
+    /// 1 when `texture` is the title's HDR10 plane (BT.2020 PQ): shown as it is
+    /// on the HDR10 layer; 0 for an SDR picture (`WINMAC_HDR`, `crate::hdr`).
+    pub(crate) pq: u64,
+}
+
+/// `hdr_display`'s (entry 30): what HDR10 output can show, in nits; `on` 0 for
+/// SDR (`WINMAC_HDR` unset, or no screen with headroom). Decided once in the library.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct DisplayArgs {
+    pub(crate) on: u64,
+    pub(crate) max_nits: f64,
+    pub(crate) paper_white: f64,
+    /// The screens' headroom over SDR white now and at most (`NSScreen`).
+    pub(crate) headroom_now: f64,
+    pub(crate) headroom_most: f64,
 }
 
 /// `resident`'s: the buffer wrapped without residency that is to be resident.
@@ -377,6 +394,10 @@ pub(crate) const ONLY_CACHED: u64 = 1 << 32;
 /// Set in `Call::Pipeline`'s `kind`: convert DXIL to Metal IR (`.ir` cache)
 /// only, without compiling a PSO.
 pub(crate) const WARM_IR_ONLY: u64 = 1 << 33;
+/// `GraphicsArgs::kind` flag: the bridge's wire coverage fragment program in place of the title's
+/// (`WINMAC_WIRE_OVERLAY`, tools/metal/bridge/wire-overlay.h); not cached in binary archives.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const WIRE_OVERLAY: u64 = 1 << 34;
 
 #[repr(C)]
 pub(crate) struct PipelineArgs {
@@ -528,6 +549,7 @@ pub(crate) struct SamplerArgs {
     pub(crate) anisotropy: u64,
     pub(crate) lod_min: u64,
     pub(crate) lod_max: u64,
+    pub(crate) lod_bias: u64,
     pub(crate) border: u64,
     pub(crate) normalized: u64,
     pub(crate) ok: u64,

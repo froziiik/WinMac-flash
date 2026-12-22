@@ -1,6 +1,7 @@
-//! Opt-in virtual-4K UI and pause-map coordinate scaling (`WINMAC_VIRTUAL_4K_UI=1`)
+//! Virtual-4K UI and pause-map coordinate scaling (`WINMAC_VIRTUAL_4K_UI`)
 //! when `WINMAC_OUTPUT` selects a non-4K display mode (such as `2560x1440` or
-//! `1920x1080`). Off unless explicitly enabled.
+//! `1920x1080`). On by default on the Series X profile, whose UI is laid out for
+//! `3840x2160`; off by default on Series S. `1` and `0` set it either way.
 //!
 //! When the title outputs below `3840x2160`, its Scaleform UI (`SM_NoScale` +
 //! `Align_TopLeft` + hardcoded `Viewport::Scale = 1.0`) renders oversized
@@ -24,7 +25,7 @@
 //! Wine. Offsets and pre-patch bytes come from the title profile's `[virtual_ui]`
 //! (`winmac_game::profile::VirtualUi`), else from [`built_in`].
 
-/// The switch. Off unless set to `1` alongside a non-4K `WINMAC_OUTPUT`.
+/// The switch, for a non-4K `WINMAC_OUTPUT`: `1` on, `0` off, unset follows the console profile (on for Series X).
 pub const SWITCH: &str = "WINMAC_VIRTUAL_4K_UI";
 
 /// Virtual layout dimensions authored by the title's UI.
@@ -124,9 +125,15 @@ fn rel(to: u32, next: u32) -> [u8; 4] {
     to.wrapping_sub(next).to_le_bytes()
 }
 
-/// Whether `WINMAC_VIRTUAL_4K_UI` is enabled and `output` is non-4K.
-pub fn wanted(switch_value: Option<&str>, output: (u32, u32)) -> bool {
-    switch_value.map(str::trim) == Some("1") && output != (VIRTUAL_W, VIRTUAL_H)
+/// Whether the virtual-4K UI is wanted at a non-4K `output`: `WINMAC_VIRTUAL_4K_UI` decides when it is `1` or
+/// `0`; otherwise the Series X profile takes it, since its UI is laid out for `3840x2160` and is too large below.
+pub fn wanted(switch_value: Option<&str>, output: (u32, u32), series_x: bool) -> bool {
+    let on = match switch_value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => series_x,
+    };
+    on && output != (VIRTUAL_W, VIRTUAL_H)
 }
 
 fn ranges_overlap(a: (u32, usize), b: (u32, usize)) -> bool {
@@ -459,12 +466,17 @@ mod tests {
     }
 
     #[test]
-    fn wanted_only_when_switch_is_1_and_non_4k() {
-        assert!(!wanted(None, (2560, 1440)));
-        assert!(!wanted(Some("0"), (2560, 1440)));
-        assert!(!wanted(Some("1"), (3840, 2160)));
-        assert!(wanted(Some("1"), (2560, 1440)));
-        assert!(wanted(Some(" 1 "), (1920, 1080)));
+    fn wanted_follows_the_switch_else_the_console_and_never_at_4k() {
+        assert!(!wanted(None, (2560, 1440), false));
+        assert!(!wanted(Some("0"), (2560, 1440), false));
+        assert!(!wanted(Some("1"), (3840, 2160), false));
+        assert!(wanted(Some("1"), (2560, 1440), false));
+        assert!(wanted(Some(" 1 "), (1920, 1080), false));
+        // Series X: on by itself below 4K, and `0` still turns it off.
+        assert!(wanted(None, (2560, 1440), true));
+        assert!(wanted(Some(""), (1920, 1080), true));
+        assert!(!wanted(Some("0"), (2560, 1440), true));
+        assert!(!wanted(None, (3840, 2160), true));
     }
 
     #[test]

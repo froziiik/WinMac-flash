@@ -330,19 +330,60 @@ pub(crate) fn waiting() -> u64 {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Listed for an early start in later runs from its first use, made or
     // not: one a run never got made is the one it should start early.
-    if !p.used.swap(true, Ordering::Relaxed) {
+    // Once set, used stays true. Racing first callers still need the swap
+    // to elect one notifier. The OnceLocks publish the actual pipeline.
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
         #[cfg(feature = "diagnostics")]
         log("used", &p.key, String::new);
     }
     if p.made.get().is_none() {
         start(p, true);
-        wait(p, crate::frame::current());
+        let frame = crate::frame::current();
+        if let Some(allowance) = compute_wait(p) {
+            wait_compute(&COMPUTE_WAITS, p, frame, allowance);
+        } else {
+            wait(p, frame);
+        }
         if p.made.get().is_none() {
             PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// A separate wait budget for compute passes feeding later passes, such as
+/// skinning and blendshapes. Zero retains the shared pipeline budget.
+fn compute_wait(p: &Pending) -> Option<Duration> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    if p.graphics.is_some() || p.screen || !crate::metal::on() {
+        return None;
+    }
+    let ms = *MS.get_or_init(|| {
+        std::env::var("WINMAC_COMPUTE_WAIT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(100)
+    });
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+static COMPUTE_WAITS: Mutex<(u64, Duration)> = Mutex::new((0, Duration::ZERO));
+
+fn wait_compute(waits: &Mutex<(u64, Duration)>, p: &Pending, frame: u64, allowance: Duration) {
+    // Serialize accounting so concurrent recording threads share one allowance.
+    let mut spent = waits.lock().unwrap_or_else(|e| e.into_inner());
+    if frame < spent.0 || p.made.get().is_some() {
+        return;
+    }
+    if frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    }
+    let left = allowance.saturating_sub(spent.1);
+    // A sub-millisecond wait can take a whole Wine timer tick.
+    if left >= Duration::from_millis(1) {
+        spent.1 += wait_made(p, left);
+    }
 }
 
 /// The Metal pipeline (`WINMAC_GPU=metal`), queued on first use and waited for
@@ -443,6 +484,10 @@ fn wait(p: &Pending, frame: u64) {
     if left.is_zero() {
         return;
     }
+    WAITED_US.fetch_add(wait_made(p, left).as_micros() as u64, Ordering::Relaxed);
+}
+
+fn wait_made(p: &Pending, left: Duration) -> Duration {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -456,7 +501,7 @@ fn wait(p: &Pending, frame: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    started.elapsed()
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the
@@ -542,7 +587,14 @@ fn queue(p: Arc<Pending>, now: bool) {
         return;
     }
     let (lock, work) = &QUEUES[kind];
-    lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)].push_back(p);
+    let prioritize = now && compute_wait(&p).is_some();
+    let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if prioritize {
+        queues[0].push_front(p);
+    } else {
+        queues[usize::from(!now)].push_back(p);
+    }
+    drop(queues);
     work.notify_one();
 }
 
@@ -639,6 +691,31 @@ mod tests {
         assert_eq!(live_budget(true, false, 500, true, BURST_QUEUE + 1, None), Duration::from_millis(COMPUTE_BURST_MS));
         assert_eq!(live_budget(true, true, 501, false, 1, None), Duration::from_millis(GRAPHICS_BURST_MS));
         assert_eq!(live_budget(true, false, 501, false, 1, None), Duration::from_millis(COMPUTE_BURST_MS));
+    }
+
+    #[test]
+    fn pending_compute_passes_share_one_wait_allowance_per_frame() {
+        let waits = Mutex::new((0, Duration::ZERO));
+        let first = Pending::new(Vec::new(), None, &[]);
+        let second = Pending::new(Vec::new(), None, &[]);
+        let allowance = Duration::from_millis(10);
+
+        wait_compute(&waits, &first, 7, allowance);
+        let spent = waits.lock().unwrap().1;
+        assert!(spent >= allowance);
+        assert!(first.made.get().is_none());
+
+        wait_compute(&waits, &second, 7, allowance);
+        assert_eq!(*waits.lock().unwrap(), (7, spent));
+
+        assert!(second.made.set(None).is_ok());
+        wait_compute(&waits, &second, 8, allowance);
+        assert_eq!(*waits.lock().unwrap(), (7, spent));
+
+        wait_compute(&waits, &first, 8, allowance);
+        let (frame, spent) = *waits.lock().unwrap();
+        assert_eq!(frame, 8);
+        assert!(spent >= allowance);
     }
 
     /// An early start is queued once; a draw waiting for it puts it ahead,

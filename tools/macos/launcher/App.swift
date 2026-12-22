@@ -92,6 +92,12 @@ struct Launcher: View {
                     Text("Support").bold()
                 }.padding(.horizontal, 12).padding(.bottom, 4)
                 VStack(spacing: 6) {
+                    Link(destination: URL(string: "https://buymeacoffee.com/sahib453")!) {
+                        Label("Buy Me a Coffee", systemImage: "cup.and.saucer.fill").font(.headline)
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity).frame(height: 44)
+                            .background(Color(red: 1, green: 0.867, blue: 0), in: RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(.plain).help("Buy the maintainer a coffee")
                     Link(destination: URL(string: "https://github.com/sponsors/sahib453")!) {
                         Label("GitHub Sponsors", systemImage: "heart.fill").font(.headline).foregroundStyle(.white)
                             .frame(maxWidth: .infinity).frame(height: 44)
@@ -123,11 +129,18 @@ struct Launcher: View {
                     HStack {
                         if updater.installing {
                             ProgressView().controlSize(.small)
-                            Text("Installing \(release.tag_name)… Keep WinMac open.")
+                            Text(release.mirror == nil ? "Installing \(release.tag_name)… Keep WinMac open."
+                                 : "Building \(release.tag_name) from the mirror (a few minutes)… Keep WinMac open.")
                         } else {
                             Text("WinMac \(release.tag_name) is available.").bold()
+                            if release.mirror != nil {
+                                Text("From the mirror, as GitHub didn’t answer.").foregroundStyle(.secondary)
+                            }
                             Spacer()
-                            Link("Release notes", destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            if release.mirror == nil {
+                                Link("Release notes",
+                                     destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            }
                             Button("Later") { updater.available = nil }
                             Button("Update & Restart") { updater.install() }
                                 .buttonStyle(.borderedProminent)
@@ -314,6 +327,26 @@ struct Launcher: View {
                 path("Game folder", s.settings.folder, "folder")
                 path("Optional title profile", s.settings.profile, "toml")
                 Text("Choosing an executable sets the game folder to its parent. For nested executables, choose the game’s root folder separately.").foregroundStyle(.secondary)
+            }
+            heading("Saves")
+            Panel {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Saves folder").bold()
+                        Text(s.savesFolder.path).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(s.savesFolder.path)
+                    }
+                    Spacer()
+                    Button("Show in Finder") {
+                        try? fm.createDirectory(at: s.savesFolder, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(s.savesFolder)
+                    }
+                    if !s.savesDefault { Button("Use default") { s.resetSavesFolder() }.disabled(s.running) }
+                    Button("Change…") { s.chooseSavesFolder() }.disabled(s.running)
+                }
+                Text(s.savesShared
+                     ? "Saves, in-game settings and controls, shared by Rosetta 2 and Native ARM64 Wine. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder."
+                     : "WINMAC_DATA_DIR, WINMAC_SAVES_FOLDER=0 or data_dir in winmac.toml keeps saves elsewhere, so this folder is not used.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
