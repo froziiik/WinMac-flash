@@ -1138,11 +1138,24 @@ pub(crate) fn shader_clean() -> u32 {
         let on = std::env::var("WINMAC_SHADER_CLEAN").ok();
         let passes = std::env::var("WINMAC_SHADER_CLEAN_PASSES").ok();
         let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
+        let guard = std::env::var("WINMAC_SHADER_GUARD").ok();
+        let passes = with_guard(passes, guard.as_deref());
         if passes != 0 {
             tracing::info!(passes, "WINMAC_SHADER_CLEAN=1: translated modules get the clean-up passes");
         }
         passes
     })
+}
+
+/// `passes` with `emit::clean::GUARD` where `WINMAC_SHADER_GUARD=1` asks for it: work only one side of a select
+/// reads runs behind a branch. Off by default; nothing without `WINMAC_SHADER_CLEAN=1` (a dead reader would keep
+/// the work where it is).
+fn with_guard(passes: u32, guard: Option<&str>) -> u32 {
+    if passes != 0 && guard.map(str::trim) == Some("1") {
+        passes | winmac_shader::emit::clean::GUARD
+    } else {
+        passes
+    }
 }
 
 /// [`shader_clean`]'s passes from the two variables; 0 (off) unless the
@@ -1161,7 +1174,17 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
 
 #[cfg(test)]
 mod shader_clean_tests {
-    use super::shader_clean_passes;
+    use super::{shader_clean_passes, with_guard};
+
+    #[test]
+    fn the_guard_switch_adds_its_pass_to_a_clean_up_that_is_on() {
+        let (all, guard) = (winmac_shader::emit::clean::ALL, winmac_shader::emit::clean::GUARD);
+        assert_eq!(all & guard, 0);
+        assert_eq!(with_guard(all, None), all);
+        assert_eq!(with_guard(all, Some("0")), all);
+        assert_eq!(with_guard(all, Some(" 1 ")), all | guard);
+        assert_eq!(with_guard(0, Some("1")), 0);
+    }
 
     #[test]
     fn the_clean_up_switch_is_off_or_names_its_passes() {

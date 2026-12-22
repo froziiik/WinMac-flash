@@ -46,16 +46,16 @@ fn a_program_gets_the_clean_up_of_its_scope() {
     assert_eq!(Shader::new(false).clean, base);
     {
         let _outer = CleanScope::new(clean::ALL);
-        assert_eq!(Shader::new(true).clean, clean::ALL);
+        assert_eq!(Shader::new(true).clean, clean::ALL | base);
         {
-            let _inner = CleanScope::new(clean::DEAD | 64);
+            let _inner = CleanScope::new(clean::DEAD | 128);
             assert_eq!(
                 Shader::new(true).clean,
                 clean::DEAD | base,
                 "bits past the passes are dropped"
             );
         }
-        assert_eq!(Shader::new(true).clean, clean::ALL);
+        assert_eq!(Shader::new(true).clean, clean::ALL | base);
     }
     assert_eq!(Shader::new(false).clean, base);
     // The suite's switch, when it is set.

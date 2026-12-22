@@ -981,6 +981,42 @@ mod gpu {
         }
     }
 
+    /// `opt::GUARD` on a register written over and over under a narrowed
+    /// EXEC: the work goes behind a branch. With `WINMAC_GUARD_TEST_DIR`
+    /// both forms are written, for `tools/metal/msc-probes/guard.sh`.
+    #[test]
+    fn guarded_work_goes_behind_a_branch() {
+        use super::super::{clean, shader::{CleanScope, clean_in_tests}};
+        if forced() {
+            return;
+        }
+        let mut body: Vec<u32> = (0..4u8).map(|k| vop1(0x001, 5 + k, v(1 + k))).collect();
+        body.push(0xBE94_037E); // s_mov_b32 s20, exec_lo
+        // v_cmpx_gt_u32 exec, v1, v4: the first word against the last
+        body.push(0x7DA8_0000 | 4 << 9 | u32::from(v(1)));
+        for _ in 0..150 {
+            for k in 0..4u8 {
+                body.extend(vop3(0x14B, 5 + k, [v(5 + k), v(5 + (k + 1) % 4), v(2 + k % 2)], false));
+            }
+        }
+        body.push(0xBEFE_0314); // s_mov_b32 exec_lo, s20
+        let mac = Mac { fast_flush: true, ..Mac::default() };
+        let make = |passes| {
+            let _scope = CleanScope::new(passes);
+            probe(&body, mac).dxil
+        };
+        let (plain, guarded) = (make(clean::ALL), make(clean::ALL | clean::GUARD));
+        // Forced passes make both forms the same one.
+        if clean_in_tests() == 0 {
+            assert_ne!(plain, guarded);
+        }
+        if let Some(dir) = std::env::var_os("WINMAC_GUARD_TEST_DIR") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::write(dir.join("plain.dxil"), &plain).unwrap();
+            std::fs::write(dir.join("guarded.dxil"), &guarded).unwrap();
+        }
+    }
+
     #[cfg(windows)]
     /// `shader` over `inputs` (four dwords a thread): v5..v8 of each.
     fn run(host: &Host, shader: &HostShader, inputs: &[[u32; 4]]) -> Vec<[u32; 4]> {

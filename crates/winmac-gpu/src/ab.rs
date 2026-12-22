@@ -60,7 +60,7 @@ pub(crate) const SWITCHES: [&str; 20] = [
 pub(crate) const NOTHING: &str = "none";
 
 /// Switches asked for often that a toggle cannot flip, and why.
-const REFUSED: [(&str, &str); 7] = [
+const REFUSED: [(&str, &str); 8] = [
     (
         "WINMAC_ASYNC_",
         "the async set (cached by several dependents, a thread started once)",
@@ -83,6 +83,10 @@ const REFUSED: [(&str, &str); 7] = [
     ),
     (
         "WINMAC_BVH_",
+        "it changes shader translation (separate runs, in blocks)",
+    ),
+    (
+        "WINMAC_SHADER_GUARD",
         "it changes shader translation (separate runs, in blocks)",
     ),
     (

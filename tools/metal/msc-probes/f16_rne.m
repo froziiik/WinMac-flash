@@ -55,6 +55,7 @@ static id<MTLBuffer> buf(NSUInteger size) {
   require(b != nil, "Metal buffer allocation failed");
   return b;
 }
+#ifndef MSC_PROBE_NO_MAIN
 int main(int argc, char **argv) {
   @autoreleasepool {
     require(argc == 4 &&
@@ -174,3 +175,4 @@ int main(int argc, char **argv) {
            (unsigned long long)reps * n);
   }
 }
+#endif

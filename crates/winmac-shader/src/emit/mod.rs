@@ -1118,7 +1118,10 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
-    /// Every pass.
+    /// Work only one side of a select reads goes behind a branch on its
+    /// condition. Not in [`ALL`].
+    pub const GUARD: u32 = super::bitcode::opt::GUARD;
+    /// Every pass that is on unless named otherwise.
     pub const ALL: u32 = super::bitcode::opt::ALL;
 }
 
