@@ -376,6 +376,20 @@ static int ct_on(void)
 
 static FGSpacing spacing;
 static int spacing_slow; // presenting thread, under submit_lock
+static SpacingGate spacing_state; // with it
+// The GPU's time a frame, smoothed, from the counter the layer empties every few seconds.
+static double spacing_gpu(void)
+{
+    static u64 last;
+    static double smooth;
+    u64 now = gpu_word ? atomic_load_explicit(gpu_word, memory_order_relaxed) : 0;
+    if (now > last && now - last < 250000000ull) {
+        double s = (double)(now - last) * 1e-9;
+        smooth = smooth > 0 ? 0.9 * smooth + 0.1 * s : s;
+    }
+    last = now;
+    return smooth;
+}
 static os_unfair_lock spacing_lock = OS_UNFAIR_LOCK_INIT;
 static BOOL spacing_enabled(void)
 {
@@ -703,8 +717,6 @@ static NTSTATUS init(void *p)
 #if WINMAC_HAVE_MFX_FG
             if (@available(macOS 26.0, *)) {
                 const char *opt = getenv("WINMAC_METALFX_FG_PROJECT");
-                const char *budget = getenv("WINMAC_FRAME_BUDGET");
-                fg_project_adaptive = budget && !strcmp(budget, "adaptive");
                 fg_project_enabled = opt && !strcmp(opt, "1") && gpu_family == 1010;
                 fg_ui_split_enabled = fg_ui_split_env(fg_project_enabled, getenv("WINMAC_METALFX_FG_UI_SPLIT"));
             }
@@ -782,6 +794,7 @@ static CGFloat window_scale(void)
 }
 
 static CGSize hud_window_points;
+static _Atomic u64 picture_size; // the game's picture as last presented, width << 32 | height
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);
 #endif
@@ -806,6 +819,15 @@ static CGSize fit_layer_main(void)
     static int forced_w = -1, forced_h;
     if (forced_w < 0) { forced_w = 0; const char *e = getenv("WINMAC_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
     if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
+    // WINMAC_METAL_DRAWABLE=game: no more pixels than the game's own picture, in the window's shape. A full-screen window
+    // on a 4K display otherwise has 3840x2160 drawables for a 1920x1080 picture (#453).
+    static int game = -1;
+    if (game < 0) { const char *e = getenv("WINMAC_METAL_DRAWABLE"); game = e && !strcmp(e, "game"); }
+    u64 shown = game ? atomic_load_explicit(&picture_size, memory_order_relaxed) : 0;
+    if (shown && pixels.width >= 1 && pixels.height >= 1) {
+        double k = fmax((double)(shown >> 32) / pixels.width, (double)(uint32_t)shown / pixels.height);
+        if (k < 1) pixels = CGSizeMake(round(pixels.width * k), round(pixels.height * k));
+    }
     if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
         layer.drawableSize = pixels;
     return layer.drawableSize;
@@ -1140,10 +1162,11 @@ static void install_left_title(NSWindow *window)
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-// WINMAC_METAL_PRESENT_FILTER=nearest (default) | linear | metalfx: how the title's output plane is scaled to the drawable.
-// metalfx is Apple's spatial scaler (MTLFXSpatialScaler), used only when the drawable is at least as big as the plane in both
-// directions (it cannot shrink); otherwise the present stays nearest. The plane is copied into the scaler's own tracked texture
-// first, behind the title's fence, because the scaler's encoder cannot wait on a fence.
+// WINMAC_METAL_PRESENT_FILTER=nearest (default here; the launcher asks for metalfx or linear) | linear | metalfx: how the
+// title's output plane is scaled to the drawable.
+// metalfx is Apple's spatial scaler (MTLFXSpatialScaler), used only when the drawable is bigger than the plane (it cannot
+// shrink, and at the same size nearest is exact); otherwise the present stays nearest. The plane is copied into the scaler's
+// own tracked texture first, behind the title's fence, because the scaler's encoder cannot wait on a fence.
 // What the environment asks for; the settings menu changes `present_filter_mode` while the title runs (entry 18).
 static int present_filter_env(void)
 {
@@ -1167,6 +1190,7 @@ static int fx_failed;
 static id<MTLTexture> fx_prepare(id<MTLTexture> plane, MTLPixelFormat format, NSUInteger width, NSUInteger height)
 {
     if (fx_failed || plane.width > width || plane.height > height) return nil;
+    if (plane.width == width && plane.height == height) return nil; // Nothing to scale: nearest is exact.
     if (fx_scaler && fx_iw == plane.width && fx_ih == plane.height && fx_ow == width && fx_oh == height &&
         fx_ifmt == plane.pixelFormat && fx_ofmt == format)
         return fx_out;
@@ -2369,6 +2393,7 @@ static NTSTATUS present(void *p)
         id<MTLTexture> target = drawable.texture;
         BOOL fit = picture_fit_enabled();
         id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
+        if (picture) atomic_store_explicit(&picture_size, (u64)picture.width << 32 | picture.height, memory_order_relaxed);
         NSUInteger picture_w = picture.width, picture_h = picture.height;
         MTLViewport viewport = picture_viewport(target.width, target.height, fit, picture_w, picture_h);
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -2584,8 +2609,11 @@ static NTSTATUS present(void *p)
                                     fg.prevColorTexture = fg_prev_color;
                                     fg.depthTexture = fg_depth_r32f;
                                     fg.motionTexture = fg_motion_snap;
-                                    fg.uiTexture = split ? src : nil;
-                                    fg.uiTextureComposited = split;
+                                    // The cache keys on UI format. Unsplit entries never bind UI.
+                                    if (split) {
+                                        fg.uiTexture = src;
+                                        fg.uiTextureComposited = YES;
+                                    }
                                     fg.outputTexture = out_c;
                                     fg.motionVectorScaleX = mv_sx;
                                     fg.motionVectorScaleY = mv_sy;
@@ -2606,7 +2634,7 @@ static NTSTATUS present(void *p)
                                     fg.prevColorTexture = nil;
                                     fg.depthTexture = nil;
                                     fg.motionTexture = nil;
-                                    fg.uiTexture = nil;
+                                    if (split) fg.uiTexture = nil;
                                     fg.outputTexture = nil;
                                 } else if (!fg_was_projected) {
                                     static dispatch_once_t notice;
@@ -2670,17 +2698,18 @@ static NTSTATUS present(void *p)
                                 id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
                                 if (guard_pso && !reset_fg && (!split || src)) {
                                     BOOL edge = edge_pso && risky && !projected;
-                                    replayGuard = !split && !iscaled && !edge;
-                                    uint32_t linear = filter == 1;
-                                    [ienc setRenderPipelineState:edge ? edge_pso : guard_pso];
-                                    if (edge) {
-                                        float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, 0};
+                                    id<MTLRenderPipelineState> moved = split ? fg_moved_split_pipeline : fg_moved_pipeline;
+                                    replayGuard = !split && !iscaled && !edge && !moved;
+                                    uint32_t linear = filter != 0; // (mtl4-fx.h)
+                                    [ienc setRenderPipelineState:moved ?: edge ? edge_pso : guard_pso];
+                                    if (edge || moved) {
+                                        float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, edge};
                                         [ienc setFragmentTexture:fg_motion_snap atIndex:3];
                                         [ienc setFragmentTexture:fg_depth_r32f atIndex:4];
                                         if (split) [ienc setFragmentTexture:src atIndex:5];
                                         [ienc setFragmentBytes:params length:sizeof(params) atIndex:1];
                                         static dispatch_once_t notice;
-                                        dispatch_once(&notice, ^{
+                                        if (edge) dispatch_once(&notice, ^{
                                             fprintf(stderr, "winmac_metal: FG motion edge guard active\n");
                                         });
                                     } else if (split) {
@@ -2731,7 +2760,8 @@ static NTSTATUS present(void *p)
                                 }];
                                 if (!bail_hold && spacing_enabled()) {
                                     int was_slow = spacing_slow;
-                                    spacing_slow = spacing_active(was_slow && !reset_fg, fg_ema_dt);
+                                    if (reset_fg) spacing_state = (SpacingGate){0};
+                                    spacing_slow = spacing_gate(&spacing_state, fg_ema_dt, spacing_gpu());
                                     if (spacing_slow)
                                         half_dt = spacing_pair(drawable_interp, drawable, a->frame, fg_ema_dt,
                                                                reset_fg || !was_slow);
@@ -2892,6 +2922,7 @@ static NTSTATUS present(void *p)
         // With a frame made in between, the real one follows it by half a frame's time.
         if (!fg_paced_real && spacing_slow) {
             spacing_slow = 0;
+            spacing_state = (SpacingGate){0};
             os_unfair_lock_lock(&spacing_lock);
             spacing_delay(&spacing, 0, 1);
             os_unfair_lock_unlock(&spacing_lock);
@@ -3243,6 +3274,13 @@ static uint64_t ir_compat_flags(void)
     static int bounds = -1;
     if (bounds < 0) { const char *e = getenv("WINMAC_METAL_BOUNDS"); bounds = e ? strcmp(e, "0") != 0 : family < 1010; }
     if (!bounds) flags &= ~(uint64_t)1;
+    // mac: WINMAC_NAN_BITS=1 leaves 0x200 (DisableNanInfOptimization) out, so the converter optimises as if no
+    // value were a NaN or an infinity. The translation then makes its NaN tests on the bits
+    // (winmac_shader::emit::Options::nan_bits), which that optimisation cannot fold. M5 Pro, hardware rays, full
+    // crowds: GPU the same by day, 0.5-0.7 ms less a frame by night.
+    static int nan_bits = -1;
+    if (nan_bits < 0) { const char *e = getenv("WINMAC_NAN_BITS"); nan_bits = e && strcmp(e, "1") == 0; }
+    if (nan_bits) flags &= ~(uint64_t)0x200;
     return flags;
 }
 
@@ -4320,7 +4358,7 @@ enum {
                      // (texture, level | slice << 16, load | store << 8, clear value), width,
                      // height, samples, layers. Load: 0 load, 1 clear, 2 don't care. Store: 0
                      // store, 1 don't care.
-    K_END_PASS = 6,  // (nothing)
+    K_END_PASS = 6,  // (nothing), or 1: programs in the pass may have written title memory
     K_RENDER_PIPELINE = 7, // pipeline, depth-stencil state (0: none)
     K_RASTER = 8,    // cull, winding, fill, depth bias, slope, clamp (float bits), depth clip mode
     K_VIEWPORTS = 9, // count, then x | y << 32, width | height << 32, near | far << 32 (float bits) each
@@ -4373,6 +4411,7 @@ enum {
     K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
     K_WIRE_RESOLVE = 45, // WINMAC_WIRE_OVERLAY (wire-overlay.h)
     K_DETILE_BC = 47, // src_buf, src_off, dst_buf, dst_off, 12 packed u64 words (24 u32 DetileParams)
+    K_RAIN_RESOLVE = 48, // WINMAC_RAIN_LAYER (wire-overlay.h)
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -5027,6 +5066,16 @@ static id<MTLTexture> ensure_mfx_exp(void)
 // A 1x1 R16Float exposure texture holding 1.0h. MetalFX's autoExposureEnabled
 // writes an all-zero black frame whenever the HDR color input contains any
 // +Inf texel; passing a constant 1.0 exposure texture avoids that blackout.
+// WINMAC_METALFX_EXPOSURE=<0.01..100> holds another value in its place: the scaler weighs bright against dark by it.
+// At 1 a bright sign behind moving leaves loses most of its light and what is left swings from frame to frame, which
+// the title's bloom turns into a pulsing halo; at 0.03 it keeps its light. Very bright edges get harder.
+static float mfx_held_exposure(void)
+{
+    const char *e = getenv("WINMAC_METALFX_EXPOSURE");
+    float v = e && e[0] ? strtof(e, NULL) : 1.0f;
+    return v >= 0.01f && v <= 100.0f ? v : 1.0f;
+}
+
 static id<MTLTexture> ensure_mfx_unit_exp(void)
 {
     if (mfx_unit_exp) return mfx_unit_exp;
@@ -5037,9 +5086,11 @@ static id<MTLTexture> ensure_mfx_unit_exp(void)
     d.usage = MTLTextureUsageShaderRead;
     mfx_unit_exp = [device newTextureWithDescriptor:d];
     if (mfx_unit_exp) {
-        uint16_t one = 0x3c00u; // 1.0 in IEEE-754 binary16
-        [mfx_unit_exp replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:2];
+        float v = mfx_held_exposure();
+        _Float16 h = (_Float16)v;
+        [mfx_unit_exp replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&h bytesPerRow:2];
         make_resident(mfx_unit_exp);
+        if (v != 1.0f) fprintf(stderr, "winmac_metal: MetalFX exposure held at %.3g (WINMAC_METALFX_EXPOSURE)\n", v);
     }
     return mfx_unit_exp;
 }
@@ -5575,7 +5626,7 @@ static const char *const RT_VIEW_SOURCE =
     "    q.next();\n"
     "    float4 colour = float4(0.02f, 0.02f, 0.04f, 1.0f);\n"
     "    if (q.get_committed_intersection_type() == intersection_type::triangle) {\n"
-    "        uint id = q.get_committed_user_instance_id();\n"
+    "        uint id = q.get_committed_user_instance_id() & 0xFFFFFFu;\n"
     "        float z = a.top - q.get_committed_distance();\n"
     "        float h = saturate((z - a.low) / max(a.high - a.low, 1e-3f));\n"
     "        uint x = id * 2654435761u + 0x9e3779b9u;\n"
@@ -5824,138 +5875,8 @@ static id<MTLComputePipelineState> rt_decode_pipeline(u64 pass)
     return pass < 5 ? made[pass] : nil;
 }
 
-// WINMAC_METAL_RT_POSITIONS_MB: a bottom level's copy of its triangles' positions for the replacements that read the
-// hit triangle's vertices (K_RT_POSITIONS; crates/winmac-gpu/src/metal/rt.rs, the positions' pool). The kernel is
-// the HLSL pass TRIANGLES of a D3D12 builder in Metal shading language: a thread a triangle (the HLSL pass's
-// threads step over them), 36 bytes each at `area` + 36 (`first` + t) of the copy: its three vertices' float3 in the
-// order of its indices, after the geometry's 3x4 transform. A vertex is decoded as the build reads its format (here
-// by MTLAttributeFormat, the number the build is given): UNORM n / (2^b - 1), SNORM max(n / (2^(b-1) - 1), -1), a
-// two-component format's z 0. An index past the vertices reads the last vertex. Added here: the copy's header is
-// written on the CPU by the caller, and a read past a source's `limit` words gives 0 (as rt_decode).
-struct rt_positions_args { uint32_t triangles, first, area, format, stride, vertices, vbias, vlimit, index_size, ibias, ilimit, transform; };
-static const char *const RT_POSITIONS_SOURCE =
-    "#include <metal_stdlib>\n"
-    "using namespace metal;\n"
-    "#pragma METAL fp contract(off)\n"
-    "struct Args { uint triangles, first, area, format, stride, vertices, vbias, vlimit, index_size, ibias, ilimit, transform; };\n"
-    "static inline uint vword(const device uint *vb, constant Args &a, uint byte) {\n"
-    "    uint i = (a.vbias + byte) >> 2;\n"
-    "    return i < a.vlimit ? vb[i] : 0u;\n"
-    "}\n"
-    "static inline uint half_at(const device uint *vb, constant Args &a, uint b) { return (vword(vb, a, b & ~3u) >> ((b & 2u) * 8u)) & 0xFFFFu; }\n"
-    "static inline uint byte_at(const device uint *vb, constant Args &a, uint b) { return (vword(vb, a, b & ~3u) >> ((b & 3u) * 8u)) & 0xFFu; }\n"
-    "static inline float hf(uint h) { return float(as_type<half>(ushort(h))); }\n"
-    "static inline float unorm16(uint h) { return float(h) / 65535.0f; }\n"
-    "static inline float snorm16(uint h) { return max(float(int(h << 16) >> 16) / 32767.0f, -1.0f); }\n"
-    "static inline float unorm8(uint b) { return float(b) / 255.0f; }\n"
-    "static inline float snorm8(uint b) { return max(float(int(b << 24) >> 24) / 127.0f, -1.0f); }\n"
-    "static float3 vertex_at(const device uint *vb, constant Args &a, uint v) {\n"
-    "    uint b = a.stride * min(v, a.vertices - 1u);\n"
-    "    switch (a.format) {\n"
-    "    case 30u: return float3(as_type<float>(vword(vb, a, b)), as_type<float>(vword(vb, a, b + 4u)), as_type<float>(vword(vb, a, b + 8u)));\n"
-    "    case 27u: return float3(hf(half_at(vb, a, b)), hf(half_at(vb, a, b + 2u)), hf(half_at(vb, a, b + 4u)));\n"
-    "    case 25u: return float3(hf(half_at(vb, a, b)), hf(half_at(vb, a, b + 2u)), 0.0f);\n"
-    "    case 24u: return float3(snorm16(half_at(vb, a, b)), snorm16(half_at(vb, a, b + 2u)), snorm16(half_at(vb, a, b + 4u)));\n"
-    "    case 22u: return float3(snorm16(half_at(vb, a, b)), snorm16(half_at(vb, a, b + 2u)), 0.0f);\n"
-    "    case 21u: return float3(unorm16(half_at(vb, a, b)), unorm16(half_at(vb, a, b + 2u)), unorm16(half_at(vb, a, b + 4u)));\n"
-    "    case 19u: return float3(unorm16(half_at(vb, a, b)), unorm16(half_at(vb, a, b + 2u)), 0.0f);\n"
-    "    case 41u: { uint w = vword(vb, a, b); return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0f; }\n"
-    "    case 9u: return float3(unorm8(byte_at(vb, a, b)), unorm8(byte_at(vb, a, b + 1u)), unorm8(byte_at(vb, a, b + 2u)));\n"
-    "    case 12u: return float3(snorm8(byte_at(vb, a, b)), snorm8(byte_at(vb, a, b + 1u)), snorm8(byte_at(vb, a, b + 2u)));\n"
-    "    case 7u: return float3(unorm8(byte_at(vb, a, b)), unorm8(byte_at(vb, a, b + 1u)), 0.0f);\n"
-    "    case 10u: return float3(snorm8(byte_at(vb, a, b)), snorm8(byte_at(vb, a, b + 1u)), 0.0f);\n"
-    "    }\n"
-    "    return float3(0.0f);\n"
-    "}\n"
-    "static uint index_of(const device uint *ib, constant Args &a, uint k) {\n"
-    "    if (a.index_size == 0u) return k;\n"
-    "    uint b = a.ibias + a.index_size * k, i = b >> 2;\n"
-    "    uint w = i < a.ilimit ? ib[i] : 0u;\n"
-    "    return a.index_size == 2u ? (w >> ((b & 2u) * 8u)) & 0xFFFFu : w;\n"
-    "}\n"
-    "kernel void rt_positions(const device uint *vb [[buffer(0)]], const device uint *ib [[buffer(1)]], const device float *tf [[buffer(2)]],\n"
-    "                         device uint *out [[buffer(3)]], constant Args &a [[buffer(4)]], device atomic_uint *diag [[buffer(5)]],\n"
-    "                         uint t [[thread_position_in_grid]]) {\n"
-    "    if (t >= a.triangles) return;\n"
-    "    uint at = (a.area + 36u * (a.first + t)) >> 2;\n"
-    "    for (uint c = 0u; c < 3u; c++) {\n"
-    "        float3 p = vertex_at(vb, a, index_of(ib, a, 3u * t + c));\n"
-    "        if (a.transform != 0u) {\n"
-    "            float3 q;\n"
-    "            q.x = dot(float3(tf[0], tf[1], tf[2]), p) + tf[3];\n"
-    "            q.y = dot(float3(tf[4], tf[5], tf[6]), p) + tf[7];\n"
-    "            q.z = dot(float3(tf[8], tf[9], tf[10]), p) + tf[11];\n"
-    "            p = q;\n"
-    "        }\n"
-    "        if (any(isinf(p)) || any(abs(p) > 100000.0f)) {\n"
-    "            atomic_fetch_add_explicit(&diag[5], 1u, memory_order_relaxed);\n"
-    "        }\n"
-    "        out[at + 3u * c] = as_type<uint>(p.x);\n"
-    "        out[at + 3u * c + 1u] = as_type<uint>(p.y);\n"
-    "        out[at + 3u * c + 2u] = as_type<uint>(p.z);\n"
-    "    }\n"
-    "}\n";
-static const char *DETILE_BC_SOURCE =
-    "#include <metal_stdlib>\n"
-    "using namespace metal;\n"
-    "struct DetileParams {\n"
-    "    uint width, height, row_pitch, bpe;\n"
-    "    uint block_w_log2, block_h_log2, blocks_per_row, block_bytes;\n"
-    "    uint x0, x1, x2, x3, x4, x5, x6, x7;\n"
-    "    uint y0, y1, y2, y3, y4, y5, y6, y7;\n"
-    "};\n"
-    "kernel void detile_bc(\n"
-    "    device const uint *tiled [[buffer(0)]],\n"
-    "    device uint *out_bytes [[buffer(1)]],\n"
-    "    constant DetileParams &p [[buffer(2)]],\n"
-    "    uint2 id [[thread_position_in_grid]])\n"
-    "{\n"
-    "    uint x = id.x, y = id.y;\n"
-    "    if (x >= p.width || y >= p.height) return;\n"
-    "    uint src = (((y >> p.block_h_log2) * p.blocks_per_row) + (x >> p.block_w_log2)) * p.block_bytes;\n"
-    "    src |= ((x & 1u) ? p.x0 : 0u) | ((x & 2u) ? p.x1 : 0u) | ((x & 4u) ? p.x2 : 0u) | ((x & 8u) ? p.x3 : 0u);\n"
-    "    src |= ((x & 16u) ? p.x4 : 0u) | ((x & 32u) ? p.x5 : 0u) | ((x & 64u) ? p.x6 : 0u) | ((x & 128u) ? p.x7 : 0u);\n"
-    "    src |= ((y & 1u) ? p.y0 : 0u) | ((y & 2u) ? p.y1 : 0u) | ((y & 4u) ? p.y2 : 0u) | ((y & 8u) ? p.y3 : 0u);\n"
-    "    src |= ((y & 16u) ? p.y4 : 0u) | ((y & 32u) ? p.y5 : 0u) | ((y & 64u) ? p.y6 : 0u) | ((y & 128u) ? p.y7 : 0u);\n"
-    "    uint s = src >> 2;\n"
-    "    uint d = (y * p.row_pitch + x * p.bpe) >> 2;\n"
-    "    out_bytes[d] = tiled[s];\n"
-    "    out_bytes[d + 1] = tiled[s + 1];\n"
-    "    if (p.bpe == 16u) {\n"
-    "        out_bytes[d + 2] = tiled[s + 2];\n"
-    "        out_bytes[d + 3] = tiled[s + 3];\n"
-    "    }\n"
-    "}\n";
-
-static id<MTLComputePipelineState> detile_bc_pipeline(void)
-{
-    static id<MTLComputePipelineState> made;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:DETILE_BC_SOURCE] options:nil error:&e];
-        id<MTLFunction> f = [l newFunctionWithName:@"detile_bc"];
-        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-        if (!made) fprintf(stderr, "winmac_metal: detile_bc pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
-    });
-    return made;
-}
-
-static id<MTLComputePipelineState> rt_positions_pipeline(void)
-{
-    static id<MTLComputePipelineState> made;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSError *e = nil;
-        MTLCompileOptions *opts = [MTLCompileOptions new];
-        opts.mathMode = MTLMathModeSafe;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_POSITIONS_SOURCE] options:opts error:&e];
-        id<MTLFunction> f = [l newFunctionWithName:@"rt_positions"];
-        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-        if (!made) fprintf(stderr, "winmac_metal: the triangles' positions pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
-    });
-    return made;
-}
+#include "rt-positions.h"
+#include "detile-bc.h"
 
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
@@ -6844,11 +6765,19 @@ static NTSTATUS submit(void *p)
                 END_BLIT
                 break;
             case K_WIRE_RESOLVE: {
-                if (len != 11) { ok = 0; break; }
+                if (len != 12) { ok = 0; break; }
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 RESET_COMPUTE_CACHE();
                 if (wire_resolve(compute, OBJ(o[0]), OBJ(o[1]), OBJ(o[2]), o)) compute_dirty = 0;
+                break;
+            }
+            case K_RAIN_RESOLVE: {
+                if (len != 9) { ok = 0; break; }
+                COMPUTE
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                RESET_COMPUTE_CACHE();
+                if (rain_resolve(compute, OBJ(o[0]), OBJ(o[1]), o)) compute_dirty = 0;
                 break;
             }
             case K_SPATIAL_UPSCALE: {
@@ -8286,7 +8215,10 @@ static NTSTATUS submit(void *p)
                 GT_ACCEL_KIND(GT_ACCEL + 2)
                 if (gt_cur) gt_cur->calls++;
                 if (enc_note) [enc_note appendFormat:@" [top at %llu: %lu bytes, scratch %llu at %llu of %lu, at most %llu instances, records from %llu of %lu]", at, (unsigned long)((id<MTLAccelerationStructure>)OBJ(o[0])).size, o[2], rt_at, (unsigned long)rt_scratch.length, o[7], o[4], (unsigned long)((id<MTLBuffer>)OBJ(o[3])).length];
-                [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                if (o[1] & 0x100) // RT_REFIT: as many entries as it was built with, read again; the tree keeps its shape
+                    [accel refitAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1] & 0xff) destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                else
+                    [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
                 END_ACCEL_RUN
                 break;
             }
@@ -8381,26 +8313,18 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_DETILE_BC: {
-                if (len != 17 || !o[0] || !o[2] || (o[1] & 3) || (o[3] & 3)) { ok = 0; break; }
-                id<MTLComputePipelineState> dp = detile_bc_pipeline();
+                uint32_t args[24];
+                id<MTLComputePipelineState> dp = detile_bc_open(o, len, args);
                 if (!dp) { ok = 0; break; }
-                __unsafe_unretained id<MTLBuffer> sbuf = OBJ(o[0]), dbuf = OBJ(o[2]);
-                if (o[1] >= sbuf.length || o[3] >= dbuf.length) { ok = 0; break; }
-                uint32_t dp_args[24];
-                for (int di = 0; di < 12; di++) {
-                    dp_args[di * 2] = (uint32_t)(o[4 + di] & 0xffffffffu);
-                    dp_args[di * 2 + 1] = (uint32_t)(o[4 + di] >> 32);
-                }
-                uint32_t dw = dp_args[0], dh = dp_args[1];
-                if (!dw || !dh) break;
+                if (!args[0] || !args[1]) break;
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 [compute setComputePipelineState:dp];
                 RESET_COMPUTE_CACHE();
-                [compute setBuffer:sbuf offset:o[1] atIndex:0];
-                [compute setBuffer:dbuf offset:o[3] atIndex:1];
-                [compute setBytes:dp_args length:sizeof dp_args atIndex:2];
-                [compute dispatchThreadgroups:MTLSizeMake((dw + 63) / 64, dh, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                [compute setBuffer:OBJ(o[2]) offset:o[3] atIndex:1];
+                [compute setBytes:args length:sizeof args atIndex:2];
+                [compute dispatchThreadgroups:detile_bc_groups(args) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 compute_dirty = 1;
                 break;
             }

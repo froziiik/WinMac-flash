@@ -87,7 +87,7 @@ struct fps_hud_uniform {
     float bar_frac, bar_w;
     uint8_t chars[128];
 };
-static id<MTLRenderPipelineState> fg_guard_pipeline, fg_edge_pipeline, fg_guard_split_pipeline, fg_edge_split_pipeline;
+static id<MTLRenderPipelineState> fg_guard_pipeline, fg_edge_pipeline, fg_guard_split_pipeline, fg_edge_split_pipeline, fg_moved_pipeline, fg_moved_split_pipeline;
 // `out_colour()`: what an SDR colour is on the layer; the colour itself unless hdr.h's OUT_COLOUR_SOURCE comes
 // first (`WINMAC_HDR`), so SDR output compiles to the same shaders as before.
 static NSString *const PRESENT_SOURCE = @
@@ -221,6 +221,71 @@ static NSString *const PRESENT_SOURCE = @
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
     "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
     "    return float4(edge_guard_color(guard_color(m, a, b), b, v.uv, prev, curr, motion, depth, params), 1);\n"
+    "}\n"
+    "// How well motion `v` (render pixels, from the current picture back to the one before) explains the made colour: both\n"
+    "// ends show one colour, and the made pixel has it. Measured against `off`, what mending would change, so dim light counts.\n"
+    "inline float moved_by(float3 m, float off, float2 v, float2 uv, float2 size, float2 out, texture2d<float> prev, texture2d<float> curr) {\n"
+    "    if (!all(isfinite(v))) return 0;\n"
+    "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+    "    float2 half_way = 0.5f * v / size;\n"
+    "    float gone = smoothstep(1.0f, 3.0f, length(half_way * out));\n"
+    "    if (gone <= 0) return 0;\n"
+    "    float3 now = curr.sample(s, uv - half_way).rgb, old = prev.sample(s, uv + half_way).rgb;\n"
+    "    float3 same = abs(now - old), a = abs(m - now), b = abs(m - old);\n"
+    "    float differ = max(max(same.r, same.g), same.b), near = min(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b));\n"
+    "    return gone * (1.0f - smoothstep(0.35f, 0.8f, differ / off)) * (1.0f - smoothstep(0.35f, 0.8f, near / off));\n"
+    "}\n"
+    "inline float2 motion_at(texture2d<float, access::read> motion, float2 p, float2 size, float4 params) {\n"
+    "    return motion.read(uint2(clamp(p * size, float2(0), size - 1.0f))).xy * params.xy;\n"
+    "}\n"
+    "// guard_color by the strongest channel, not by luma, where red counts a fifth: the light of a car's tail lamps on the\n"
+    "// road moves with the car while its motion says road, so the made picture tears it. Where both rendered pictures agree\n"
+    "// that colour is put back, unless something that moved explains the made one (a lamp or a window passing).\n"
+    "inline float3 moved_guard_color(float3 m, float3 a, float3 b, float2 uv, texture2d<float> prev, texture2d<float> curr,\n"
+    "    texture2d<float, access::read> motion, float4 params) {\n"
+    "    float3 center = (a + b) * 0.5f, luma = float3(0.2126f, 0.7152f, 0.0722f);\n"
+    "    float3 d = abs(a - b), e = abs(m - center);\n"
+    "    float change = max(max(d.r, d.g), d.b), off = max(max(e.r, e.g), e.b);\n"
+    "    float reject = max(smoothstep(0.008f, 0.038f, abs(dot(m - center, luma)) - 0.6f * dot(d, luma)),\n"
+    "                       smoothstep(0.02f, 0.06f, off - 0.6f * change));\n"
+    "    float weight = (1.0f - smoothstep(0.08f, 0.26f, change)) * reject;\n"
+    "    if (weight <= 0.004f) return m;\n"
+    "    off = max(off, 0.012f);\n"
+    "    float2 size = float2(motion.get_width(), motion.get_height()), out = float2(curr.get_width(), curr.get_height());\n"
+    "    float2 v = motion_at(motion, uv, size, params);\n"
+    "    float trust = moved_by(m, off, v, uv, size, out, prev, curr);\n"
+    "    if (trust < 0.99f && all(isfinite(v))) trust = max(trust, moved_by(m, off, motion_at(motion, uv - 0.5f * v / size, size, params), uv, size, out, prev, curr));\n"
+    "    constexpr float2 taps[] = { float2(12, 0), float2(-12, 0), float2(0, 12), float2(0, -12),\n"
+    "                                float2(32, 0), float2(-32, 0), float2(0, 32), float2(0, -32) };\n"
+    "    for (uint i = 0; i < 8 && trust < 0.99f; ++i)\n"
+    "        trust = max(trust, moved_by(m, off, motion_at(motion, uv + taps[i] / out, size, params), uv, size, out, prev, curr));\n"
+    "    return mix(m, center, weight * (1.0f - trust));\n"
+    "}\n"
+    "fragment float4 fg_moved_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    texture2d<float, access::read> motion [[texture(3)]], texture2d<float, access::read> depth [[texture(4)]],\n"
+    "    constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    float3 c = moved_guard_color(m, a, b, v.uv, prev, curr, motion, params);\n"
+    "    return float4(params.w > 0 ? edge_guard_color(c, b, v.uv, prev, curr, motion, depth, params) : c, 1);\n"
+    "}\n"
+    "fragment float4 fg_moved_split_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    texture2d<float, access::read> motion [[texture(3)]], texture2d<float, access::read> depth [[texture(4)]],\n"
+    "    texture2d<float> ui [[texture(5)]], constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    bool expand = linear != 0 || mid.get_width() != curr.get_width() || mid.get_height() != curr.get_height();\n"
+    "    if (is_ui_pixel(ui, curr, v.uv, expand)) return float4(m, 1);\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    float3 c = moved_guard_color(m, a, b, v.uv, prev, curr, motion, params);\n"
+    "    return float4(params.w > 0 ? edge_guard_color(c, b, v.uv, prev, curr, motion, depth, params) : c, 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
@@ -726,9 +791,10 @@ static id<MTLRenderPipelineState> make_present_pipeline(int pq)
     // pass, before drawing the HUD. Only the guard reads both rendered frames.
     const char *guard = getenv("WINMAC_METALFX_FG_GUARD");
     // Their thresholds are for SDR colours; frames made by interpolation are shown unguarded with HDR10 output.
-    if (guard && !strcmp(guard, "1") && hdr)
+    BOOL old_guard = guard && !strcmp(guard, "old"); // the guard before 22 Dec 2026: by luma, whatever moved
+    if (guard && (!strcmp(guard, "1") || old_guard) && hdr)
         fprintf(stderr, "winmac_metal: WINMAC_HDR: FG colour and motion edge guards are off with HDR10 output\n");
-    else if (guard && !strcmp(guard, "1")) {
+    else if (guard && (!strcmp(guard, "1") || old_guard)) {
         d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
         fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
         d.fragmentFunction = [library newFunctionWithName:@"fg_guard_split_fragment"];
@@ -741,6 +807,13 @@ static id<MTLRenderPipelineState> make_present_pipeline(int pq)
             fg_edge_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
             fprintf(stderr, "winmac_metal: FG motion edge guard %s\n",
                     fg_edge_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
+        }
+        if (!old_guard) {
+            d.fragmentFunction = [library newFunctionWithName:@"fg_moved_fragment"];
+            fg_moved_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            d.fragmentFunction = [library newFunctionWithName:@"fg_moved_split_fragment"];
+            fg_moved_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            if (!fg_moved_pipeline || !fg_moved_split_pipeline) fprintf(stderr, "winmac_metal: FG motion-aware guard: %s\n", e.localizedDescription.UTF8String ?: "unavailable");
         }
         fprintf(stderr, "winmac_metal: FG color guard %s\n",
                 fg_guard_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
