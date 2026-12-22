@@ -324,7 +324,7 @@ mod deltas;
 mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
-pub use rect::{rectangle_gs, right_angle};
+pub use rect::{CONSERVATIVE_MARGIN, Culled, conservative_gs, only_flat_inputs, rectangle_gs, right_angle};
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(test)]
@@ -332,6 +332,8 @@ mod mesh_probe_tests;
 mod mesh_size;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+mod water;
+pub use water::{fog_fix_for, water_fixes_for, with_water_fixes};
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 #[cfg(test)]
@@ -371,7 +373,7 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    NULL_STRUCTURE_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
@@ -593,6 +595,14 @@ pub mod host_slot {
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// Whether the host keeps a top level's instances in places of their own rather than in the title's order, so that it can refit it
+/// (`WINMAC_METAL_RT_TOP_REFIT` above 0): the title's index of an instance, 16 bits, is then in the top bytes of its ID and of
+/// its contribution, which are both 24 bits. Part of the translation: the shader cache keys on it.
+pub fn ray_places() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_METAL_RT_TOP_REFIT").is_ok_and(|v| v.trim().parse::<u32>().is_ok_and(|n| n > 0)))
+}
+
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
@@ -700,6 +710,21 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+
+    /// Whether this shader's `SFI0` feature flags include
+    /// `D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1` (`shader::flags::RAY_QUERIES`).
+    pub fn uses_ray_queries(&self) -> bool {
+        const SFI0_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+        let Ok(c) = Container::parse(&self.dxil) else {
+            return false;
+        };
+        c.part(FourCC::SFI0)
+            .and_then(|p| p.data.get(..8))
+            .is_some_and(|b| {
+                let flags = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                flags & SFI0_RAYTRACING_TIER_1_1 != 0
+            })
+    }
 }
 
 /// [`UserData::dword`] of a root descriptor's entry that takes the heap
@@ -753,6 +778,11 @@ pub struct Options {
     /// stores (module notes, "Atomic locks"), for hosts that claim the
     /// 64-bit atomics and leave the texels untouched (D3DMetal).
     pub atomic_locks: bool,
+    /// With [`Options::atomic_locks`]: a 64-bit image `umax` or `umin` whose old value nothing asks for is the
+    /// host's own atomic all the same; the others (glc, `cmpswap`, `add`) stay under locks. For Metal, whose
+    /// 64-bit texture atomics are those two and give nothing back (Apple family 9 and later). The shader cache
+    /// keys on it. Mac.
+    pub atomic_native: bool,
     /// With [`Options::atomic_locks`]: every lane of a wave first tries its
     /// lock in [`ATOMIC_LOCK_ROUNDS`] rounds, and only lanes still not done
     /// take turns (module notes, "Atomic locks"). The translation differs,
@@ -994,6 +1024,29 @@ pub struct Options {
     /// of such a value is handed over across the halves or refused instead
     /// of kept. The shader cache keys on it. Mac.
     pub halves_uniform_strict: bool,
+    /// Outside halves too, a first-lane read (`v_readfirstlane_b32`) of a value that is the same in every lane
+    /// of the console wave ([`lower::halves::lane_uniform`]'s rule) is the lane's own value, with no wave
+    /// operation: the host wave's first lane holds the same, and the words made from it (descriptor indices
+    /// above all) can then be merged. Off: the host wave's first lane, as before. The shader cache keys on
+    /// it. Mac.
+    pub uniform_first: bool,
+    /// A traced ray must also have every component of its origin and
+    /// direction finite and a direction that is not zero, or it is a miss
+    /// (`lower::bvh`'s `ray_valid`; sahib453/WinMac#512). The console's walk of
+    /// such a ray commits nothing; the host's is not defined, and on an M5
+    /// Pro such rays went with 200-680 ms frames in crowds. Off: only NaNs and
+    /// t min above t max are misses, as before. The shader cache keys on it. Mac.
+    pub ray_strict: bool,
+    /// NaN tests on a 32-bit float's bits (`Lower::is_nan`): the compares
+    /// `v_cmp_o`/`v_cmp_u` and the unordered ones (`nge`, `nlg`, `ngt`, `nle`,
+    /// `neq`, `nlt`), and the translator's own NaN checks (median of three,
+    /// sine and cosine, float-to-int conversions, the ray check). A float
+    /// compare of a value with itself may be folded by a compiler that
+    /// assumes no NaNs; the bits may not. With it the Metal shader converter
+    /// can run with its NaN/Inf optimisation on (compatibility flag 0x200
+    /// left out, the bridge's `WINMAC_NAN_BITS`). Off: float compares, as
+    /// before. The shader cache keys on it. Mac.
+    pub nan_bits: bool,
     /// A wave64 compute program of more than 32 threads, on a host of
     /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
     /// UAV store with no group barrier between, which the console wave's
@@ -1054,6 +1107,14 @@ pub struct Options {
     /// denormal flushes or `-0`/`+0` sign ordering (`WINMAC_FAST_MINMAX=1`).
     /// Off by default; the shader cache keys on it. Mac.
     pub fast_minmax: bool,
+    /// Lower `v_mul_legacy_f32`, `v_mad_legacy_f32`, and `v_mac_legacy_f32`
+    /// directly to plain `fmul`/`FMad` without the D3D9 zero-exponent guard
+    /// (`WINMAC_FAST_LEGACY_MUL=1`). Off by default; the shader cache keys on it. Mac.
+    pub fast_legacy_mul: bool,
+    /// Emit LLVM 3.7 fast-math flags (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`)
+    /// on floating-point DXIL binary ops (`WINMAC_DXIL_FAST_MATH=1`). Off by default;
+    /// the shader cache keys on it. Mac.
+    pub dxil_fast_math: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1239,6 +1300,8 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
     // anything reads it: every form and retry starts from this program.
     // Nothing changes unless a strip is asked.
     postfx::apply(&mut native);
+    // The water's fixes [`with_water_fixes`] asks for, likewise.
+    water::apply(&mut native);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1720,12 +1783,18 @@ fn emit_form_with(
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
+            uniform_first: options.uniform_first,
+            atomic_native: options.atomic_native,
+            ray_strict: options.ray_strict,
+            nan_bits: options.nan_bits,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,
             fast_flush: options.fast_flush,
             fast_minmax: options.fast_minmax,
+            fast_legacy_mul: options.fast_legacy_mul,
+            dxil_fast_math: options.dxil_fast_math,
             reflection_limit: options.reflection_limit,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,

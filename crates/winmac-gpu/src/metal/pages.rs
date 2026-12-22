@@ -956,6 +956,30 @@ pub(crate) fn free_ids(ids: &[u32]) {
     o.free.extend(ids.iter().copied());
 }
 
+/// Returns the subset of `ids` that are missing, already exposed in a GPU
+/// page table, retired, or covering any page currently marked `covered`.
+pub(crate) fn exposed_or_covered_ids(ids: &[u32]) -> std::collections::HashSet<u32> {
+    let mut out = std::collections::HashSet::new();
+    if ids.is_empty() {
+        return out;
+    }
+    let mut o = owners();
+    for &id in ids {
+        let Some(n) = o.ids.get(id as usize).copied().flatten() else {
+            out.insert(id);
+            continue;
+        };
+        if n.exposed || n.retired {
+            out.insert(id);
+            continue;
+        }
+        if pages(n.va, n.len).any(|(page, _)| o.entry(page, false).is_some_and(|e| o.covered(e))) {
+            out.insert(id);
+        }
+    }
+    out
+}
+
 /// A page table for a view heap twin whose entries are at `entries`, with
 /// [`PAIR_ENTRIES`] of them from `first` for the pairs: written with every
 /// wrap named now, and kept up to date until [`forget`].

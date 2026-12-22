@@ -262,6 +262,19 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
 else
     export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-play}"
 fi
+# Saves, F10 settings and controls.ini live in one folder outside every Wine prefix, so Rosetta 2 and native ARM64
+# Wine see the same saves (tools/macos/saves-folder.sh; it brings in each prefix's saves once and never deletes any).
+# WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml keep the data where they say.
+_config="${WINMAC_CONFIG:-$ROOT/winmac.toml}"
+if [ -z "${WINMAC_DATA_DIR:-}" ] && [ "${WINMAC_SAVES_FOLDER:-1}" != 0 ] &&
+   ! grep -q -E '^[[:space:]]*data_dir[[:space:]]*=' "$_config" 2>/dev/null; then
+    if _saves=$("$ROOT/tools/macos/saves-folder.sh" prepare); then
+        export WINMAC_DATA_DIR="Z:$(printf '%s' "$_saves" | tr '/' '\\')"
+        export WINMAC_CONTROLS_FILE="${WINMAC_CONTROLS_FILE:-$WINMAC_DATA_DIR\\controls.ini}"
+    else
+        echo "Could not prepare the saves folder; this start uses the saves inside the Wine prefix." >&2
+    fi
+fi
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 # winmac.exe runs under Wine and expects a Windows path for WINMAC_CACHE_DIR,

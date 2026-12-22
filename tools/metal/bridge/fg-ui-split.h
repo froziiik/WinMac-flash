@@ -11,7 +11,7 @@ static BOOL fg_read_only_tail(const u64 *w, u64 at, u64 count)
     while (at < count) {
         u64 kind = w[at] & 0xffff, len = (w[at] >> 16) & 0xffff;
         if (!len || len > count - at) return NO;
-        if (!((kind == K_BARRIER && len == 1) || (kind == K_DRAIN && len == 2)
+        if (!((kind == K_BARRIER && (len == 1 || len == 2)) || (kind == K_DRAIN && len == 2)
               || (kind == K_COPY && len == 6) || (kind == K_DOWNLOAD && len == 14))) return NO;
         at += len;
     }
@@ -67,7 +67,7 @@ static unsigned fg_tail_target_write_op(id<MTLTexture> target, const u64 *w, u64
         const u64 *o = w + at + 1;
         switch (kind) {
         case K_BARRIER:
-            if (len != 1) return (unsigned)kind;
+            if (len != 1 && len != 2) return (unsigned)kind;
             break;
         case K_DRAIN:
             if (len != 2) return (unsigned)kind;

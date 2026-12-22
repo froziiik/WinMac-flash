@@ -40,6 +40,42 @@ final class Session: ObservableObject {
             exit(EXIT_FAILURE)
         }
         settings = profile.restore(defaults.data(forKey: profile.key))
+        // Bring the Wine prefixes' saves and controls into the saves folder before the Controls page reads them.
+        if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
+        savesFolder = SavesFolder.current(environment: launchEnvironment)
+    }
+
+    @Published var savesFolder = SavesFolder.current()
+    private var launchEnvironment: [String: String] { settings.process(root: root).environment ?? [:] }
+    /// False when WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml keep saves elsewhere.
+    var savesShared: Bool { SavesFolder.used(by: launchEnvironment, root: root) }
+    var savesDefault: Bool {
+        savesFolder.resolvingSymlinksInPath() == SavesFolder.defaultFolder(environment: launchEnvironment).resolvingSymlinksInPath()
+    }
+
+    /// Copies the saves folder into one the player picks (tools/macos/saves-folder.sh set) and uses it from then on.
+    func chooseSavesFolder() {
+        guard !running else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Use This Folder"
+        panel.message = "Your saves, in-game settings and controls are copied here. The current folder is left as it is."
+        guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
+        moveSaves(["set", url.path])
+    }
+
+    func resetSavesFolder() {
+        guard !running else { return }
+        moveSaves(["reset"])
+    }
+
+    private func moveSaves(_ arguments: [String]) {
+        if let problem = SavesFolder.run(root: root, arguments, environment: launchEnvironment) {
+            error = "Your saves stay where they were.\n\n" + problem
+        }
+        savesFolder = SavesFolder.current(environment: launchEnvironment)
     }
 
     var checks: [(String, Bool)] {

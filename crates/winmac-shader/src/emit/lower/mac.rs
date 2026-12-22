@@ -251,6 +251,17 @@ pub(crate) struct Mac {
     /// one value per console wave ([`super::halves::lane_uniform`],
     /// `emit::Options::halves_uniform_strict`).
     pub uniform_strict: bool,
+    /// Outside halves, a first-lane read of a value the same in every lane is the lane's own
+    /// (`emit::Options::uniform_first`).
+    pub uniform_first: bool,
+    /// With `atomic_locks`, 64-bit image `umax` and `umin` with no old value asked for are the host's
+    /// (`emit::Options::atomic_native`).
+    pub atomic_native: bool,
+    /// A traced ray needs finite components and a direction that is not
+    /// zero (`emit::Options::ray_strict`).
+    pub ray_strict: bool,
+    /// NaN tests on the bits (`emit::Options::nan_bits`, [`Lower::is_nan`]).
+    pub nan_bits: bool,
     /// A wave64 compute program of more than 32 threads that loads a UAV
     /// after a UAV store with no barrier between gets group barriers where
     /// every lane of the group runs together ([`super::uav_order`],
@@ -282,6 +293,13 @@ pub(crate) struct Mac {
     /// bitcast denormal flushes or signed-zero ordering
     /// (`emit::Options::fast_minmax`, `WINMAC_FAST_MINMAX=1`).
     pub fast_minmax: bool,
+    /// Lower `v_mul_legacy_f32`, `v_mad_legacy_f32`, and `v_mac_legacy_f32`
+    /// directly to plain `fmul`/`FMad` without the D3D9 `0 * Inf/NaN = 0`
+    /// exponent-bit guard (`emit::Options::fast_legacy_mul`, `WINMAC_FAST_LEGACY_MUL=1`).
+    pub fast_legacy_mul: bool,
+    /// Emit LLVM 3.7 fast-math flags (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`)
+    /// on floating-point DXIL binary ops (`emit::Options::dxil_fast_math`, `WINMAC_DXIL_FAST_MATH=1`).
+    pub dxil_fast_math: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks
@@ -400,6 +418,75 @@ pub(crate) fn early_depth(db_shader_control: u32, input_addr: u32, outputs: &[Si
         && input_addr & COVERAGE_INPUT == 0
         // SV_Coverage, SV_Depth and its two bounded forms, SV_StencilRef.
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17..=20))
+}
+
+/// NaN tests ([`Mac::nan_bits`]).
+impl Lower<'_> {
+    /// Whether 32-bit float `x` is a NaN: with [`Mac::nan_bits`] on its bits
+    /// (magnitude above the infinity's), which a compiler assuming no NaNs
+    /// cannot fold; otherwise, and for a value of another type, `x`
+    /// unordered with itself.
+    pub(super) fn is_nan(&mut self, x: V) -> V {
+        let c = self.cur;
+        if !self.x.mac.nan_bits || self.s.m.type_of(x) != self.s.t.f32 {
+            return self.s.m.cmp(c, pred::UNO, x, x);
+        }
+        let bits = self.as_int(x);
+        let abs = self.s.m.i32(0x7fff_ffff);
+        let mag = self.s.m.bin(c, Bin::And, bits, abs);
+        let inf = self.s.m.i32(0x7f80_0000);
+        self.s.m.cmp(c, pred::IUGT, mag, inf)
+    }
+
+    /// Whether `a` or `b` is a NaN (`fcmp uno`), through [`Lower::is_nan`].
+    pub(super) fn unordered(&mut self, a: V, b: V) -> V {
+        if !self.x.mac.nan_bits {
+            return self.s.m.cmp(self.cur, pred::UNO, a, b);
+        }
+        let na = self.is_nan(a);
+        if a == b {
+            return na;
+        }
+        let nb = self.is_nan(b);
+        self.s.m.bin(self.cur, Bin::Or, na, nb)
+    }
+
+    /// `fcmp p a b`. With [`Mac::nan_bits`] the NaN part of an ordered or unordered test is on the bits
+    /// ([`Lower::is_nan`]): an unordered compare is "either is a NaN, or the ordered one" (6, ONE, made as
+    /// OLT | OGT as for `lg`).
+    pub(super) fn float_cmp(&mut self, p: u8, a: V, b: V) -> V {
+        let c = self.cur;
+        let ordered = match p {
+            pred::ULT => Some(pred::OLT),
+            pred::UEQ => Some(pred::OEQ),
+            pred::ULE => Some(pred::OLE),
+            pred::UGT => Some(pred::OGT),
+            pred::UNE => Some(6),
+            pred::UGE => Some(pred::OGE),
+            _ => None,
+        };
+        if !self.x.mac.nan_bits {
+            self.s.m.cmp(c, p, a, b)
+        } else if p == pred::UNO {
+            self.unordered(a, b)
+        } else if p == pred::ORD {
+            let u = self.unordered(a, b);
+            let yes = self.s.m.bool(true);
+            self.s.m.bin(c, Bin::Xor, u, yes)
+        } else if let Some(o) = ordered {
+            let u = self.unordered(a, b);
+            let r = if o == 6 {
+                let lt = self.s.m.cmp(c, pred::OLT, a, b);
+                let gt = self.s.m.cmp(c, pred::OGT, a, b);
+                self.s.m.bin(c, Bin::Or, lt, gt)
+            } else {
+                self.s.m.cmp(c, o, a, b)
+            };
+            self.s.m.bin(c, Bin::Or, u, r)
+        } else {
+            self.s.m.cmp(c, p, a, b)
+        }
+    }
 }
 
 impl Lower<'_> {

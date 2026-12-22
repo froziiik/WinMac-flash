@@ -512,6 +512,23 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                         Cast::FpToUi => f() as u64,
                         Cast::FpToSi => f() as i64 as u64,
                         Cast::FpTrunc => u64::from(crate::emit::f16_host_tests::rne16(f())),
+                        Cast::FpExt => {
+                            let h = x as u16;
+                            let s = u32::from(h & 0x8000) << 16;
+                            let e = u32::from((h >> 10) & 0x1F);
+                            let m = u32::from(h & 0x3FF);
+                            let bits = if e == 0 {
+                                if m == 0 { s } else {
+                                    let shift = m.leading_zeros() - 21;
+                                    s | ((127 - 14 - shift) << 23) | ((m << shift) & 0x3FF) << 13
+                                }
+                            } else if e == 31 {
+                                s | 0x7F80_0000 | (m << 13)
+                            } else {
+                                s | ((e + 112) << 23) | (m << 13)
+                            };
+                            u64::from(bits)
+                        }
                         Cast::UiToFp => u64::from((x as f32).to_bits()),
                         Cast::SiToFp => {
                             u64::from((signed(bits(from_ty).unwrap_or(64), x) as f32).to_bits())
@@ -567,12 +584,14 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                     lanes += 1;
                     hash(seed, &[9, old, u64::from(old == args[1])])
                 }
-                Op::Call(f, _) => {
+                Op::Call(f, operands) => {
                     let func = &m.funcs[*f as usize];
                     let mut w = vec![10, name_word(&func.name)];
                     w.extend(&args);
                     match effects[*f as usize] {
                         Effect::Pure => {}
+                        // A host table reads the same whatever the program stores (`opt::TABLES`).
+                        Effect::Reads if operands.len() > 1 && m.host_tables.contains(&operands[1]) => {}
                         Effect::Reads => w.push(writes),
                         Effect::Lanes => w.push(lanes),
                         Effect::Writes => {

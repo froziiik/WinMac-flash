@@ -200,7 +200,15 @@ typedef struct WinMacFSR4Frame {
 // Neither entry commits the buffer. Call invalidate on a skipped frame.
 int winmac_fsr4_encode_frame(id<MTLCommandBuffer> cb, const WinMacFSR4Frame *frame);
 int winmac_fsr4_encode(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, uint64_t flags);
+// The same frame on a Metal 4 command buffer that has no encoder open, in line with the caller's own work on its
+// queue (`key` is that queue: a change of queue starts the stream again). The frame's fence must be nil: the port
+// orders itself against the queue with barriers. The caller keeps the textures alive until the buffer completes.
+int winmac_fsr4_encode_mtl4(id cb4, id key, id<MTLDevice> device, const WinMacFSR4Frame *frame);
 void winmac_fsr4_invalidate(void);
+// Classifies a failed Metal 3 command buffer error. Returns 0 when ignored as an
+// innocent victim of another queue's recovery (scheduling history reset), 1 when
+// FSR 4 is disabled for the session.
+int winmac_fsr4_note_cb_error(NSError *error);
 
 #ifdef __cplusplus
 }
@@ -224,7 +232,7 @@ esac
 
 namespace {
 struct State {
-    id<MTLCommandQueue> queue;
+    __strong id queue;
     const void *owner = nullptr;
     fsr411::Runtime runtime;
     fsr411::View view;
@@ -234,8 +242,8 @@ struct State {
     unsigned failures = 0, waited = 0;
     bool encoded = false;
 
-    State(id<MTLCommandQueue> q, const std::string &root, const std::string &mode)
-        : queue(q), runtime(q.device, root, root + "/build") {
+    State(id q, id<MTLDevice> device, const std::string &root, const std::string &mode)
+        : queue(q), runtime(device, root, root + "/build") {
         options.allowCompile = false;
 #if WINMAC_FSR4_GRAPH_V5
         // The port's reduced grid: the same model and weights on a coarser grid every frame, with its own final
@@ -250,7 +258,7 @@ struct State {
             : mode == "full-lossy" ? fsr411::Profile::Lossy : fsr411::Profile::Int8Lite;
         // Apple GPU family 10 (M5) has INT8 tensor instructions. M1 to M4 run the same model through the port's
         // simdgroup kernels. Never Auto: it can fall through to the scalar kernels, far too slow for play.
-        options.backend = [q.device supportsFamily:static_cast<MTLGPUFamily>(1010)]
+        options.backend = [device supportsFamily:static_cast<MTLGPUFamily>(1010)]
             ? fsr411::Backend::Native : fsr411::Backend::Simd;
     }
 };
@@ -273,6 +281,41 @@ const char *requested_mode() {
 std::mutex gate;
 std::unique_ptr<State> active;
 std::atomic<bool> gpuFailed{false};
+std::atomic<bool> resetHistory{false};
+
+long iogpu_error_code(NSError *err, int depth) {
+    if (!err || depth > 4) return 0;
+    if ([err.domain isEqualToString:@"IOGPUCommandQueueErrorDomain"]) return (long)err.code;
+    NSError *under = err.userInfo[NSUnderlyingErrorKey];
+    if ([under isKindOfClass:[NSError class]]) {
+        long c = iogpu_error_code(under, depth + 1);
+        if (c) return c;
+    }
+    NSArray *multi = err.userInfo[NSMultipleUnderlyingErrorsKey];
+    if ([multi isKindOfClass:[NSArray class]]) {
+        for (id item in multi) {
+            if ([item isKindOfClass:[NSError class]]) {
+                long c = iogpu_error_code((NSError *)item, depth + 1);
+                if (c) return c;
+            }
+        }
+    }
+    return 0;
+}
+
+bool is_innocent_victim(NSError *err) {
+    if (!err) return false;
+    if (iogpu_error_code(err, 0) == 5) return true;
+    if ([err.domain isEqualToString:MTLCommandBufferErrorDomain]) {
+        if (err.code == 5) return true;
+        if (err.code == MTLCommandBufferErrorInternal) {
+            NSString *desc = err.localizedDescription;
+            if (desc && [desc containsString:@"kIOGPUCommandBufferCallbackErrorInnocentVictim"])
+                return true;
+        }
+    }
+    return false;
+}
 
 int skip(const char *reason) {
     if (active) active->view.invalidate();
@@ -294,10 +337,17 @@ bool readable(id<MTLTexture> t) {
     return t && !t.framebufferOnly && (!t.usage || (t.usage & MTLTextureUsageShaderRead));
 }
 
-int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
-    if (gpuFailed.load()) return skip("GPU command failed");
-    if (!f.owner || !cb || cb.status != MTLCommandBufferStatusNotEnqueued ||
-        !cb.retainedReferences || (f.fence && f.fence.device != cb.device))
+// `m4`: `anycb` is a Metal 4 command buffer of the queue `key`; otherwise a Metal 3 one, whose queue is the key.
+int encode(id anycb, id key, id<MTLDevice> device, bool m4, const WinMacFSR4Frame &f) {
+    if (gpuFailed.load(std::memory_order_acquire)) return skip("GPU command failed");
+    if (resetHistory.exchange(false, std::memory_order_acq_rel) && active)
+        active->view.invalidate();
+    id<MTLCommandBuffer> cb = m4 ? nil : (id<MTLCommandBuffer>)anycb;
+    if (!f.owner || !anycb || !key || !device)
+        return skip("invalid stream, fence or command buffer");
+    if (m4 ? f.fence != nil
+           : (cb.status != MTLCommandBufferStatusNotEnqueued || !cb.retainedReferences ||
+              (f.fence && f.fence.device != cb.device)))
         return skip("invalid stream, fence or command buffer");
     if (!readable(f.color) || !readable(f.depth) || !readable(f.motion) ||
         (f.exposure && !readable(f.exposure)) || f.output == f.color ||
@@ -336,13 +386,13 @@ int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
         f.outWidth != f.output.width || f.outHeight != f.output.height ||
         !f.mvScaleX || !f.mvScaleY)
         return skip("invalid resolution or motion scale");
-    if (!active || active->queue != cb.commandQueue) {
+    if (!active || active->queue != key) {
         const char *root = getenv("WINMAC_FSR4_ROOT");
         if (!root || *root != '/') return skip("set WINMAC_FSR4_ROOT to the native runtime folder");
         const char *model = requested_mode();
         if (!model) return skip("unknown WINMAC_FSR4_MODE (lite-rg and full-rg need the port's v4.7 release:"
                                 " sh tools/macos/fsr4/install.sh)");
-        active = std::make_unique<State>(cb.commandQueue, root, model);
+        active = std::make_unique<State>(key, device, root, model);
     }
 
     auto &s = *active;
@@ -384,7 +434,7 @@ int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
     i.inputContentProperties = i.rw != f.color.width || i.rh != f.color.height;
 
     std::string error;
-    if (!s.runtime.encode(cb, s.view, frame, s.options, error)) {
+    if (!s.runtime.encode(anycb, s.view, frame, s.options, error)) {
         ++s.failures;
         return skip(error.c_str());
     }
@@ -403,9 +453,10 @@ int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
         fprintf(stderr, "winmac_fsr4: encoded %s (%s)\n", last.c_str(), s.view.backendLabel.c_str());
 #endif
     }
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        if (done.status == MTLCommandBufferStatusError && !gpuFailed.exchange(true))
-            fprintf(stderr, "winmac_fsr4: disabling after GPU error %s\n", done.error.localizedDescription.UTF8String);
+    // A Metal 4 buffer reports through its commit's feedback, which is the caller's.
+    if (!m4) [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusError)
+            winmac_fsr4_note_cb_error(done.error);
     }];
     return 1;
 }
@@ -416,7 +467,23 @@ void winmac_fsr4_invalidate(void) {
     if (active) active->view.invalidate();
 }
 
-int winmac_fsr4_encode_frame(id<MTLCommandBuffer> cb, const WinMacFSR4Frame *f) {
+int winmac_fsr4_note_cb_error(NSError *error) {
+    if (gpuFailed.load(std::memory_order_acquire)) return 1;
+    if (is_innocent_victim(error)) {
+        resetHistory.store(true, std::memory_order_release);
+        static std::atomic<unsigned> victimLogs{0};
+        if (victimLogs.fetch_add(1) < 8)
+            fprintf(stderr, "winmac_fsr4: ignoring innocent-victim GPU error (%s); resetting history\n",
+                    error.localizedDescription.UTF8String ?: "unknown");
+        return 0;
+    }
+    if (!gpuFailed.exchange(true, std::memory_order_acq_rel))
+        fprintf(stderr, "winmac_fsr4: disabling after GPU error %s\n",
+                error ? (error.localizedDescription.UTF8String ?: "unknown") : "unknown");
+    return 1;
+}
+
+static int encode_guarded(id cb, id key, id<MTLDevice> device, bool m4, const WinMacFSR4Frame *f) {
     std::lock_guard<std::mutex> lock(gate);
     const char *mode = getenv("WINMAC_FSR4");
     if (!mode || !strcmp(mode, "0") || !*mode) {
@@ -427,13 +494,21 @@ int winmac_fsr4_encode_frame(id<MTLCommandBuffer> cb, const WinMacFSR4Frame *f) 
     if (strcmp(mode, "1") && strcmp(mode, "412")) return skip("unknown WINMAC_FSR4 mode");
     @try {
         try {
-            return encode(cb, *f);
+            return encode(cb, key, device, m4, *f);
         } catch (const std::exception &e) {
             return skip(e.what());
         }
     } @catch (NSException *exception) {
         return skip(exception.reason.UTF8String);
     }
+}
+
+int winmac_fsr4_encode_frame(id<MTLCommandBuffer> cb, const WinMacFSR4Frame *f) {
+    return encode_guarded(cb, cb.commandQueue, cb.device, false, f);
+}
+
+int winmac_fsr4_encode_mtl4(id cb4, id key, id<MTLDevice> device, const WinMacFSR4Frame *f) {
+    return encode_guarded(cb4, key, device, true, f);
 }
 
 int winmac_fsr4_encode(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, uint64_t flags) {

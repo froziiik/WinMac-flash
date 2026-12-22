@@ -33,6 +33,14 @@ cat > "$release/tools/macos/metal-bridge.sh" <<'BUILD'
 #!/bin/sh
 set -eu
 printf '%s\n' "$1" >> "$CASE_DIR/builds"
+if [ "${WINMAC_BRIDGE_ARCH:-}" = arm64 ]; then
+    # Run the selected compiler from the staged release, as the real bridge build does.
+    "$2"
+    mkdir -p "$1/aarch64-unix" "$1/aarch64-windows"
+    echo new-so > "$1/aarch64-unix/winmac_metal.so"
+    echo new-dll > "$1/aarch64-windows/winmac_metal.dll"
+    exit 0
+fi
 if [ "$1" = target/metal-fsr4 ]; then
     test "$WINMAC_BUILD_FSR4" = 1
     if [ "$UPDATE_CASE" = noted-root ]; then
@@ -70,6 +78,16 @@ run_case() {
     cp -p "$release/.winmac-root" "$release/setup.sh" "$live/"
     touch "$live/WinMac.app/old" "$case_dir/builds"
     local bridge="$live/target/metal-fsr4"
+    if [[ $name == arm64-local ]]; then
+        local cc="$live/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+        mkdir -p "${cc%/*}"
+        printf '#!/bin/sh\nexit 0\n' > "$cc"
+        chmod +x "$cc"
+        for variant in metal-arm64 metal-arm64-fsr4; do
+            mkdir -p "$live/target/$variant/aarch64-windows"
+            echo old-dll > "$live/target/$variant/aarch64-windows/winmac_metal.dll"
+        done
+    fi
     seed_bridge "$bridge"
     # install.sh notes the runtime folder it used beside the bridge: the rebuild is against that folder.
     if [[ $name == noted-root ]]; then
@@ -100,6 +118,9 @@ run_case() {
             expected_builds=$'target/metal\ntarget/metal-speaker-trial\ntarget/metal-fsr4'
             if [[ $name == optional-rollback ]]; then expected_status=1; else expected_file=new; fi ;;
         metal-failure) expected_builds=target/metal; expected_status=1 ;;
+        arm64-local)
+            expected_builds=$'target/metal-fsr4\ntarget/metal-arm64\ntarget/metal-arm64-fsr4'
+            expected_file=new ;;
         fsr4-only|noted-root) expected_builds=target/metal-fsr4; expected_file=new ;;
         build-failure) expected_builds=target/metal-fsr4 ;;
         rollback) expected_builds=target/metal-fsr4; expected_status=1 ;;
@@ -136,6 +157,12 @@ run_case() {
         test ! -e "$live/WinMac.app/new"
     fi
     case "$name" in
+        arm64-local)
+            for variant in metal-arm64 metal-arm64-fsr4; do
+                test "$(cat "$live/target/$variant/aarch64-windows/winmac_metal.dll")" = new-dll
+                test "$(cat "$live/target/$variant/aarch64-unix/winmac_metal.so")" = new-so
+            done
+            ;;
         both-bridges)
             for variant in metal metal-speaker-trial; do
                 test "$(cat "$live/target/$variant/gpu-family")" = new-family
@@ -170,7 +197,7 @@ run_case() {
 }
 
 for scenario in both-bridges guard-failure speaker-failure metal-failure optional-rollback \
-    fsr4-only noted-root build-failure rollback linked-bridge linked-unix linked-windows \
+    arm64-local fsr4-only noted-root build-failure rollback linked-bridge linked-unix linked-windows \
     linked-target-with-metal linked-target; do
     (run_case "$scenario")
 done

@@ -5,6 +5,9 @@ export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 cd "$1"
 zip=$2
 tag=$3
+# A release from a mirror (mirror-update.sh) names the mirror and the commit whose signed tag it verified.
+source=${4:-https://github.com/sahib453/WinMac.git}
+expected=${5:-}
 fail() { echo "$*" >&2; exit 1; }
 [[ -f .winmac-root && -x setup.sh && -d WinMac.app && ! -L WinMac.app ]] ||
     fail "Keep WinMac.app in its original writable WinMac folder."
@@ -42,8 +45,9 @@ if [[ -e .git ]]; then
     changes=$(git status --porcelain --untracked-files=no)
     [[ -z $changes ]] ||
         fail "Commit or stash your changes before updating."
-    git fetch --no-tags https://github.com/sahib453/WinMac.git "refs/tags/$tag"
+    git fetch --no-tags "$source" "refs/tags/$tag"
     commit=$(git rev-parse 'FETCH_HEAD^{commit}')
+    [[ -z $expected || $commit == "$expected" ]] || fail "The mirror changed $tag during the update."
     if git merge-base --is-ancestor "$commit" HEAD; then
         # The checkout holds this release already (it was pulled, or is past it) and only the launcher is older. The
         # release's app and bridges would be older than the sources here, so the launcher is built from these sources
@@ -121,7 +125,7 @@ fi
 if [[ -s target/metal-arm64/aarch64-windows/winmac_metal.dll && ! -L target/metal-arm64 &&
       ! -L target/metal-arm64/aarch64-unix && ! -L target/metal-arm64/aarch64-windows ]]; then
     arm64_cc=""
-    for cand in target/llvm-mingw/bin/arm64ec-w64-mingw32-clang \
+    for cand in "$PWD"/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang \
                 "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"; do
         [[ -x $cand ]] && { arm64_cc="$cand"; break; }
     done

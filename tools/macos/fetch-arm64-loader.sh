@@ -42,31 +42,63 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/winmac-loader.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 echo "fetching the signed ARM64 Wine loader (about 4 MB of a larger archive)" >&2
 python3 -I - "$URL" "$INSIDE" "$work/wine.app" <<'PY'
-import io, os, sys, urllib.request, zipfile
+import http.client, io, os, sys, time, urllib.parse, urllib.request, zipfile
+
+# Every network step has a timeout and a few retries: a host that does not answer (one address of a CDN
+# that is unreachable from some networks) then costs seconds, not the system's minute-long connect timeout.
+# One kept-alive connection serves all range requests; a failed one is dropped and opened again, which
+# resolves the host again and so usually lands on another address.
+TIMEOUT, TRIES = 10, 6
 
 class Ranged(io.RawIOBase):
     """A remote file read by HTTP range requests."""
     def __init__(self, url):
-        head = urllib.request.urlopen(urllib.request.Request(url, method="HEAD"))
+        for attempt in range(TRIES):
+            try:
+                head = urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=TIMEOUT)
+                break
+            except OSError as error:
+                if attempt == TRIES - 1: raise
+                print("fetch-arm64-loader: retrying (%s)" % error, file=sys.stderr)
+                time.sleep(1)
         self.url, self.size, self.at = head.geturl(), int(head.headers["Content-Length"]), 0
+        parts = urllib.parse.urlsplit(self.url)
+        self.host, self.path = parts.netloc, parts.path + ("?" + parts.query if parts.query else "")
+        self.connection = None
     def seekable(self): return True
     def readable(self): return True
     def tell(self): return self.at
     def seek(self, offset, whence=0):
         self.at = offset if whence == 0 else self.at + offset if whence == 1 else self.size + offset
         return self.at
+    def fetch(self, first, last):
+        for attempt in range(TRIES):
+            try:
+                if self.connection is None:
+                    self.connection = http.client.HTTPSConnection(self.host, timeout=TIMEOUT)
+                self.connection.request("GET", self.path, headers={"Range": "bytes=%d-%d" % (first, last)})
+                response = self.connection.getresponse()
+                data = response.read()
+                if response.status != 206 or len(data) != last - first + 1:
+                    raise OSError("HTTP %d, %d of %d bytes" % (response.status, len(data), last - first + 1))
+                return data
+            except (OSError, http.client.HTTPException) as error:
+                if self.connection is not None: self.connection.close()
+                self.connection = None
+                if attempt == TRIES - 1: raise
+                print("fetch-arm64-loader: retrying (%s)" % error, file=sys.stderr)
+                time.sleep(1)
     def readinto(self, buffer):
         if self.at >= self.size or not len(buffer): return 0
         last = min(self.size, self.at + len(buffer)) - 1
-        request = urllib.request.Request(self.url, headers={"Range": "bytes=%d-%d" % (self.at, last)})
-        data = urllib.request.urlopen(request).read()
+        data = self.fetch(self.at, last)
         buffer[:len(data)] = data
         self.at += len(data)
         return len(data)
 
 url, inside, out = sys.argv[1:4]
 out = os.path.realpath(out)
-archive = zipfile.ZipFile(io.BufferedReader(Ranged(url), 1 << 20))
+archive = zipfile.ZipFile(io.BufferedReader(Ranged(url), 4 << 20))
 found = 0
 for entry in archive.infolist():
     name = entry.filename

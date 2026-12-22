@@ -445,6 +445,8 @@ pub fn run(
     let output_env = std::env::var(winmac_loader::resolution::SWITCH).ok();
     let series_s = matches!(console, Console::SeriesS);
     let mut output_size: Option<(u32, u32)> = None;
+    // The ultrawide and 16:10 patches are in, at a size they change the upscaler for.
+    let mut over_ultrawide = false;
     if let Some(asked) = output_env {
         let standard = if ultrawide_env {
             None
@@ -464,6 +466,7 @@ pub fn run(
                     if winmac_loader::virtual_ui::wanted(
                         std::env::var(winmac_loader::virtual_ui::SWITCH).ok().as_deref(),
                         (w, h),
+                        !series_s,
                     ) {
                         match crate::tables::virtual_ui(None) {
                             Ok((vui_table, vui_origin)) => {
@@ -492,6 +495,7 @@ pub fn run(
             ) {
                 Ok(applied) => {
                     output_size = Some((w, h));
+                    over_ultrawide = (w, h) != (1920, 1080);
                     println!(
                         "resolution     on: the title's output is {w}x{h} via ultrawide/16:10 ({} patches, {})",
                         applied.patch_count,
@@ -516,12 +520,15 @@ pub fn run(
             Some(title_dir.to_path_buf()),
             None,
         ) {
-            Ok(applied) => println!(
-                "ultrawide      on: {:?} ({} patches, {})",
-                applied.res,
-                applied.patch_count,
-                applied.ini.display()
-            ),
+            Ok(applied) => {
+                over_ultrawide = applied.res.is_some_and(|res| res != (1920, 1080));
+                println!(
+                    "ultrawide      on: {:?} ({} patches, {})",
+                    applied.res,
+                    applied.patch_count,
+                    applied.ini.display()
+                )
+            }
             Err(why) => println!("ultrawide      not applied: {why}"),
         }
     }
@@ -531,8 +538,11 @@ pub fn run(
     if let Ok(asked) = std::env::var(winmac_loader::upscaler::UPSCALER_SWITCH) {
         match winmac_loader::upscaler::wanted_upscaler(&asked) {
             Ok(kind) => match crate::tables::upscaler(None) {
-                Ok((table, origin)) => match winmac_loader::upscaler::patch_upscaler(image.base() as u64, kind, &table)
-                {
+                Ok((table, origin)) => match winmac_loader::upscaler::patch_upscaler(
+                    image.base() as u64,
+                    kind,
+                    &if over_ultrawide { winmac_loader::upscaler::over_ultrawide(table) } else { table },
+                ) {
                     Ok(()) => {
                         forced_upscaler_kind = Some(kind);
                         let label = if kind == 7 { "FidelityFX" } else { "title's own" };
@@ -618,9 +628,11 @@ pub fn run(
             }
         }
     }
-    if (forced_upscaler_kind.is_some() || custom_render_scale) && output_size.is_none() {
+    if (forced_upscaler_kind.is_some() || custom_render_scale) && (output_size.is_none() || over_ultrawide) {
         match crate::tables::resolution(None) {
             Ok((res_table, origin)) => {
+                let res_table =
+                    if over_ultrawide { winmac_loader::resolution::over_ultrawide(res_table) } else { res_table };
                 if let Err(why) = winmac_loader::resolution::patch_divide_guard(image.base() as u64, &res_table) {
                     println!("divide guard   not applied: {why} ({origin})");
                 }

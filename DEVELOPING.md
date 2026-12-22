@@ -40,11 +40,26 @@ The launcher reads the workspace version at build time. Use the matching tag in 
 
 ```bash
 tools/macos/package-release.sh v0.1.0
-git tag -a v0.1.0 -m "WinMac v0.1.0"
+git tag -s v0.1.0 -m "WinMac v0.1.0"
 git push origin main
 git push origin v0.1.0
+tools/macos/radicle-sync.sh
 ```
+
+Sign every release tag (`-s`) with the SSH key in `tools/macos/launcher/release-signers.txt`
+(`git config gpg.format ssh` and `git config user.signingKey ~/.ssh/id_ed25519.pub`). The launcher installs a release
+from a mirror only when its tag carries that signature.
 
 The packaging script uses committed files from HEAD. It builds an ad-hoc signed app, tests the extracted ZIP,
 and writes the archive and SHA-256 checksum to `target/release-assets/`. GitHub Actions repeats the build after
 CI passes and publishes both assets with generated notes. The hosted build requires no game files or Apple credentials.
+
+## Mirror on Radicle
+
+The repository is mirrored on Radicle as a backup of GitHub. When GitHub does not answer the launcher's update
+check, the launcher lists the release tags of each HTTPS Git URL in `tools/macos/launcher/mirrors.txt`. It offers a
+newer tag, and installs it only if the tag is SSH-signed by a key in `release-signers.txt`. Then it builds the launcher from
+the tag's sources (`mirror-update.sh`) and hands the result to `update.sh` like a GitHub release.
+
+`tools/macos/radicle-sync.sh` pushes GitHub's branches and tags to the mirror. Run it after each push to GitHub
+with the Radicle node running (`rad node start`).
