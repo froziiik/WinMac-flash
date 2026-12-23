@@ -42,7 +42,9 @@ static void fg_multi_begin(struct fg_multi *m, id<MTLTexture> src, BOOL split, N
         return;
     }
     u64 now = now_ns();
-    BOOL cut = fg_snap_dt > 0.180f || (fg_prev_time_ns && now - fg_prev_time_ns > 180000000ull);
+    // On a camera cut the two colours belong to different shots. Seed
+    // from the new picture even when the frame interval looks normal.
+    BOOL cut = fg_snap_reset || fg_snap_dt > 0.180f || (fg_prev_time_ns && now - fg_prev_time_ns > 180000000ull);
     BOOL matches = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
         && fg_prev_split == split && !cut && fg_prev_color
         && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
